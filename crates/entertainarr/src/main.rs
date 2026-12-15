@@ -15,7 +15,7 @@ use entertainarr_http::router;
 use entertainarr_sqlite::Sqlite;
 
 fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
-    getrandom::fill(buf).map_err(|e| Error(e.to_string()))
+    getrandom::fill(buf).map_err(|_| Error::Entropy)
 }
 
 fn now() -> i64 {
@@ -42,11 +42,16 @@ fn print_password_hash() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::main]
+async fn main() -> Result<(), String> {
+    // Report the message text, not the error's Debug form.
+    run().await.map_err(|e| e.to_string())
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "the listen address is the binary's only log line"
 )]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
         return print_password_hash();
     }

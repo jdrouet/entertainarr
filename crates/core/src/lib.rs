@@ -7,22 +7,34 @@
 use std::fmt;
 
 use argon2::Argon2;
-use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+use argon2::password_hash::{
+    self, PasswordHasher, PasswordVerifier,
+    phc::{self, PasswordHash},
+};
 use sha2::{Digest, Sha256};
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
-#[derive(Debug)]
-pub struct Error(pub String);
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
+/// Why a core use case failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The configured admin password hash is not a PHC string.
+    #[error("invalid admin password hash: {0}")]
+    InvalidPasswordHash(phc::Error),
+    /// The configured admin password hash uses another algorithm.
+    #[error("admin password hash must use argon2id")]
+    NotArgon2id,
+    /// Argon2 rejected the salt or password.
+    #[error("cannot hash password: {0}")]
+    Hash(password_hash::Error),
+    /// The session store failed.
+    #[error("session store failed")]
+    Store,
+    /// The entropy source failed.
+    #[error("no entropy available")]
+    Entropy,
 }
-
-impl std::error::Error for Error {}
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
 pub trait SessionStore: Send + Sync + 'static {
@@ -61,10 +73,9 @@ impl Admin {
     /// # Errors
     /// Returns an error unless `password_hash` is a PHC string using `argon2id`.
     pub fn new(username: String, password_hash: String) -> Result<Self, Error> {
-        let parsed = PasswordHash::new(&password_hash)
-            .map_err(|e| Error(format!("invalid admin password hash: {e}")))?;
+        let parsed = PasswordHash::new(&password_hash).map_err(Error::InvalidPasswordHash)?;
         if parsed.algorithm.as_str() != "argon2id" {
-            return Err(Error("admin password hash must use argon2id".into()));
+            return Err(Error::NotArgon2id);
         }
         Ok(Self {
             username,
@@ -86,7 +97,7 @@ pub fn hash_password(password: &str, salt: &[u8; 16]) -> Result<String, Error> {
     Argon2::default()
         .hash_password_with_salt(password.as_bytes(), salt)
         .map(|h| h.to_string())
-        .map_err(|e| Error(format!("cannot hash password: {e}")))
+        .map_err(Error::Hash)
 }
 
 type FillRandom = fn(&mut [u8]) -> Result<(), Error>;
@@ -211,7 +222,7 @@ mod tests {
         }
         fn delete_expired(&self, now: i64) -> Result<(), Error> {
             if self.fail_purge {
-                return Err(Error("purge failed".into()));
+                return Err(Error::Store);
             }
             self.rows.lock().expect("lock").retain(|_, at| *at > now);
             Ok(())
@@ -235,7 +246,7 @@ mod tests {
     };
 
     fn failing(_: &mut [u8]) -> Result<(), Error> {
-        Err(Error("no entropy".into()))
+        Err(Error::Entropy)
     }
 
     fn admin() -> Admin {
