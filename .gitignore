@@ -1,4 +1,5 @@
 /target
 /.claude/
+/.codex/
 /web/node_modules
 /web/dist
