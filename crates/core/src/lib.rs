@@ -1,4 +1,8 @@
 //! Admin sign-in use cases. No I/O: entropy and the clock are injected.
+#![cfg_attr(
+    test,
+    expect(clippy::expect_used, reason = "a failed expect is the test failure")
+)]
 
 use std::fmt;
 
@@ -44,6 +48,15 @@ pub struct Admin {
     password_hash: String,
 }
 
+// The password hash stays out of debug output.
+impl fmt::Debug for Admin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Admin")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Admin {
     /// # Errors
     /// Returns an error unless `password_hash` is a PHC string using `argon2id`.
@@ -78,6 +91,7 @@ pub fn hash_password(password: &str, salt: &[u8; 16]) -> Result<String, Error> {
 
 type FillRandom = fn(&mut [u8]) -> Result<(), Error>;
 
+#[derive(Debug)]
 pub struct Auth<S> {
     admin: Admin,
     sessions: S,

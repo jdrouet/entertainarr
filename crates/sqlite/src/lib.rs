@@ -1,4 +1,8 @@
 //! SQLite adapter for the core session port.
+#![cfg_attr(
+    test,
+    expect(clippy::expect_used, reason = "a failed expect is the test failure")
+)]
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -6,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use entertainarr_core::{Error, SessionStore};
 use rusqlite::{Connection, OptionalExtension, params};
 
+#[derive(Debug)]
 pub struct Sqlite {
     conn: Mutex<Connection>,
 }
