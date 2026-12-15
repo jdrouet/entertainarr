@@ -19,7 +19,4 @@ summary=$(jq -er --arg min "$minimum" '
     "Minimum: \($min)%"
 ' "$report")
 
-echo "$summary"
-if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-  echo "$summary" >>"$GITHUB_STEP_SUMMARY"
-fi
+echo "$summary" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
