@@ -465,6 +465,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_are_not_cacheable_except_assets() {
+        use axum::http::header::CACHE_CONTROL;
+
+        let fx = fixture();
+        fn cache_control(r: &Reply) -> Option<&str> {
+            r.headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok())
+        }
+        let want = Some("no-store");
+
+        let r = send(&fx.app, "GET", "/api/me", &[], "").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(cache_control(&r), want, "401 /api/me");
+        let r = send(&fx.app, "GET", "/", &[], "").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        assert_eq!(cache_control(&r), want, "303 /");
+        let r = send(&fx.app, "GET", "/sign-in", &[], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(cache_control(&r), want, "/sign-in fallback");
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sign-in",
+            &[("content-type", JSON)],
+            GOOD,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(cache_control(&r), want, "204 sign-in");
+
+        let cookie = sign_in(&fx).await;
+        let r = send(&fx.app, "GET", "/api/me", &[("cookie", &cookie)], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(cache_control(&r), want, "signed-in /api/me");
+        let r = send(&fx.app, "GET", "/", &[("cookie", &cookie)], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.contains("TEST"));
+        assert_eq!(cache_control(&r), want, "signed-in /");
+
+        let r = send(&fx.app, "GET", "/assets/app.js", &[], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(cache_control(&r), None, "assets stay cacheable");
+    }
+
+    #[tokio::test]
     async fn csrf_requires_json() {
         let fx = fixture();
         let cookie = sign_in(&fx).await;
