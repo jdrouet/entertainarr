@@ -31,7 +31,10 @@ pub enum Error {
     /// Argon2 rejected the salt or password.
     #[error("cannot hash password: {0}")]
     Hash(password_hash::Error),
-    /// The session store failed.
+    /// Another User or the Admin already has this username, ignoring case.
+    #[error("username already taken")]
+    UsernameTaken,
+    /// The session or user store failed.
     #[error("session store failed")]
     Store,
     /// The entropy source failed.
@@ -43,10 +46,13 @@ pub enum Error {
 pub trait SessionStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be written.
-    fn insert(&self, token_hash: &[u8], expires_at: i64) -> Result<(), Error>;
+    fn insert(&self, token_hash: &[u8], user: Option<UserId>, expires_at: i64)
+    -> Result<(), Error>;
+    /// Returns `None` for an unknown session or one whose User was removed.
+    ///
     /// # Errors
     /// Returns an error if the store cannot be read.
-    fn expires_at(&self, token_hash: &[u8]) -> Result<Option<i64>, Error>;
+    fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error>;
     /// # Errors
     /// Returns an error if the store cannot be written.
     fn delete(&self, token_hash: &[u8]) -> Result<(), Error>;
@@ -57,8 +63,60 @@ pub trait SessionStore: Send + Sync + 'static {
     fn delete_expired(&self, now: i64) -> Result<(), Error>;
 }
 
-/// A non-empty admin username.
-#[derive(Debug)]
+/// Persistence port for Users. Usernames are unique by [`Username::key`].
+pub trait UserStore: Send + Sync + 'static {
+    /// # Errors
+    /// Returns [`Error::UsernameTaken`] if the key exists, or an error if the store fails.
+    fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, Error>;
+    /// Finds a User by username key.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    fn find_user(&self, username: &Username) -> Result<Option<(User, PasswordHash)>, Error>;
+    /// Lists Users ordered by username key, then id.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    fn list_users(&self) -> Result<Vec<User>, Error>;
+    /// Returns `false` for an unknown id. The User's sessions are removed with them.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn delete_user(&self, id: UserId) -> Result<bool, Error>;
+}
+
+/// A User's store identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserId(i64);
+
+impl UserId {
+    #[must_use]
+    pub fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    #[must_use]
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// An account created by the Admin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub id: UserId,
+    pub username: Username,
+}
+
+/// A stored session; `user` is `None` for the Admin.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Session {
+    pub expires_at: i64,
+    pub user: Option<User>,
+}
+
+/// A non-empty username.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Username(String);
 
 impl Username {
@@ -74,6 +132,13 @@ impl Username {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The uniqueness key: uppercased then lowercased, which approximates
+    /// Unicode case folding (`Straße` and `STRASSE` match). No normalization.
+    #[must_use]
+    pub fn key(&self) -> String {
+        self.0.to_uppercase().to_lowercase()
     }
 }
 
@@ -185,7 +250,7 @@ impl<S: SessionStore> Auth<S> {
         // Purge first so a purge failure never leaves an orphan new session.
         self.sessions.delete_expired(now)?;
         self.sessions
-            .insert(&digest(&token), now + SESSION_TTL_SECS)?;
+            .insert(&digest(&token), None, now + SESSION_TTL_SECS)?;
         Ok(Some(token))
     }
 
@@ -193,8 +258,10 @@ impl<S: SessionStore> Auth<S> {
     /// Returns an error if the session store fails.
     pub fn signed_in_admin(&self, token: &str) -> Result<Option<&Admin>, Error> {
         let key = digest(token);
-        match self.sessions.expires_at(&key)? {
-            Some(expires_at) if (self.now)() < expires_at => Ok(Some(&self.admin)),
+        match self.sessions.find(&key)? {
+            Some(session) if (self.now)() < session.expires_at => {
+                Ok(session.user.is_none().then_some(&self.admin))
+            }
             Some(_) => {
                 self.sessions.delete(&key)?;
                 Ok(None)
@@ -241,7 +308,7 @@ mod tests {
     const ARGON2I_HASH: &str = "$argon2i$v=19$m=19456,t=2,p=1$BwcHBwcHBwcHBwcHBwcHBw$vVCt+V4FV4OhLMl2jhHZiNw/zIU15/oy1kz+bF06ID4";
     const PBKDF2_HASH: &str = "$pbkdf2-sha256$i=600000,l=32$BwcHBwcHBwcHBwcHBwcHBw$L+m1+bK2HlA7qFGhvbNmZT0gAsXa1rOSabpHbEq2R+k";
 
-    type Rows = Arc<Mutex<HashMap<Vec<u8>, i64>>>;
+    type Rows = Arc<Mutex<HashMap<Vec<u8>, (i64, Option<UserId>)>>>;
 
     #[derive(Clone, Default)]
     struct Fake {
@@ -250,15 +317,31 @@ mod tests {
     }
 
     impl SessionStore for Fake {
-        fn insert(&self, token_hash: &[u8], expires_at: i64) -> Result<(), Error> {
+        fn insert(
+            &self,
+            token_hash: &[u8],
+            user: Option<UserId>,
+            expires_at: i64,
+        ) -> Result<(), Error> {
             self.rows
                 .lock()
                 .expect("lock")
-                .insert(token_hash.to_vec(), expires_at);
+                .insert(token_hash.to_vec(), (expires_at, user));
             Ok(())
         }
-        fn expires_at(&self, token_hash: &[u8]) -> Result<Option<i64>, Error> {
-            Ok(self.rows.lock().expect("lock").get(token_hash).copied())
+        fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error> {
+            Ok(self
+                .rows
+                .lock()
+                .expect("lock")
+                .get(token_hash)
+                .map(|&(expires_at, user)| Session {
+                    expires_at,
+                    user: user.map(|id| User {
+                        id,
+                        username: Username("alice".into()),
+                    }),
+                }))
         }
         fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
             self.rows.lock().expect("lock").remove(token_hash);
@@ -268,7 +351,10 @@ mod tests {
             if self.fail_purge {
                 return Err(Error::Store);
             }
-            self.rows.lock().expect("lock").retain(|_, at| *at > now);
+            self.rows
+                .lock()
+                .expect("lock")
+                .retain(|_, (at, _)| *at > now);
             Ok(())
         }
     }
@@ -308,7 +394,8 @@ mod tests {
     }
 
     fn rows(store: &Fake) -> HashMap<Vec<u8>, i64> {
-        store.rows.lock().expect("lock").clone()
+        let rows = store.rows.lock().expect("lock");
+        rows.iter().map(|(k, &(at, _))| (k.clone(), at)).collect()
     }
 
     #[test]
@@ -344,11 +431,33 @@ mod tests {
     }
 
     #[test]
+    fn user_session_does_not_identify_admin() {
+        let (auth, store) = auth();
+        store
+            .insert(&digest("tok"), Some(UserId::new(1)), NOW + 1)
+            .expect("pre-insert");
+        assert!(auth.signed_in_admin("tok").expect("lookup").is_none());
+    }
+
+    #[test]
+    fn username_key_folds_case() {
+        for (a, b) in [
+            ("Alice", "aLiCe"),
+            ("Émile", "émile"),
+            ("Straße", "STRASSE"),
+            ("ΟΔΟΣ", "οδοσ"),
+        ] {
+            let key = |s: &str| Username::new(s.into()).expect("username").key();
+            assert_eq!(key(a), key(b), "{a} vs {b}");
+        }
+    }
+
+    #[test]
     fn expiry_boundary() {
         for (expires_at, valid) in [(NOW - 1, false), (NOW, false), (NOW + 1, true)] {
             let (auth, store) = auth();
             store
-                .insert(&digest("tok"), expires_at)
+                .insert(&digest("tok"), None, expires_at)
                 .expect("pre-insert");
             let found = auth.signed_in_admin("tok").expect("lookup").is_some();
             assert_eq!(found, valid, "expires_at {expires_at}");
@@ -402,8 +511,8 @@ mod tests {
     #[test]
     fn sign_in_purges_expired_rows() {
         let (auth, store) = auth();
-        store.insert(b"x", NOW).expect("x");
-        store.insert(b"y", NOW + 5).expect("y");
+        store.insert(b"x", None, NOW).expect("x");
+        store.insert(b"y", None, NOW + 5).expect("y");
         auth.sign_in("admin", "correct horse").expect("sign in");
         let left = rows(&store);
         assert!(!left.contains_key(b"x".as_slice()));
