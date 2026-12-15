@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-check: fmt clippy test web
+check: fmt clippy test web e2e
 
 fmt:
     cargo fmt --all --check
@@ -13,3 +13,7 @@ test:
 
 web:
     cd web && npm ci && npm run check && npm run build
+
+e2e: web
+    cargo build --locked -p entertainarr
+    scripts/e2e.sh
