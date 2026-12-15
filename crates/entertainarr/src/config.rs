@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use entertainarr_core::{PasswordHash, Username};
 use serde::Deserialize;
 
 /// Why the configuration could not be loaded.
@@ -25,6 +26,8 @@ pub(crate) enum Error {
         name: &'static str,
         var: &'static str,
     },
+    #[error(transparent)]
+    Admin(#[from] entertainarr_core::Error),
     #[error("invalid listen {value:?}: {source}")]
     Listen {
         value: String,
@@ -37,8 +40,8 @@ pub(crate) struct Config {
     pub listen: SocketAddr,
     pub database: PathBuf,
     pub web_dir: PathBuf,
-    pub admin_username: String,
-    pub admin_password_hash: String,
+    pub admin_username: Username,
+    pub admin_password_hash: PasswordHash,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +59,8 @@ struct RawAdmin {
     username: Option<String>,
     password_hash: Option<String>,
 }
+
+const USERNAME_VAR: &str = "ENTERTAINARR_ADMIN_USERNAME";
 
 fn field(env: &impl Fn(&str) -> Option<String>, var: &str, file: Option<String>) -> Option<String> {
     env(var).or(file)
@@ -101,18 +106,22 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         web_dir: field(&env, "ENTERTAINARR_WEB_DIR", raw.web_dir)
             .unwrap_or_else(|| "web/dist".into())
             .into(),
-        admin_username: non_empty(
+        admin_username: Username::new(required(
             &env,
-            "ENTERTAINARR_ADMIN_USERNAME",
+            USERNAME_VAR,
             "admin.username",
             admin.username,
-        )?,
-        admin_password_hash: required(
+        )?)
+        .map_err(|_| Error::Empty {
+            name: "admin.username",
+            var: USERNAME_VAR,
+        })?,
+        admin_password_hash: PasswordHash::new(required(
             &env,
             "ENTERTAINARR_ADMIN_PASSWORD_HASH",
             "admin.password_hash",
             admin.password_hash,
-        )?,
+        )?)?,
     })
 }
 
@@ -139,7 +148,7 @@ web_dir = "/file-web"
 
 [admin]
 username = "fileadmin"
-password_hash = "$argon2id$file"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7+HXVu5ytXOVG67QKDcw3kaN7xlvZ/RysD4"
 "#;
 
     fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -155,8 +164,8 @@ password_hash = "$argon2id$file"
             c.listen.to_string(),
             c.database.display().to_string(),
             c.web_dir.display().to_string(),
-            c.admin_username.clone(),
-            c.admin_password_hash.clone(),
+            c.admin_username.as_str().to_owned(),
+            c.admin_password_hash.as_str().to_owned(),
         ]
     }
 
@@ -165,7 +174,7 @@ password_hash = "$argon2id$file"
         "/file.db",
         "/file-web",
         "fileadmin",
-        "$argon2id$file",
+        "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7+HXVu5ytXOVG67QKDcw3kaN7xlvZ/RysD4",
     ];
 
     #[test]
@@ -181,7 +190,10 @@ password_hash = "$argon2id$file"
             ("ENTERTAINARR_DATABASE", "/env.db"),
             ("ENTERTAINARR_WEB_DIR", "/env-web"),
             ("ENTERTAINARR_ADMIN_USERNAME", "envadmin"),
-            ("ENTERTAINARR_ADMIN_PASSWORD_HASH", "$argon2id$env"),
+            (
+                "ENTERTAINARR_ADMIN_PASSWORD_HASH",
+                "$argon2id$v=19$m=19456,t=2,p=1$LSjgqvhPdN1Yaann/g1CGQ$yUGOAdYthgCFHZA1e9toHk0Bnt49f/+LYsuYaWLoPjM",
+            ),
         ];
         for (i, row) in rows.iter().enumerate() {
             let c = parse(FULL, env_of(&[*row])).expect("parse");
@@ -196,10 +208,13 @@ password_hash = "$argon2id$file"
         let env = [
             ("ENTERTAINARR_LISTEN", "127.0.0.1:9"),
             ("ENTERTAINARR_DATABASE", "/env.db"),
-            ("ENTERTAINARR_ADMIN_PASSWORD_HASH", "$argon2id$env"),
+            (
+                "ENTERTAINARR_ADMIN_PASSWORD_HASH",
+                "$argon2id$v=19$m=19456,t=2,p=1$LSjgqvhPdN1Yaann/g1CGQ$yUGOAdYthgCFHZA1e9toHk0Bnt49f/+LYsuYaWLoPjM",
+            ),
         ];
         let c = parse("[admin]\nusername = \"a\"\n", env_of(&env)).expect("parse");
-        assert_eq!(c.admin_username, "a");
+        assert_eq!(c.admin_username.as_str(), "a");
         assert_eq!(c.database, PathBuf::from("/env.db"));
     }
 
@@ -211,7 +226,7 @@ password_hash = "$argon2id$file"
             ("admin.username", "username = \"fileadmin\"\n"),
             (
                 "admin.password_hash",
-                "password_hash = \"$argon2id$file\"\n",
+                "password_hash = \"$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7+HXVu5ytXOVG67QKDcw3kaN7xlvZ/RysD4\"\n",
             ),
         ];
         for (name, line) in lines {
@@ -236,14 +251,17 @@ password_hash = "$argon2id$file"
             FULL.replace("/file.db", ""),
             format!("colour = 1\n{FULL}"),
             FULL.replace("password_hash", "pasword_hash"),
-            FULL.replace("$argon2id$file", "not-a-hash"),
+            FULL.replace("$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7+HXVu5ytXOVG67QKDcw3kaN7xlvZ/RysD4", "not-a-hash"),
         ];
         for text in cases {
             assert!(parse(&text, env_of(&[])).is_err(), "{text}");
         }
         // A typo must fail even when the env supplies the real key.
         let typo = FULL.replace("password_hash", "pasword_hash");
-        let env = [("ENTERTAINARR_ADMIN_PASSWORD_HASH", "$argon2id$env")];
+        let env = [(
+            "ENTERTAINARR_ADMIN_PASSWORD_HASH",
+            "$argon2id$v=19$m=19456,t=2,p=1$LSjgqvhPdN1Yaann/g1CGQ$yUGOAdYthgCFHZA1e9toHk0Bnt49f/+LYsuYaWLoPjM",
+        )];
         assert!(parse(&typo, env_of(&env)).is_err());
     }
 
