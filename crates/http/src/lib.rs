@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -62,6 +62,7 @@ pub fn router<S: SessionStore>(auth: Arc<Auth<S>>, web_dir: &Path) -> Router {
             Arc::clone(&auth),
             require_session::<S>,
         ))
+        .layer(middleware::from_fn(no_store))
         .with_state(auth)
 }
 
@@ -100,6 +101,17 @@ fn set_session_cookie(value: &str, max_age: i64, secure: bool) -> Response {
         |_| internal_error(),
         |cookie| (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response(),
     )
+}
+
+// Hashed `/assets/*` may be cached; anything else can carry session state and must not be.
+async fn no_store(req: Request, next: Next) -> Response {
+    let cacheable = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    if !cacheable {
+        res.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
 }
 
 async fn require_session<S: SessionStore>(
@@ -298,6 +310,10 @@ mod tests {
             .collect()
     }
 
+    fn cache_control(r: &Reply) -> Option<&str> {
+        r.headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok())
+    }
+
     fn rows(fx: &Fixture) -> usize {
         fx.rows.lock().expect("lock").len()
     }
@@ -462,6 +478,45 @@ mod tests {
         let me = send(&fx.app, "GET", "/api/me", &auth, "").await;
         assert_eq!(me.status, StatusCode::UNAUTHORIZED);
         assert_eq!(rows(&fx), 0);
+    }
+
+    #[tokio::test]
+    async fn responses_are_not_cacheable_except_assets() {
+        let fx = fixture();
+        let want = Some("no-store");
+
+        let r = send(&fx.app, "GET", "/api/me", &[], "").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(cache_control(&r), want, "401 /api/me");
+        let r = send(&fx.app, "GET", "/", &[], "").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        assert_eq!(cache_control(&r), want, "303 /");
+        let r = send(&fx.app, "GET", "/sign-in", &[], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(cache_control(&r), want, "/sign-in fallback");
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sign-in",
+            &[("content-type", JSON)],
+            GOOD,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(cache_control(&r), want, "204 sign-in");
+
+        let cookie = sign_in(&fx).await;
+        let r = send(&fx.app, "GET", "/api/me", &[("cookie", &cookie)], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(cache_control(&r), want, "signed-in /api/me");
+        let r = send(&fx.app, "GET", "/", &[("cookie", &cookie)], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.contains("TEST"));
+        assert_eq!(cache_control(&r), want, "signed-in /");
+
+        let r = send(&fx.app, "GET", "/assets/app.js", &[], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(cache_control(&r), None, "assets stay cacheable");
     }
 
     #[tokio::test]
