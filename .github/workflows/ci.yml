@@ -20,7 +20,13 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - uses: extractions/setup-just@v3
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
       - run: just check
+      # Runs after a failed `just check` too, so coverage is still reported.
+      - if: ${{ !cancelled() }}
+        run: just coverage
 
   image:
     needs: check
