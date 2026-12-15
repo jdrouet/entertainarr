@@ -47,6 +47,48 @@ Each key can be overridden by an environment variable, which takes precedence ov
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 
+## Docker
+
+CI publishes `ghcr.io/jdrouet/entertainarr` for `linux/arm64` on every push to `main`, with the tags `latest` and the commit SHA. The image reads `/config/entertainarr.toml`, listens on port 8080 and keeps the SQLite database in `/data`. `/data` must be a local disk, never the rclone mount (ADR-0004).
+
+While the package is private, the Pi must log in once before it pulls the image. Create a classic personal access token with only the `read:packages` scope, then run:
+
+```sh
+echo "$TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+```
+
+Before the first start, create the two directories and give them to the uid in `user:`, because the image never runs as root:
+
+```sh
+mkdir config data
+sudo chown 1000:1000 config data
+```
+
+Write `config/entertainarr.toml` as in [Configuration](#configuration), with `listen = "0.0.0.0:8080"` and `database = "/data/entertainarr.sqlite"`. Leave out `web_dir`: the image default is correct.
+
+Compose service entry:
+
+```yaml
+services:
+  entertainarr:
+    image: ghcr.io/jdrouet/entertainarr:latest
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config:/config:ro
+      - ./data:/data
+```
+
+Put environment overrides under `environment:`, and write each `$` in the password hash as `$$` (see above). Generate the hash with the image:
+
+```sh
+printf '%s' 'secret' | docker run --rm -i ghcr.io/jdrouet/entertainarr hash-password
+```
+
+To update: `docker compose pull && docker compose up -d`.
+
 ## Behind a reverse proxy
 
 The server marks the session cookie `Secure` when `X-Forwarded-Proto` is `https`. The proxy must overwrite that header, not pass the client's value through. Traefik does this by default, so do not set `forwardedHeaders.insecure`.
@@ -54,3 +96,5 @@ The server marks the session cookie `Secure` when `X-Forwarded-Proto` is `https`
 ## Checks
 
 `just check` runs formatting, clippy, the Rust tests, the web type check and build, and an end-to-end script against the built binary.
+
+`scripts/docker-smoke.sh IMAGE` checks a built arm64 image, and CI runs it before publishing. `scripts/docker-publish.sh` pushes the tested image and checks the pushed tags.

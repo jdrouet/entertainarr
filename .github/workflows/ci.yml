@@ -42,3 +42,34 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: scripts/docker-smoke.sh entertainarr:ci
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save -o image.tar entertainarr:ci
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  publish:
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Serialized so the main-head check and the latest push cannot interleave across runs.
+    # ponytail: GitHub drops a pending publish when a newer one queues, so its SHA tag is skipped.
+    concurrency: ghcr-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
+      - run: docker load -i image.tar
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: scripts/docker-publish.sh entertainarr:ci ghcr.io/jdrouet/entertainarr ${{ github.sha }}
