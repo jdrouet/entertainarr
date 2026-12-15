@@ -26,7 +26,17 @@
   async function loadMe() {
     const res = await fetch('/api/me')
     if (res.status === 401) location.assign('/sign-in')
-    else if (res.ok) me = (await res.json()).username
+    else if (res.ok) {
+      const body: unknown = await res.json()
+      if (
+        typeof body === 'object' &&
+        body !== null &&
+        'username' in body &&
+        typeof body.username === 'string'
+      ) {
+        me = body.username
+      }
+    }
   }
 
   async function signOut() {
@@ -38,7 +48,7 @@
     location.assign('/sign-in')
   }
 
-  if (!signIn) loadMe()
+  if (!signIn) void loadMe()
 </script>
 
 <main>
