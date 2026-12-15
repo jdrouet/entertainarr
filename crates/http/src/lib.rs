@@ -1,4 +1,8 @@
 //! HTTP adapter: JSON sign-in API, the session gate and the static web UI.
+#![cfg_attr(
+    test,
+    expect(clippy::expect_used, reason = "a failed expect is the test failure")
+)]
 
 use std::path::Path;
 use std::sync::Arc;
@@ -55,7 +59,7 @@ pub fn router<S: SessionStore>(auth: Arc<Auth<S>>, web_dir: &Path) -> Router {
         .nest("/api", api)
         .fallback_service(web)
         .layer(middleware::from_fn_with_state(
-            auth.clone(),
+            Arc::clone(&auth),
             require_session::<S>,
         ))
         .with_state(auth)
@@ -87,12 +91,15 @@ fn has_json_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn session_cookie(value: &str, max_age: i64, secure: bool) -> HeaderValue {
+fn set_session_cookie(value: &str, max_age: i64, secure: bool) -> Response {
     let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
     ))
-    .expect("cookie is visible ASCII")
+    .map_or_else(
+        |_| internal_error(),
+        |cookie| (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response(),
+    )
 }
 
 async fn require_session<S: SessionStore>(
@@ -138,14 +145,7 @@ async fn sign_in<S: SessionStore>(
     Json(credentials): Json<Credentials>,
 ) -> Response {
     match auth.sign_in(&credentials.username, &credentials.password) {
-        Ok(Some(token)) => (
-            StatusCode::NO_CONTENT,
-            [(
-                SET_COOKIE,
-                session_cookie(&token, SESSION_TTL_SECS, is_https(&headers)),
-            )],
-        )
-            .into_response(),
+        Ok(Some(token)) => set_session_cookie(&token, SESSION_TTL_SECS, is_https(&headers)),
         Ok(None) => error(StatusCode::UNAUTHORIZED, "wrong username or password"),
         Err(_) => internal_error(),
     }
@@ -157,11 +157,7 @@ async fn sign_out<S: SessionStore>(
 ) -> Response {
     let token = session_token(&headers).unwrap_or_default();
     match auth.sign_out(token) {
-        Ok(()) => (
-            StatusCode::NO_CONTENT,
-            [(SET_COOKIE, session_cookie("", 0, is_https(&headers)))],
-        )
-            .into_response(),
+        Ok(()) => set_session_cookie("", 0, is_https(&headers)),
         Err(_) => internal_error(),
     }
 }
@@ -237,7 +233,7 @@ mod tests {
         let hash = hash_password("correct horse", &[7; 16]).expect("hash");
         let admin = Admin::new("admin".into(), hash).expect("admin");
         let store = Fake::default();
-        let rows = store.0.clone();
+        let rows = Arc::clone(&store.0);
         let auth = Auth::new(
             admin,
             store,

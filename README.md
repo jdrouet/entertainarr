@@ -95,6 +95,6 @@ The server marks the session cookie `Secure` when `X-Forwarded-Proto` is `https`
 
 ## Checks
 
-`just check` runs formatting, clippy, the Rust tests, the web type check and build, and an end-to-end script against the built binary.
+`just check` runs formatting, clippy, the API docs build with warnings denied, the Rust tests, the web type check and build, and an end-to-end script against the built binary.
 
 `scripts/docker-smoke.sh IMAGE` checks a built arm64 image, and CI runs it before publishing. `scripts/docker-publish.sh` pushes the tested image and checks the pushed tags.

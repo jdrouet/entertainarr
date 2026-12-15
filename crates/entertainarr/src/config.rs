@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 #[derive(Debug)]
-pub struct Config {
+pub(crate) struct Config {
     pub listen: SocketAddr,
     pub database: PathBuf,
     pub web_dir: PathBuf,
@@ -60,7 +60,7 @@ fn non_empty(
 ///
 /// # Errors
 /// Returns a message naming the field when it is missing, empty or malformed.
-pub fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
+pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
     let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
     let admin = raw.admin.unwrap_or_default();
     let listen = required(&env, "ENTERTAINARR_LISTEN", "listen", raw.listen)?;
@@ -92,7 +92,7 @@ pub fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config,
 ///
 /// # Errors
 /// Returns a message if the file cannot be read or is invalid.
-pub fn load(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
+pub(crate) fn load(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     parse(&text, env)

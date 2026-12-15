@@ -1,3 +1,8 @@
+#![cfg_attr(
+    test,
+    expect(clippy::expect_used, reason = "a failed expect is the test failure")
+)]
+
 mod config;
 
 use std::io::Read;
@@ -19,6 +24,10 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the hash-password subcommand writes the hash to stdout"
+)]
 fn print_password_hash() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
@@ -33,6 +42,10 @@ fn print_password_hash() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::print_stderr,
+    reason = "the listen address is the binary's only log line"
+)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
         return print_password_hash();

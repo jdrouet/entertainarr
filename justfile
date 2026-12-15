@@ -1,12 +1,15 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-check: fmt clippy test web e2e
+check: fmt clippy doc test web e2e
 
 fmt:
     cargo fmt --all --check
 
 clippy:
     cargo clippy --workspace --all-targets --locked -- -D warnings
+
+doc:
+    RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --locked
 
 test:
     cargo test --workspace --locked

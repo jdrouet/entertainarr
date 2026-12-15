@@ -1,4 +1,8 @@
 //! Admin sign-in use cases. No I/O: entropy and the clock are injected.
+#![cfg_attr(
+    test,
+    expect(clippy::expect_used, reason = "a failed expect is the test failure")
+)]
 
 use std::fmt;
 
@@ -44,6 +48,15 @@ pub struct Admin {
     password_hash: String,
 }
 
+// The password hash stays out of debug output.
+impl fmt::Debug for Admin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Admin")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Admin {
     /// # Errors
     /// Returns an error unless `password_hash` is a PHC string using `argon2id`.
@@ -78,6 +91,7 @@ pub fn hash_password(password: &str, salt: &[u8; 16]) -> Result<String, Error> {
 
 type FillRandom = fn(&mut [u8]) -> Result<(), Error>;
 
+#[derive(Debug)]
 pub struct Auth<S> {
     admin: Admin,
     sessions: S,
@@ -346,5 +360,14 @@ mod tests {
         let auth = auth_with(store.clone(), SEQUENTIAL);
         assert!(auth.sign_in("admin", "correct horse").is_err());
         assert!(rows(&store).is_empty());
+    }
+
+    #[test]
+    fn admin_debug_output_omits_password_hash() {
+        let hash = hash_password("correct horse", &[7; 16]).expect("hash");
+        let admin = Admin::new("admin".into(), hash.clone()).expect("admin");
+        let debug = format!("{admin:?}");
+        assert!(!debug.contains(&hash), "{debug}");
+        assert!(debug.contains("admin"), "{debug}");
     }
 }
