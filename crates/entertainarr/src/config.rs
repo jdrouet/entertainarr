@@ -236,6 +236,7 @@ password_hash = "$argon2id$file"
             FULL.replace("/file.db", ""),
             format!("colour = 1\n{FULL}"),
             FULL.replace("password_hash", "pasword_hash"),
+            FULL.replace("$argon2id$file", "not-a-hash"),
         ];
         for text in cases {
             assert!(parse(&text, env_of(&[])).is_err(), "{text}");
