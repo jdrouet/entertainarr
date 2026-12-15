@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-check: fmt clippy test
+check: fmt clippy test web
 
 fmt:
     cargo fmt --all --check
@@ -10,3 +10,6 @@ clippy:
 
 test:
     cargo test --workspace --locked
+
+web:
+    cd web && npm ci && npm run check && npm run build
