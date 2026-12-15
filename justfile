@@ -15,7 +15,7 @@ test:
     cargo test --workspace --locked
 
 web:
-    cd web && npm ci && npm run check && npm run build
+    cd web && npm ci && npm run check && npm run lint && npm run build
 
 e2e: web
     cargo build --locked -p entertainarr
