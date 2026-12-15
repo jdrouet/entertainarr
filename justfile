@@ -1,5 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Minimum Rust line coverage, in percent; see CONTRIBUTING.md.
+coverage_min := "80"
+
 check: fmt clippy doc test web e2e
 
 fmt:
@@ -13,6 +16,12 @@ doc:
 
 test:
     cargo test --workspace --locked
+
+coverage:
+    cargo llvm-cov --workspace --locked --no-report
+    cargo llvm-cov report --json --summary-only --output-path target/coverage.json
+    scripts/coverage-summary.sh target/coverage.json {{coverage_min}}
+    cargo llvm-cov report --fail-under-lines {{coverage_min}} >/dev/null || { echo "error: Rust line coverage is below {{coverage_min}}%" >&2; exit 1; }
 
 web:
     cd web && npm ci && npm run check && npm run lint && npm run build
