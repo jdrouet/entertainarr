@@ -5,6 +5,33 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// Why the configuration could not be loaded.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("cannot read {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Toml(#[from] toml::de::Error),
+    #[error("missing {name} (or {var})")]
+    Missing {
+        name: &'static str,
+        var: &'static str,
+    },
+    #[error("{name} must not be empty (or {var})")]
+    Empty {
+        name: &'static str,
+        var: &'static str,
+    },
+    #[error("invalid listen {value:?}: {source}")]
+    Listen {
+        value: String,
+        source: std::net::AddrParseError,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) struct Config {
     pub listen: SocketAddr,
@@ -36,22 +63,22 @@ fn field(env: &impl Fn(&str) -> Option<String>, var: &str, file: Option<String>)
 
 fn required(
     env: &impl Fn(&str) -> Option<String>,
-    var: &str,
-    name: &str,
+    var: &'static str,
+    name: &'static str,
     file: Option<String>,
-) -> Result<String, String> {
-    field(env, var, file).ok_or_else(|| format!("missing {name} (or {var})"))
+) -> Result<String, Error> {
+    field(env, var, file).ok_or(Error::Missing { name, var })
 }
 
 fn non_empty(
     env: &impl Fn(&str) -> Option<String>,
-    var: &str,
-    name: &str,
+    var: &'static str,
+    name: &'static str,
     file: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, Error> {
     let value = required(env, var, name, file)?;
     if value.is_empty() {
-        return Err(format!("{name} must not be empty (or {var})"));
+        return Err(Error::Empty { name, var });
     }
     Ok(value)
 }
@@ -59,14 +86,15 @@ fn non_empty(
 /// Parses the TOML `text`; each field is the env value, else the file value, else the default.
 ///
 /// # Errors
-/// Returns a message naming the field when it is missing, empty or malformed.
-pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
-    let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
+/// Returns an error naming the field when it is missing, empty or malformed.
+pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, Error> {
+    let raw: Raw = toml::from_str(text)?;
     let admin = raw.admin.unwrap_or_default();
     let listen = required(&env, "ENTERTAINARR_LISTEN", "listen", raw.listen)?;
-    let listen = listen
-        .parse()
-        .map_err(|e| format!("invalid listen {listen:?}: {e}"))?;
+    let listen = listen.parse().map_err(|source| Error::Listen {
+        value: listen,
+        source,
+    })?;
     Ok(Config {
         listen,
         database: non_empty(&env, "ENTERTAINARR_DATABASE", "database", raw.database)?.into(),
@@ -91,10 +119,12 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
 /// Reads and parses the configuration file at `path`.
 ///
 /// # Errors
-/// Returns a message if the file cannot be read or is invalid.
-pub(crate) fn load(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+/// Returns an error if the file cannot be read or is invalid.
+pub(crate) fn load(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Config, Error> {
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
+        source,
+    })?;
     parse(&text, env)
 }
 
@@ -187,6 +217,7 @@ password_hash = "$argon2id$file"
         for (name, line) in lines {
             let text = FULL.replace(line, "");
             let err = parse(&text, env_of(&[])).expect_err(name);
+            let err = err.to_string();
             assert!(err.contains(name), "{name}: {err}");
         }
     }
@@ -218,10 +249,14 @@ password_hash = "$argon2id$file"
     #[test]
     fn empty_admin_username_is_rejected() {
         let in_file = FULL.replace("fileadmin", "");
-        let err = parse(&in_file, env_of(&[])).expect_err("empty in file");
+        let err = parse(&in_file, env_of(&[]))
+            .expect_err("empty in file")
+            .to_string();
         assert!(err.contains("admin.username"), "{err}");
         let env = [("ENTERTAINARR_ADMIN_USERNAME", "")];
-        let err = parse(FULL, env_of(&env)).expect_err("empty in env");
+        let err = parse(FULL, env_of(&env))
+            .expect_err("empty in env")
+            .to_string();
         assert!(err.contains("admin.username"), "{err}");
     }
 }

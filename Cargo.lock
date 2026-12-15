@@ -185,6 +185,7 @@ dependencies = [
  "entertainarr-sqlite",
  "getrandom",
  "serde",
+ "thiserror",
  "tokio",
  "toml",
 ]
