@@ -20,7 +20,7 @@ Hexagonal, enforced by crates (ADR-0002):
 ## Tests
 
 - Every behaviour change comes with a test that fails before the change. The PR shows that red run.
-- Use cases are tested in `core` with in-memory fakes of their ports. Adapters are tested against the real thing: SQLite in a temporary file, HTTP routes through the router. Each user-facing flow keeps an end-to-end check in `scripts/e2e.sh`.
+- Use cases are tested in `core` with in-memory fakes of their ports. Adapters are tested against the real thing: SQLite in a temporary file, HTTP routes through the router. Each user-facing flow keeps an end-to-end check in `scripts/e2e.sh` (HTTP level) and a Playwright test (browser level). Playwright always runs in its Docker image, never on the host.
 - Tests name the behaviour they check (`wrong_password_creates_no_session`), not the function they call.
 - Bug fixes start with a test that reproduces the bug.
 
