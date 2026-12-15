@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -62,6 +62,7 @@ pub fn router<S: SessionStore>(auth: Arc<Auth<S>>, web_dir: &Path) -> Router {
             Arc::clone(&auth),
             require_session::<S>,
         ))
+        .layer(middleware::from_fn(no_store))
         .with_state(auth)
 }
 
@@ -100,6 +101,17 @@ fn set_session_cookie(value: &str, max_age: i64, secure: bool) -> Response {
         |_| internal_error(),
         |cookie| (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response(),
     )
+}
+
+// Hashed `/assets/*` may be cached; anything else can carry session state and must not be.
+async fn no_store(req: Request, next: Next) -> Response {
+    let cacheable = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    if !cacheable {
+        res.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
 }
 
 async fn require_session<S: SessionStore>(
@@ -298,6 +310,10 @@ mod tests {
             .collect()
     }
 
+    fn cache_control(r: &Reply) -> Option<&str> {
+        r.headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok())
+    }
+
     fn rows(fx: &Fixture) -> usize {
         fx.rows.lock().expect("lock").len()
     }
@@ -466,12 +482,7 @@ mod tests {
 
     #[tokio::test]
     async fn responses_are_not_cacheable_except_assets() {
-        use axum::http::header::CACHE_CONTROL;
-
         let fx = fixture();
-        fn cache_control(r: &Reply) -> Option<&str> {
-            r.headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok())
-        }
         let want = Some("no-store");
 
         let r = send(&fx.app, "GET", "/api/me", &[], "").await;

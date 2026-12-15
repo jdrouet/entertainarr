@@ -89,9 +89,11 @@ grep -qi '^set-cookie:.*HttpOnly' "$dir/h" || fail "session cookie is not HttpOn
 s=$(req GET /api/me -H "cookie: $cookie") || fail "signed-in /api/me request"
 expect_status 200 "$s" "signed-in /api/me"
 grep -q '"username":"admin"' "$dir/b" || fail "/api/me body lacks the username"
+grep -qi '^cache-control: no-store' "$dir/h" || fail "signed-in /api/me is cacheable"
 s=$(req GET / -H "cookie: $cookie") || fail "signed-in / request"
 expect_status 200 "$s" "signed-in /"
 grep -q 'id="app"' "$dir/b" || fail "/ body lacks id=\"app\""
+grep -qi '^cache-control: no-store' "$dir/h" || fail "signed-in / is cacheable"
 
 stop
 start
