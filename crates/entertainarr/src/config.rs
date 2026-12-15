@@ -60,8 +60,6 @@ struct RawAdmin {
     password_hash: Option<String>,
 }
 
-const USERNAME_VAR: &str = "ENTERTAINARR_ADMIN_USERNAME";
-
 fn field(env: &impl Fn(&str) -> Option<String>, var: &str, file: Option<String>) -> Option<String> {
     env(var).or(file)
 }
@@ -106,16 +104,12 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         web_dir: field(&env, "ENTERTAINARR_WEB_DIR", raw.web_dir)
             .unwrap_or_else(|| "web/dist".into())
             .into(),
-        admin_username: Username::new(required(
+        admin_username: Username::new(non_empty(
             &env,
-            USERNAME_VAR,
+            "ENTERTAINARR_ADMIN_USERNAME",
             "admin.username",
             admin.username,
-        )?)
-        .map_err(|_| Error::Empty {
-            name: "admin.username",
-            var: USERNAME_VAR,
-        })?,
+        )?)?,
         admin_password_hash: PasswordHash::new(required(
             &env,
             "ENTERTAINARR_ADMIN_PASSWORD_HASH",
@@ -140,6 +134,8 @@ pub(crate) fn load(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ENV_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$LSjgqvhPdN1Yaann/g1CGQ$yUGOAdYthgCFHZA1e9toHk0Bnt49f/+LYsuYaWLoPjM";
 
     const FULL: &str = r#"
 listen = "10.0.0.1:8080"
@@ -190,10 +186,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("ENTERTAINARR_DATABASE", "/env.db"),
             ("ENTERTAINARR_WEB_DIR", "/env-web"),
             ("ENTERTAINARR_ADMIN_USERNAME", "envadmin"),
-            (
-                "ENTERTAINARR_ADMIN_PASSWORD_HASH",
-                "$argon2id$v=19$m=19456,t=2,p=1$LSjgqvhPdN1Yaann/g1CGQ$yUGOAdYthgCFHZA1e9toHk0Bnt49f/+LYsuYaWLoPjM",
-            ),
+            ("ENTERTAINARR_ADMIN_PASSWORD_HASH", ENV_HASH),
         ];
         for (i, row) in rows.iter().enumerate() {
             let c = parse(FULL, env_of(&[*row])).expect("parse");
@@ -208,10 +201,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         let env = [
             ("ENTERTAINARR_LISTEN", "127.0.0.1:9"),
             ("ENTERTAINARR_DATABASE", "/env.db"),
-            (
-                "ENTERTAINARR_ADMIN_PASSWORD_HASH",
-                "$argon2id$v=19$m=19456,t=2,p=1$LSjgqvhPdN1Yaann/g1CGQ$yUGOAdYthgCFHZA1e9toHk0Bnt49f/+LYsuYaWLoPjM",
-            ),
+            ("ENTERTAINARR_ADMIN_PASSWORD_HASH", ENV_HASH),
         ];
         let c = parse("[admin]\nusername = \"a\"\n", env_of(&env)).expect("parse");
         assert_eq!(c.admin_username.as_str(), "a");
@@ -258,10 +248,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         }
         // A typo must fail even when the env supplies the real key.
         let typo = FULL.replace("password_hash", "pasword_hash");
-        let env = [(
-            "ENTERTAINARR_ADMIN_PASSWORD_HASH",
-            "$argon2id$v=19$m=19456,t=2,p=1$LSjgqvhPdN1Yaann/g1CGQ$yUGOAdYthgCFHZA1e9toHk0Bnt49f/+LYsuYaWLoPjM",
-        )];
+        let env = [("ENTERTAINARR_ADMIN_PASSWORD_HASH", ENV_HASH)];
         assert!(parse(&typo, env_of(&env)).is_err());
     }
 
