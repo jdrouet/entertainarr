@@ -24,6 +24,8 @@ Hexagonal, enforced by crates (ADR-0002):
 - Tests name the behaviour they check (`wrong_password_creates_no_session`), not the function they call.
 - Bug fixes start with a test that reproduces the bug.
 
+Run the browser suite with `just e2e-web`. It needs Docker and Node. It builds the app, starts it on a temporary configuration and database, and runs `web/e2e/` in the `mcr.microsoft.com/playwright` image. The image tag matches the installed `@playwright/test` version. The report is in `web/playwright-report/`. CI uploads it, with traces, when the check fails. `just check` includes the suite.
+
 ## Coverage
 
 CI fails when the line coverage of the Rust workspace is below the minimum. The minimum is `coverage_min` in the `justfile`, and starts at 80%. The CI job summary shows the total and each crate's line coverage. Web (Svelte) code is not measured yet. Do not exclude code from the measurement to pass the check.
