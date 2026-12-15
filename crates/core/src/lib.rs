@@ -361,4 +361,13 @@ mod tests {
         assert!(auth.sign_in("admin", "correct horse").is_err());
         assert!(rows(&store).is_empty());
     }
+
+    #[test]
+    fn admin_debug_output_omits_password_hash() {
+        let hash = hash_password("correct horse", &[7; 16]).expect("hash");
+        let admin = Admin::new("admin".into(), hash.clone()).expect("admin");
+        let debug = format!("{admin:?}");
+        assert!(!debug.contains(&hash), "{debug}");
+        assert!(debug.contains("admin"), "{debug}");
+    }
 }
