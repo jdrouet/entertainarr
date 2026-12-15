@@ -1,0 +1,66 @@
+# Entertainarr
+
+A single self-hosted app that keeps a household's TV shows, movies and music library complete: people subscribe to what they want, and the app finds, downloads and files it.
+
+## Language
+
+### People
+
+**Admin**:
+The one account defined in the app's configuration; it manages Users.
+_Avoid_: root, owner, superuser
+
+**User**:
+A household member with their own sign-in, created by the Admin.
+_Avoid_: account, member, profile
+
+### Catalogue
+
+**Show**:
+A TV series, identified by its TMDB id.
+_Avoid_: series, tv show, program
+
+**Episode**:
+One aired or announced instalment of a Show, identified by season and number.
+
+**Movie**:
+A feature film, identified by its TMDB id.
+_Avoid_: film
+
+**Person**:
+Someone credited on Movies as director or actor, identified by their TMDB id.
+_Avoid_: director, realisator, actor (as entity names)
+
+**Artist**:
+A music act, identified by its MusicBrainz id.
+_Avoid_: band, musician
+
+**Album**:
+A release group of an Artist, identified by its MusicBrainz id.
+_Avoid_: record, release
+
+### Library
+
+**Subscription**:
+A household-wide request to keep a Show, Movie, Person or Artist complete in the Library; any User may create one.
+_Avoid_: follow, watchlist, monitor
+
+**Library**:
+The media files the household owns, shared by every User.
+_Avoid_: collection, media folder
+
+**Wanted**:
+An Episode, Movie or Album covered by a Subscription and missing from the Library.
+_Avoid_: missing, needed
+
+**Release**:
+A downloadable torrent offered by an indexer for a Wanted item.
+_Avoid_: torrent, result
+
+**Import**:
+Moving a completed download into the Library under its canonical name and folder.
+_Avoid_: post-processing, move
+
+**Watched**:
+A per-User mark that the User has seen an Episode or Movie.
+_Avoid_: seen, played
