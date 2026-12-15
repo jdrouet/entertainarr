@@ -78,8 +78,13 @@ impl Username {
 }
 
 /// A PHC password hash that uses `argon2id`.
-#[derive(Debug)]
 pub struct PasswordHash(String);
+
+impl fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PasswordHash(<redacted>)")
+    }
+}
 
 impl PasswordHash {
     /// # Errors

@@ -180,6 +180,14 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
     }
 
     #[test]
+    fn config_debug_redacts_password_hash() {
+        let c = parse(FULL, env_of(&[])).expect("parse");
+        let debug = format!("{c:?}");
+        assert!(!debug.contains(FILE_VALUES[4]), "hash leaked: {debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
     fn each_override_independently() {
         let rows = [
             ("ENTERTAINARR_LISTEN", "127.0.0.1:9"),
