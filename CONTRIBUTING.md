@@ -24,6 +24,14 @@ Hexagonal, enforced by crates (ADR-0002):
 - Tests name the behaviour they check (`wrong_password_creates_no_session`), not the function they call.
 - Bug fixes start with a test that reproduces the bug.
 
+## Coverage
+
+CI fails when the line coverage of the Rust workspace is below the minimum. The minimum is `coverage_min` in the `justfile`, and starts at 80%. The CI job summary shows the total and each crate's line coverage. Web (Svelte) code is not measured yet. Do not exclude code from the measurement to pass the check.
+
+The minimum only goes up. At each sprint review, the PM reads the coverage on `main`. If it is at least 5 points above the minimum, the PM files a chore to raise the minimum to that coverage rounded down to the nearest whole 5. The minimum never goes down without a recorded user decision.
+
+To run the check locally, install the tool once with `cargo install cargo-llvm-cov --locked`, then run `just coverage`. The `llvm-tools-preview` component it needs comes with the toolchain from `rust-toolchain.toml`. To try another minimum without editing the file, run `just coverage_min=85 coverage`.
+
 ## Idiomatic Rust
 
 - No `unwrap`, `expect`, `panic!` or `todo!` outside tests and provably unreachable cases. Return errors instead.
@@ -39,7 +47,7 @@ Hexagonal, enforced by crates (ADR-0002):
 
 ## Gate
 
-`just check` is the gate, and CI runs the same command with `RUSTFLAGS=-Dwarnings`. Judge it by its exit status, never by the last lines of its output.
+`just check` is the gate, and CI runs the same command with `RUSTFLAGS=-Dwarnings`, followed by `just coverage`. Judge it by its exit status, never by the last lines of its output.
 
 ## Git
 
