@@ -1,0 +1,49 @@
+mod config;
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use entertainarr_core::{Admin, Auth, Error, hash_password};
+use entertainarr_http::router;
+use entertainarr_sqlite::Sqlite;
+
+fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
+    getrandom::fill(buf).map_err(|e| Error(e.to_string()))
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn print_password_hash() -> Result<(), Box<dyn std::error::Error>> {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let password = input.strip_suffix('\n').unwrap_or(&input);
+    if password.is_empty() {
+        return Err("password must not be empty".into());
+    }
+    let mut salt = [0u8; 16];
+    fill_random(&mut salt)?;
+    println!("{}", hash_password(password, &salt)?);
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("hash-password") {
+        return print_password_hash();
+    }
+    let path = std::env::var("ENTERTAINARR_CONFIG").unwrap_or_else(|_| "entertainarr.toml".into());
+    let config = config::load(&PathBuf::from(path), |k| std::env::var(k).ok())?;
+    let admin = Admin::new(config.admin_username, config.admin_password_hash)?;
+    let store = Sqlite::open(&config.database)?;
+    let auth = Arc::new(Auth::new(admin, store, fill_random, now));
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    eprintln!("listening on {}", listener.local_addr()?);
+    axum::serve(listener, router(auth, &config.web_dir)).await?;
+    Ok(())
+}

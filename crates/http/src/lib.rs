@@ -1,0 +1,597 @@
+//! HTTP adapter: JSON sign-in API, the session gate and the static web UI.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use entertainarr_core::{Auth, SESSION_TTL_SECS, SessionStore};
+use serde::{Deserialize, Serialize};
+use tower_http::services::{ServeDir, ServeFile};
+
+const COOKIE_NAME: &str = "entertainarr_session";
+
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+}
+
+#[derive(Serialize)]
+struct Me {
+    username: String,
+}
+
+#[derive(Clone)]
+struct SignedIn(String);
+
+fn error(status: StatusCode, message: &'static str) -> Response {
+    (status, Json(ErrorBody { error: message })).into_response()
+}
+
+fn internal_error() -> Response {
+    error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
+/// Builds the application router; every route except the public paths needs an Admin session.
+pub fn router<S: SessionStore>(auth: Arc<Auth<S>>, web_dir: &Path) -> Router {
+    let api = Router::new()
+        .route("/sign-in", post(sign_in::<S>))
+        .route("/sign-out", post(sign_out::<S>))
+        .route("/me", get(me))
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") });
+    let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(web)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_session::<S>,
+        ))
+        .with_state(auth)
+}
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix("entertainarr_session="))
+}
+
+/// Only the first `X-Forwarded-Proto` header, first element, counts; the proxy must overwrite it.
+fn is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn session_cookie(value: &str, max_age: i64, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
+    ))
+    .expect("cookie is visible ASCII")
+}
+
+async fn require_session<S: SessionStore>(
+    State(auth): State<Arc<Auth<S>>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path == "/api/sign-in" || path == "/sign-in" || path.starts_with("/assets/") {
+        return next.run(req).await;
+    }
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let admin = match session_token(req.headers()).map(|t| auth.signed_in_admin(t)) {
+        Some(Ok(Some(admin))) => Some(admin.username().to_owned()),
+        Some(Err(_)) => return internal_error(),
+        Some(Ok(None)) | None => None,
+    };
+    let Some(admin) = admin else {
+        return if is_api {
+            error(StatusCode::UNAUTHORIZED, "not signed in")
+        } else {
+            (StatusCode::SEE_OTHER, [(LOCATION, "/sign-in")]).into_response()
+        };
+    };
+    // Forms cannot send JSON and cross-origin JSON needs a CORS preflight, which is never granted.
+    if is_api
+        && !matches!(*req.method(), Method::GET | Method::HEAD)
+        && !has_json_content_type(req.headers())
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content type must be application/json",
+        );
+    }
+    req.extensions_mut().insert(SignedIn(admin));
+    next.run(req).await
+}
+
+// ponytail: argon2 verify blocks a tokio worker; use spawn_blocking if sign-in load matters.
+async fn sign_in<S: SessionStore>(
+    State(auth): State<Arc<Auth<S>>>,
+    headers: HeaderMap,
+    Json(credentials): Json<Credentials>,
+) -> Response {
+    match auth.sign_in(&credentials.username, &credentials.password) {
+        Ok(Some(token)) => (
+            StatusCode::NO_CONTENT,
+            [(
+                SET_COOKIE,
+                session_cookie(&token, SESSION_TTL_SECS, is_https(&headers)),
+            )],
+        )
+            .into_response(),
+        Ok(None) => error(StatusCode::UNAUTHORIZED, "wrong username or password"),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn sign_out<S: SessionStore>(
+    State(auth): State<Arc<Auth<S>>>,
+    headers: HeaderMap,
+) -> Response {
+    let token = session_token(&headers).unwrap_or_default();
+    match auth.sign_out(token) {
+        Ok(()) => (
+            StatusCode::NO_CONTENT,
+            [(SET_COOKIE, session_cookie("", 0, is_https(&headers)))],
+        )
+            .into_response(),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn me(Extension(SignedIn(username)): Extension<SignedIn>) -> Json<Me> {
+    Json(Me { username })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::body::{Body, to_bytes};
+    use entertainarr_core::{Admin, Error, hash_password};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const SENTINEL: &str = "SENTINEL-7f3a";
+    const JSON: &str = "application/json";
+
+    type Rows = Arc<Mutex<HashMap<Vec<u8>, i64>>>;
+
+    #[derive(Clone, Default)]
+    struct Fake(Rows);
+
+    impl SessionStore for Fake {
+        fn insert(&self, token_hash: &[u8], expires_at: i64) -> Result<(), Error> {
+            self.0
+                .lock()
+                .expect("lock")
+                .insert(token_hash.to_vec(), expires_at);
+            Ok(())
+        }
+        fn expires_at(&self, token_hash: &[u8]) -> Result<Option<i64>, Error> {
+            Ok(self.0.lock().expect("lock").get(token_hash).copied())
+        }
+        fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
+            self.0.lock().expect("lock").remove(token_hash);
+            Ok(())
+        }
+        fn delete_expired(&self, now: i64) -> Result<(), Error> {
+            self.0.lock().expect("lock").retain(|_, at| *at > now);
+            Ok(())
+        }
+    }
+
+    struct Reply {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    }
+
+    struct Fixture {
+        app: Router,
+        rows: Rows,
+        web_dir: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    fn fixture() -> Fixture {
+        static COUNTER: AtomicU8 = AtomicU8::new(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let web_dir = dir.path().join("web");
+        std::fs::create_dir_all(web_dir.join("assets")).expect("mkdir");
+        std::fs::write(dir.path().join("secret.txt"), SENTINEL).expect("secret");
+        std::fs::write(web_dir.join("index.html"), "<div id=\"app\">TEST</div>").expect("index");
+        std::fs::write(web_dir.join("assets/app.js"), "APPJS").expect("js");
+        let hash = hash_password("correct horse", &[7; 16]).expect("hash");
+        let admin = Admin::new("admin".into(), hash).expect("admin");
+        let store = Fake::default();
+        let rows = store.0.clone();
+        let auth = Auth::new(
+            admin,
+            store,
+            |b| {
+                b.fill(COUNTER.fetch_add(1, Ordering::Relaxed));
+                Ok(())
+            },
+            || 1_000_000,
+        );
+        Fixture {
+            app: router(Arc::new(auth), &web_dir),
+            rows,
+            web_dir,
+            _dir: dir,
+        }
+    }
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Reply {
+        let mut builder = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Body::from(body.to_owned())).expect("request");
+        let response = app.clone().oneshot(request).await.expect("response");
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, usize::MAX).await.expect("body");
+        Reply {
+            status: parts.status,
+            headers: parts.headers,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        }
+    }
+
+    const GOOD: &str = r#"{"username":"admin","password":"correct horse"}"#;
+
+    async fn sign_in(fx: &Fixture) -> String {
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sign-in",
+            &[("content-type", JSON)],
+            GOOD,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let cookie = r.headers[SET_COOKIE].to_str().expect("ascii");
+        let (pair, _) = cookie.split_once(';').expect("attributes");
+        pair.to_owned()
+    }
+
+    fn set_cookies(r: &Reply) -> Vec<&str> {
+        r.headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().expect("ascii"))
+            .collect()
+    }
+
+    fn rows(fx: &Fixture) -> usize {
+        fx.rows.lock().expect("lock").len()
+    }
+
+    #[tokio::test]
+    async fn sign_in_sets_one_valid_cookie() {
+        let fx = fixture();
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sign-in",
+            &[("content-type", JSON)],
+            GOOD,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let cookies = set_cookies(&r);
+        assert_eq!(cookies.len(), 1);
+        let value = cookies[0]
+            .strip_prefix("entertainarr_session=")
+            .expect("name");
+        let token = value.split(';').next().expect("token");
+        assert!(
+            token.len() == 64
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        for flag in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=2592000"] {
+            assert!(cookies[0].contains(flag), "{flag}: {}", cookies[0]);
+        }
+        assert!(!cookies[0].contains("Secure"));
+        let me = send(
+            &fx.app,
+            "GET",
+            "/api/me",
+            &[("cookie", &format!("entertainarr_session={token}"))],
+            "",
+        )
+        .await;
+        assert_eq!(me.status, StatusCode::OK);
+        assert_eq!(me.body, r#"{"username":"admin"}"#);
+    }
+
+    #[tokio::test]
+    async fn https_rule() {
+        let cases = [
+            (Some("https"), true),
+            (Some("HTTPS"), true),
+            (Some("https, http"), true),
+            (Some("http"), false),
+            (Some("http, https"), false),
+            (None, false),
+        ];
+        for (proto, secure) in cases {
+            let fx = fixture();
+            let mut headers = vec![("content-type", JSON)];
+            if let Some(p) = proto {
+                headers.push(("x-forwarded-proto", p));
+            }
+            let r = send(&fx.app, "POST", "/api/sign-in", &headers, GOOD).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT);
+            assert_eq!(set_cookies(&r)[0].contains("; Secure"), secure, "{proto:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_credentials_change_nothing() {
+        let fx = fixture();
+        for body in [
+            r#"{"username":"admin","password":"wrong"}"#,
+            r#"{"username":"eve","password":"correct horse"}"#,
+        ] {
+            let r = send(
+                &fx.app,
+                "POST",
+                "/api/sign-in",
+                &[("content-type", JSON)],
+                body,
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(r.body, r#"{"error":"wrong username or password"}"#);
+            assert!(!r.headers.contains_key(SET_COOKIE));
+            assert_eq!(rows(&fx), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_method_matrix() {
+        let fx = fixture();
+        let methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+        let api = [
+            "/api/me",
+            "/api/nope",
+            "/api",
+            "/api/",
+            "/api/sign-in/extra",
+            "/api/sign-out",
+        ];
+        let pages = ["/", "/library", "/index.html"];
+        for cookie in [None, Some("entertainarr_session=deadbeef")] {
+            let headers: Vec<_> = cookie.map(|c| ("cookie", c)).into_iter().collect();
+            for method in methods {
+                for path in api {
+                    let r = send(&fx.app, method, path, &headers, "").await;
+                    assert_eq!(
+                        r.status,
+                        StatusCode::UNAUTHORIZED,
+                        "{method} {path} {cookie:?}"
+                    );
+                }
+                for path in pages {
+                    let r = send(&fx.app, method, path, &headers, "").await;
+                    assert_eq!(
+                        r.status,
+                        StatusCode::SEE_OTHER,
+                        "{method} {path} {cookie:?}"
+                    );
+                    assert_eq!(r.headers[LOCATION], "/sign-in", "{method} {path}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_paths() {
+        let fx = fixture();
+        let page = send(&fx.app, "GET", "/sign-in", &[], "").await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("TEST"));
+        let js = send(&fx.app, "GET", "/assets/app.js", &[], "").await;
+        assert_eq!((js.status, js.body.as_str()), (StatusCode::OK, "APPJS"));
+        for method in ["GET", "PUT", "DELETE"] {
+            let r = send(&fx.app, method, "/api/sign-in", &[], "").await;
+            assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_in_flow_and_sign_out() {
+        let fx = fixture();
+        let cookie = sign_in(&fx).await;
+        let auth = [("cookie", cookie.as_str())];
+        let home = send(&fx.app, "GET", "/", &auth, "").await;
+        assert_eq!(home.status, StatusCode::OK);
+        assert!(home.body.contains("TEST"));
+        let nope = send(&fx.app, "GET", "/api/nope", &auth, "").await;
+        assert_eq!(nope.status, StatusCode::NOT_FOUND);
+        assert!(!nope.body.contains("TEST"));
+        let headers = [
+            ("cookie", cookie.as_str()),
+            ("content-type", JSON),
+            ("x-forwarded-proto", "https"),
+        ];
+        let out = send(&fx.app, "POST", "/api/sign-out", &headers, "{}").await;
+        assert_eq!(out.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            set_cookies(&out),
+            ["entertainarr_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure"]
+        );
+        let me = send(&fx.app, "GET", "/api/me", &auth, "").await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(rows(&fx), 0);
+    }
+
+    #[tokio::test]
+    async fn csrf_requires_json() {
+        let fx = fixture();
+        let cookie = sign_in(&fx).await;
+        let unsafe_methods = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+        for path in ["/api/nope", "/api/sign-out"] {
+            for method in unsafe_methods {
+                for content_type in [
+                    Some("application/x-www-form-urlencoded"),
+                    Some("text/plain"),
+                    None,
+                ] {
+                    let mut headers = vec![("cookie", cookie.as_str())];
+                    headers.extend(content_type.map(|c| ("content-type", c)));
+                    let r = send(&fx.app, method, path, &headers, "x=1").await;
+                    assert_eq!(
+                        r.status,
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "{method} {path} {content_type:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(rows(&fx), 1);
+        let me = send(
+            &fx.app,
+            "GET",
+            "/api/me",
+            &[("cookie", cookie.as_str())],
+            "",
+        )
+        .await;
+        assert_eq!(me.status, StatusCode::OK);
+        let json = [("cookie", cookie.as_str()), ("content-type", JSON)];
+        for method in unsafe_methods {
+            let r = send(&fx.app, method, "/api/nope", &json, "{}").await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} /api/nope");
+        }
+        for method in ["PUT", "PATCH", "DELETE", "OPTIONS"] {
+            let r = send(&fx.app, method, "/api/sign-out", &json, "{}").await;
+            assert_eq!(
+                r.status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} /api/sign-out"
+            );
+        }
+        let charset = [
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/json; charset=utf-8"),
+        ];
+        let out = send(&fx.app, "POST", "/api/sign-out", &charset, "{}").await;
+        assert_eq!(out.status, StatusCode::NO_CONTENT);
+        let form = send(
+            &fx.app,
+            "POST",
+            "/api/sign-in",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "username=admin&password=x",
+        )
+        .await;
+        assert_eq!(form.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!form.headers.contains_key(SET_COOKIE));
+    }
+
+    fn raw_get(addr: std::net::SocketAddr, path: &str, cookie: Option<&str>) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        let cookie = cookie.map_or_else(String::new, |c| format!("Cookie: {c}\r\n"));
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: test\r\n{cookie}Connection: close\r\n\r\n"
+        )
+        .expect("write");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("read");
+        assert!(out.starts_with("HTTP/1.1 "), "no response for {path}");
+        out
+    }
+
+    #[tokio::test]
+    async fn no_traversal() {
+        let fx = fixture();
+        let cookie = sign_in(&fx).await;
+        let leaks = |body: &str| body.contains(SENTINEL) || body.contains("\"username\"");
+        // Percent-encoded forms go straight to the router; http::Uri keeps them as written.
+        let encoded = [
+            "/%2e%2e/secret.txt",
+            "/assets/%2e%2e/%2e%2e/secret.txt",
+            "/assets/..%2f..%2fsecret.txt",
+        ];
+        for path in encoded {
+            for headers in [vec![], vec![("cookie", cookie.as_str())]] {
+                let r = send(&fx.app, "GET", path, &headers, "").await;
+                assert!(!r.status.is_server_error(), "{path}");
+                assert!(!leaks(&r.body), "{path}");
+            }
+        }
+        // Raw `..` segments cannot be sent reliably through a Request; use a real socket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = fx.app.clone();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let raw = [
+            "/../secret.txt",
+            "/assets/../../secret.txt",
+            "/assets/../api/me",
+        ];
+        let web_dir = fx.web_dir.clone();
+        let results = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for path in raw {
+                for cookie in [None, Some(cookie.as_str())] {
+                    out.push((path, raw_get(addr, path, cookie)));
+                }
+            }
+            out
+        })
+        .await
+        .expect("join");
+        assert!(web_dir.parent().expect("root").join("secret.txt").exists());
+        assert_eq!(results.len(), 6);
+        for (path, response) in results {
+            assert!(!leaks(&response), "{path}: {response}");
+        }
+    }
+}
