@@ -23,7 +23,7 @@ struct Raw {
     admin: Option<RawAdmin>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAdmin {
     username: Option<String>,
@@ -62,10 +62,7 @@ fn non_empty(
 /// Returns a message naming the field when it is missing, empty or malformed.
 pub fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
     let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
-    let admin = raw.admin.unwrap_or(RawAdmin {
-        username: None,
-        password_hash: None,
-    });
+    let admin = raw.admin.unwrap_or_default();
     let listen = required(&env, "ENTERTAINARR_LISTEN", "listen", raw.listen)?;
     let listen = listen
         .parse()
