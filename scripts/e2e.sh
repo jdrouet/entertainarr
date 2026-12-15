@@ -103,4 +103,10 @@ expect_status 204 "$s" "sign-out"
 s=$(req GET /api/me -H "cookie: $cookie") || fail "/api/me after sign-out request"
 expect_status 401 "$s" "/api/me after sign-out"
 
+sed 's|^password_hash = .*|password_hash = "not-a-hash"|' "$dir/config.toml" >"$dir/bad.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/bad.toml" timeout 10 "$bin" 2>"$dir/bad.log" || status=$?
+[ "$status" = 1 ] || fail "invalid password hash: want exit 1, got $status"
+grep -qF 'Error: "invalid admin password hash: ' "$dir/bad.log" || fail "invalid password hash: unexpected stderr: $(cat "$dir/bad.log")"
+
 echo "e2e: ok"

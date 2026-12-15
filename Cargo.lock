@@ -185,6 +185,7 @@ dependencies = [
  "entertainarr-sqlite",
  "getrandom",
  "serde",
+ "thiserror",
  "tokio",
  "toml",
 ]
@@ -195,6 +196,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -217,6 +219,7 @@ dependencies = [
  "entertainarr-core",
  "rusqlite",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]

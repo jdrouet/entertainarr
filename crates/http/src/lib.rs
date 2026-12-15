@@ -175,7 +175,7 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use axum::body::{Body, to_bytes};
-    use entertainarr_core::{Admin, Error, hash_password};
+    use entertainarr_core::{Admin, Error, Username, hash_password};
     use tower::ServiceExt;
 
     use super::*;
@@ -231,7 +231,7 @@ mod tests {
         std::fs::write(web_dir.join("index.html"), "<div id=\"app\">TEST</div>").expect("index");
         std::fs::write(web_dir.join("assets/app.js"), "APPJS").expect("js");
         let hash = hash_password("correct horse", &[7; 16]).expect("hash");
-        let admin = Admin::new("admin".into(), hash).expect("admin");
+        let admin = Admin::new(Username::new("admin".into()).expect("username"), hash);
         let store = Fake::default();
         let rows = Arc::clone(&store.0);
         let auth = Auth::new(

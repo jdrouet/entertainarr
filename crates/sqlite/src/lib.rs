@@ -7,8 +7,13 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use entertainarr_core::{Error, SessionStore};
+use entertainarr_core::{Error as CoreError, SessionStore};
 use rusqlite::{Connection, OptionalExtension, params};
+
+/// The database could not be opened or its schema created.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct Error(#[from] rusqlite::Error);
 
 #[derive(Debug)]
 pub struct Sqlite {
@@ -20,7 +25,7 @@ impl Sqlite {
     ///
     /// # Errors
     /// Returns an error if the file cannot be opened or the schema cannot be created.
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+    pub fn open(path: &Path) -> Result<Self, Error> {
         let conn = Connection::open(path)?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions (\
@@ -39,22 +44,18 @@ impl Sqlite {
     }
 }
 
-fn err(e: &rusqlite::Error) -> Error {
-    Error(e.to_string())
-}
-
 impl SessionStore for Sqlite {
-    fn insert(&self, token_hash: &[u8], expires_at: i64) -> Result<(), Error> {
+    fn insert(&self, token_hash: &[u8], expires_at: i64) -> Result<(), CoreError> {
         self.conn()
             .execute(
                 "INSERT INTO sessions (token_hash, expires_at) VALUES (?1, ?2)",
                 params![token_hash, expires_at],
             )
             .map(|_| ())
-            .map_err(|e| err(&e))
+            .map_err(|_| CoreError::Store)
     }
 
-    fn expires_at(&self, token_hash: &[u8]) -> Result<Option<i64>, Error> {
+    fn expires_at(&self, token_hash: &[u8]) -> Result<Option<i64>, CoreError> {
         self.conn()
             .query_row(
                 "SELECT expires_at FROM sessions WHERE token_hash = ?1",
@@ -62,24 +63,24 @@ impl SessionStore for Sqlite {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| err(&e))
+            .map_err(|_| CoreError::Store)
     }
 
-    fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
+    fn delete(&self, token_hash: &[u8]) -> Result<(), CoreError> {
         self.conn()
             .execute(
                 "DELETE FROM sessions WHERE token_hash = ?1",
                 params![token_hash],
             )
             .map(|_| ())
-            .map_err(|e| err(&e))
+            .map_err(|_| CoreError::Store)
     }
 
-    fn delete_expired(&self, now: i64) -> Result<(), Error> {
+    fn delete_expired(&self, now: i64) -> Result<(), CoreError> {
         self.conn()
             .execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
             .map(|_| ())
-            .map_err(|e| err(&e))
+            .map_err(|_| CoreError::Store)
     }
 }
 

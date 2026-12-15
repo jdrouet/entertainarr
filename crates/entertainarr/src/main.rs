@@ -15,7 +15,7 @@ use entertainarr_http::router;
 use entertainarr_sqlite::Sqlite;
 
 fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
-    getrandom::fill(buf).map_err(|e| Error(e.to_string()))
+    getrandom::fill(buf).map_err(|_| Error::Entropy)
 }
 
 fn now() -> i64 {
@@ -37,22 +37,27 @@ fn print_password_hash() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut salt = [0u8; 16];
     fill_random(&mut salt)?;
-    println!("{}", hash_password(password, &salt)?);
+    println!("{}", hash_password(password, &salt)?.as_str());
     Ok(())
 }
 
 #[tokio::main]
+async fn main() -> Result<(), String> {
+    // Report the message text, not the error's Debug form.
+    run().await.map_err(|e| e.to_string())
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "the listen address is the binary's only log line"
 )]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
         return print_password_hash();
     }
     let path = std::env::var("ENTERTAINARR_CONFIG").unwrap_or_else(|_| "entertainarr.toml".into());
     let config = config::load(&PathBuf::from(path), |k| std::env::var(k).ok())?;
-    let admin = Admin::new(config.admin_username, config.admin_password_hash)?;
+    let admin = Admin::new(config.admin_username, config.admin_password_hash);
     let store = Sqlite::open(&config.database)?;
     let auth = Arc::new(Auth::new(admin, store, fill_random, now));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
