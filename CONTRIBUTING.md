@@ -1,0 +1,48 @@
+# Contributing to entertainarr
+
+The glossary is in `CONTEXT.md` and the decisions are in `docs/adr/`. Use the glossary's terms in code, issues and PRs.
+
+## Architecture
+
+Hexagonal, enforced by crates (ADR-0002):
+
+- `crates/core` holds the domain, the use cases and the port traits. It has no I/O, no async runtime and no adapter dependency. The clock and randomness are passed in from outside.
+- Adapter crates (`sqlite`, `http`, and the ones to come) implement ports and depend on `core`, never on each other.
+- The binary (`crates/entertainarr`) only reads configuration, builds adapters and wires them in. Entry points (binary, route handlers) call use cases. They contain no policy, and they never call adapter methods beyond construction.
+
+## Small PRs
+
+- A story ships as a series of small PRs, normally one per plan task. Each PR is green and safe to merge on its own, and leaves `main` working.
+- Aim for under about 400 changed lines per PR, not counting lockfiles and generated files. Split anything bigger.
+- Every PR except the story's last says `Part of #<n>`. The last says `Closes #<n>`.
+- Open each PR against `main` once the previous one has merged. Do not stack PRs.
+
+## Tests
+
+- Every behaviour change comes with a test that fails before the change. The PR shows that red run.
+- Use cases are tested in `core` with in-memory fakes of their ports. Adapters are tested against the real thing: SQLite in a temporary file, HTTP routes through the router. Each user-facing flow keeps an end-to-end check in `scripts/e2e.sh`.
+- Tests name the behaviour they check (`wrong_password_creates_no_session`), not the function they call.
+- Bug fixes start with a test that reproduces the bug.
+
+## Idiomatic Rust
+
+- No `unwrap`, `expect`, `panic!` or `todo!` outside tests and provably unreachable cases. Return errors instead.
+- Each crate defines typed errors (`thiserror` in libraries). `anyhow`-style catch-all errors are only allowed in the binary.
+- Prefer newtypes for identifiers and validated values (`Username`, `TmdbId`) over bare `String` or `i64`.
+- Borrow rather than clone. Take `&str` or `impl AsRef<…>` at boundaries, and return owned values.
+- An `#[allow(…)]` is not acceptable. Use `#[expect(…, reason = "…")]`, and only when the lint is wrong for that line.
+- Every crate opts in to the workspace lints with `[lints] workspace = true`.
+
+## Web (Svelte)
+
+- TypeScript in strict mode. ESLint and Prettier must pass with no warnings.
+
+## Gate
+
+`just check` is the gate, and CI runs the same command with `RUSTFLAGS=-Dwarnings`. Judge it by its exit status, never by the last lines of its output.
+
+## Git
+
+- Commit subjects and PR titles use conventional commits (`type(scope): …`).
+- PRs merge with a merge commit, never a squash or rebase.
+- No AI attribution in commits, PRs or comments.
