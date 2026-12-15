@@ -24,6 +24,15 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.4
       - run: just check
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report/
+            web/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
       # Runs after a failed `just check` too, so coverage is still reported.
       - if: ${{ !cancelled() }}
         run: just coverage
