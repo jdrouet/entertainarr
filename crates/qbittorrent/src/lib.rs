@@ -107,9 +107,7 @@ impl QBittorrent {
             _ => Err(()),
         }
     }
-}
 
-impl QBittorrent {
     async fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -719,6 +717,10 @@ mod tests {
             vec![info("rel"), listing(&[("a.mkv", 1, 1.0)])],
             vec![info("/data/dl"), http("404 Not Found", "", "[]")],
             vec![info("/data/dl"), ok("not json")],
+            vec![
+                ok(&format!(r#"[{{"hash":"{B}","save_path":"/data/dl"}}]"#)),
+                listing(&[("a.mkv", 1, 1.0)]),
+            ],
         ];
         for (row, replies) in rows.into_iter().enumerate() {
             let stub = stub(replies).await;
