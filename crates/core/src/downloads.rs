@@ -1025,6 +1025,27 @@ mod tests {
     }
 
     #[test]
+    fn import_error_on_a_search_that_sent_nothing_is_not_shown() {
+        let rig = rig();
+        for (number, outcome) in [(1, SearchOutcome::Failed), (2, SearchOutcome::NotFound)] {
+            let (season, number) = key(1, number);
+            let search = LastSearch {
+                at: 10,
+                outcome,
+                import_error: Some("disk full".to_owned()),
+            };
+            block_on(rig.store.record_search(show_id(), season, number, &search)).expect("record");
+        }
+        assert_eq!(
+            states(&rig),
+            [
+                Some(Download::Failed { searched_at: 10 }),
+                Some(Download::NotFound { searched_at: 10 })
+            ]
+        );
+    }
+
+    #[test]
     fn one_episode_list_reads_the_clock_once() {
         static READS: AtomicUsize = AtomicUsize::new(0);
         fn counted() -> i64 {
