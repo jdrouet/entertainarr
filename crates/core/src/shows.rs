@@ -139,6 +139,24 @@ fn days_in_month(year: u16, month: u8) -> u8 {
     }
 }
 
+/// A two-letter country code, stored lowercase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountryCode(String);
+
+impl CountryCode {
+    /// Returns `None` unless `s` is exactly 2 ASCII letters.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        (s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+            .then(|| Self(s.to_ascii_lowercase()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// What a search lists and a Subscription shows for a Show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowSummary {
@@ -146,6 +164,7 @@ pub struct ShowSummary {
     pub title: String,
     pub first_air_date: Option<AirDate>,
     pub poster_url: Option<String>,
+    pub origin_country: Option<CountryCode>,
 }
 
 /// One Episode of a Show.
@@ -528,6 +547,18 @@ mod tests {
             title: title.to_owned(),
             first_air_date: None,
             poster_url: poster.map(str::to_owned),
+            origin_country: None,
+        }
+    }
+
+    #[test]
+    fn country_code_is_two_ascii_letters_lowercased() {
+        assert_eq!(
+            CountryCode::parse("US").as_ref().map(CountryCode::as_str),
+            Some("us")
+        );
+        for bad in ["USA", "u1", "", "é", "ée"] {
+            assert_eq!(CountryCode::parse(bad), None, "{bad:?}");
         }
     }
 

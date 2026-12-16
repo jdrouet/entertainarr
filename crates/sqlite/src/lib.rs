@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    AirDate, Episode, EpisodeNumber, Error as CoreError, InfoHash, LastSearch, PasswordHash,
-    SearchOutcome, SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary, TmdbId, User,
-    UserId, UserStore, Username,
+    AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash, LastSearch,
+    PasswordHash, SearchOutcome, SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary,
+    TmdbId, User, UserId, UserStore, Username,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -164,13 +164,14 @@ impl ShowStore for Sqlite {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         let summary = &show.summary;
         let created = sqlx::query(
-            "INSERT INTO shows (tmdb_id, title, first_air_date, poster_url) \
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(tmdb_id) DO NOTHING",
+            "INSERT INTO shows (tmdb_id, title, first_air_date, poster_url, origin_country) \
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(tmdb_id) DO NOTHING",
         )
         .bind(i64::from(summary.id.get()))
         .bind(&summary.title)
         .bind(summary.first_air_date.map(|date| date.to_string()))
         .bind(summary.poster_url.as_deref())
+        .bind(summary.origin_country.as_ref().map(CountryCode::as_str))
         .execute(&mut *tx)
         .await
         .map_err(store_err)?
@@ -198,19 +199,23 @@ impl ShowStore for Sqlite {
     }
 
     async fn list_shows(&self) -> Result<Vec<ShowSummary>, CoreError> {
-        let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT tmdb_id, title, first_air_date, poster_url FROM shows ORDER BY title, tmdb_id",
+        let rows: Vec<ShowRow> = sqlx::query_as(
+            "SELECT tmdb_id, title, first_air_date, poster_url, origin_country \
+                 FROM shows ORDER BY title, tmdb_id",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(store_err)?;
         rows.into_iter()
-            .map(|(id, title, first_air_date, poster_url)| {
+            .map(|(id, title, first_air_date, poster_url, origin_country)| {
                 Ok(ShowSummary {
                     id: TmdbId::new(narrow(id)?).ok_or(CoreError::Store)?,
                     title,
                     first_air_date: air_date(first_air_date)?,
                     poster_url,
+                    origin_country: origin_country
+                        .map(|code| CountryCode::parse(&code).ok_or(CoreError::Store))
+                        .transpose()?,
                 })
             })
             .collect()
@@ -367,6 +372,9 @@ impl ShowStore for Sqlite {
     }
 }
 
+/// `shows` columns: id, title, first air date, poster, origin country.
+type ShowRow = (i64, String, Option<String>, Option<String>, Option<String>);
+
 fn store_err(_: sqlx::Error) -> CoreError {
     CoreError::Store
 }
@@ -452,8 +460,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 3);
-        assert_eq!(succeeded, 3);
+        assert_eq!(applied, 4);
+        assert_eq!(succeeded, 4);
     }
 
     #[tokio::test]
@@ -655,6 +663,7 @@ mod tests {
                 title: title.into(),
                 first_air_date: None,
                 poster_url: None,
+                origin_country: None,
             },
             episodes,
         }
@@ -893,6 +902,34 @@ mod tests {
             };
             assert!(matches!(read, Err(CoreError::Store)), "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn origin_country_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let mut with = show(1, "A", vec![]);
+        with.summary.origin_country = CountryCode::parse("GB");
+        store.insert_show(&with).await.expect("insert");
+        store
+            .insert_show(&show(2, "B", vec![]))
+            .await
+            .expect("insert");
+        let listed = store.list_shows().await.expect("list");
+        let codes: Vec<_> = listed.iter().map(|s| s.origin_country.clone()).collect();
+        assert_eq!(codes, [CountryCode::parse("gb"), None]);
+    }
+
+    #[tokio::test]
+    async fn corrupt_origin_country_is_a_store_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "INSERT INTO shows (tmdb_id, title, origin_country) VALUES (1, 's', 'usa')",
+        )
+        .await;
+        assert!(matches!(store.list_shows().await, Err(CoreError::Store)));
     }
 
     fn infohash(c: char) -> InfoHash {
