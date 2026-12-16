@@ -154,7 +154,7 @@ pub trait UserStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be read.
     fn list_users(&self) -> impl Future<Output = Result<Vec<User>, Error>> + Send;
-    /// Returns `false` for an unknown id. The User's sessions are removed with them.
+    /// Returns `false` for an unknown id. The User's sessions and Watched marks are removed with them.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.

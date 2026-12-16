@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session, user and Show ports.
+//! SQLite adapter for the core session, user, Show and Watched ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -9,7 +9,7 @@ use std::path::Path;
 use entertainarr_core::{
     AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash, LastSearch,
     PasswordHash, SearchOutcome, SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary,
-    TmdbId, User, UserId, UserStore, Username,
+    TmdbId, User, UserId, UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -425,6 +425,77 @@ impl ShowStore for Sqlite {
     }
 }
 
+impl WatchedStore for Sqlite {
+    async fn watched(
+        &self,
+        user: UserId,
+        show: TmdbId,
+    ) -> Result<Vec<(SeasonNumber, EpisodeNumber)>, CoreError> {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT season, number FROM watched WHERE user_id = ?1 AND show_id = ?2",
+        )
+        .bind(user.get())
+        .bind(i64::from(show.get()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(season, number)| {
+                Ok((
+                    SeasonNumber::new(narrow(season)?),
+                    EpisodeNumber::new(narrow(number)?),
+                ))
+            })
+            .collect()
+    }
+
+    async fn mark_watched(
+        &self,
+        user: UserId,
+        show: TmdbId,
+        episodes: &[(SeasonNumber, EpisodeNumber)],
+    ) -> Result<(), CoreError> {
+        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        for (season, number) in episodes {
+            sqlx::query(
+                "INSERT INTO watched (user_id, show_id, season, number) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(user.get())
+            .bind(i64::from(show.get()))
+            .bind(i64::from(season.get()))
+            .bind(i64::from(number.get()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)
+    }
+
+    async fn unmark_watched(
+        &self,
+        user: UserId,
+        show: TmdbId,
+        episodes: &[(SeasonNumber, EpisodeNumber)],
+    ) -> Result<(), CoreError> {
+        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        for (season, number) in episodes {
+            sqlx::query(
+                "DELETE FROM watched \
+                 WHERE user_id = ?1 AND show_id = ?2 AND season = ?3 AND number = ?4",
+            )
+            .bind(user.get())
+            .bind(i64::from(show.get()))
+            .bind(i64::from(season.get()))
+            .bind(i64::from(number.get()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)
+    }
+}
+
 /// `shows` columns: id, title, first air date, poster, origin country.
 type ShowRow = (i64, String, Option<String>, Option<String>, Option<String>);
 
@@ -516,8 +587,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 5);
-        assert_eq!(succeeded, 5);
+        assert_eq!(applied, 6);
+        assert_eq!(succeeded, 6);
     }
 
     #[tokio::test]
@@ -1492,6 +1563,131 @@ mod tests {
             .await;
             let read = store.searches(tmdb(1)).await;
             assert!(matches!(read, Err(CoreError::Store)), "{set}");
+        }
+    }
+
+    type Key = (SeasonNumber, EpisodeNumber);
+
+    fn key(season: u16, number: u16) -> Key {
+        (SeasonNumber::new(season), EpisodeNumber::new(number))
+    }
+
+    async fn marked(store: &Sqlite, user: UserId, show: u32) -> Vec<Key> {
+        let mut keys = store.watched(user, tmdb(show)).await.expect("watched");
+        keys.sort();
+        keys
+    }
+
+    async fn mark(store: &Sqlite, user: UserId, show: u32, keys: &[Key]) {
+        store
+            .mark_watched(user, tmdb(show), keys)
+            .await
+            .expect("mark");
+    }
+
+    #[tokio::test]
+    async fn watched_marks_are_per_user_and_per_show() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        mark(&store, alice, 1, &[key(1, 1), key(1, 2)]).await;
+        mark(&store, alice, 2, &[key(1, 1)]).await;
+        mark(&store, bob, 1, &[key(2, 1)]).await;
+        assert_eq!(marked(&store, alice, 1).await, [key(1, 1), key(1, 2)]);
+        assert_eq!(marked(&store, bob, 1).await, [key(2, 1)]);
+        assert_eq!(marked(&store, alice, 2).await, [key(1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn marking_twice_keeps_one_mark() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        mark(&store, alice, 1, &[key(1, 1)]).await;
+        mark(&store, alice, 1, &[key(1, 1)]).await;
+        let path = dir.path().join("db.sqlite");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM watched").await, 1);
+    }
+
+    #[tokio::test]
+    async fn unmarking_removes_only_those_marks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        mark(&store, alice, 1, &[key(1, 1), key(1, 2), key(2, 1)]).await;
+        mark(&store, bob, 1, &[key(1, 1), key(1, 2)]).await;
+        mark(&store, alice, 2, &[key(1, 1)]).await;
+        for _ in 0..2 {
+            store
+                .unmark_watched(alice, tmdb(1), &[key(1, 1)])
+                .await
+                .expect("unmark");
+            assert_eq!(marked(&store, alice, 1).await, [key(1, 2), key(2, 1)]);
+            assert_eq!(marked(&store, alice, 2).await, [key(1, 1)]);
+            assert_eq!(marked(&store, bob, 1).await, [key(1, 1), key(1, 2)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_user_removes_their_marks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        mark(&store, alice, 1, &[key(1, 1)]).await;
+        mark(&store, bob, 1, &[key(1, 1)]).await;
+        assert!(store.delete_user(alice).await.expect("delete"));
+        let path = dir.path().join("db.sqlite");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM watched").await, 1);
+        assert_eq!(marked(&store, bob, 1).await, [key(1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_keeps_watched_marks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        store
+            .insert_show(&show(1, "Show", vec![episode(1, 1, "a", None)]))
+            .await
+            .expect("insert");
+        mark(&store, alice, 1, &[key(1, 1)]).await;
+        assert!(store.delete_show(tmdb(1)).await.expect("delete"));
+        assert_eq!(marked(&store, alice, 1).await, [key(1, 1)]);
+        store
+            .insert_show(&show(1, "Show", vec![episode(1, 1, "a", None)]))
+            .await
+            .expect("insert again");
+        assert_eq!(marked(&store, alice, 1).await, [key(1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_mark_needs_an_existing_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let result = store
+            .mark_watched(UserId::new(99), tmdb(1), &[key(1, 1)])
+            .await;
+        assert!(matches!(result, Err(CoreError::Store)));
+        let path = dir.path().join("db.sqlite");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM watched").await, 0);
+    }
+
+    #[tokio::test]
+    async fn corrupt_watched_row_is_a_store_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let sql = format!(
+            "INSERT INTO watched VALUES ({0}, 1, -1, 1), ({0}, 2, 1, -1)",
+            alice.get()
+        );
+        raw_exec(&dir.path().join("db.sqlite"), &sql).await;
+        for show in [1, 2] {
+            let read = store.watched(alice, tmdb(show)).await;
+            assert!(matches!(read, Err(CoreError::Store)), "show {show}");
         }
     }
 }
