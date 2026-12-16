@@ -9,9 +9,33 @@
     title: string
     air_date: string | null
     status: 'library' | 'wanted' | 'not_aired'
+    download: Download | null
   }
 
+  type Download =
+    | { state: 'searching' }
+    | { state: 'downloading'; progress: number | null }
+    | { state: 'not_found' | 'failed'; searched_at: number }
+
   const text = { library: 'In Library', wanted: 'Wanted', not_aired: 'Not aired yet' }
+
+  function isDownload(v: unknown): v is Download {
+    if (typeof v !== 'object' || v === null || !('state' in v)) return false
+    if (v.state === 'searching') return true
+    if (v.state === 'downloading')
+      return (
+        'progress' in v &&
+        (v.progress === null ||
+          (Number.isInteger(v.progress) && Number(v.progress) >= 0 && Number(v.progress) <= 100))
+      )
+    return (
+      (v.state === 'not_found' || v.state === 'failed') &&
+      'searched_at' in v &&
+      typeof v.searched_at === 'number' &&
+      Number.isInteger(v.searched_at) &&
+      Number.isFinite(new Date(v.searched_at * 1000).getTime())
+    )
+  }
 
   function isEpisode(v: unknown): v is Episode {
     return (
@@ -26,7 +50,9 @@
       'air_date' in v &&
       (v.air_date === null || typeof v.air_date === 'string') &&
       'status' in v &&
-      (v.status === 'library' || v.status === 'wanted' || v.status === 'not_aired')
+      (v.status === 'library' || v.status === 'wanted' || v.status === 'not_aired') &&
+      'download' in v &&
+      (v.download === null || isDownload(v.download))
     )
   }
 
@@ -34,33 +60,75 @@
   let title = $state('Episodes')
   let episodes = $state<Episode[] | null>(null)
   let error = $state('')
+  let refreshFailed = $state(false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let unmounted = false
   const seasons = $derived([...new Set((episodes ?? []).map((e) => e.season))])
+  const active = $derived(
+    !missing &&
+      (episodes ?? []).some(
+        (e) =>
+          e.status === 'wanted' &&
+          (e.download?.state === 'searching' || e.download?.state === 'downloading'),
+      ),
+  )
 
-  async function load() {
-    if (!/^\d+$/.test(id)) {
-      missing = true
-      return
-    }
-    const list = call('GET', '/api/subscriptions')
-      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
-      .catch(() => null)
+  const lastSearch = ' · last search '
+  const stamp = (seconds: number) => new Date(seconds * 1000)
+
+  function note(d: Download) {
+    if (d.state === 'searching') return 'Searching…'
+    if (d.state === 'downloading')
+      return d.progress === null ? 'Downloading' : `Downloading ${String(d.progress)}%`
+    return d.state === 'failed' ? 'Search failed' : 'No release found'
+  }
+
+  function fail() {
+    if (episodes === null) error = 'Something went wrong. Try again.'
+    else refreshFailed = true
+  }
+
+  async function loadEpisodes() {
     try {
       const res = await call('GET', `/api/subscriptions/${id}/episodes`)
       const body: unknown = res.ok ? await res.json() : null
-      if (res.status === 404 || res.status === 400) missing = true
-      else if (Array.isArray(body) && body.every(isEpisode)) episodes = body
-      else if (res.status !== 401) error = 'Something went wrong. Try again.'
+      if ((res.status === 404 || res.status === 400) && episodes === null) missing = true
+      else if (Array.isArray(body) && body.every(isEpisode)) {
+        episodes = body
+        refreshFailed = false
+      } else if (res.status !== 401) fail()
     } catch {
-      error = 'Something went wrong. Try again.'
+      fail()
     }
-    const shows = await list
-    const found = Array.isArray(shows)
-      ? shows.filter(isShow).find((s) => s.tmdb_id === Number(id))
-      : undefined
-    if (found) title = label(found)
+    if (active && !unmounted) timer = setTimeout(() => void loadEpisodes(), 5000)
   }
 
-  void load()
+  async function loadTitle() {
+    try {
+      const res = await call('GET', '/api/subscriptions')
+      const shows: unknown = res.ok ? await res.json() : null
+      const found = Array.isArray(shows)
+        ? shows.filter(isShow).find((s) => s.tmdb_id === Number(id))
+        : undefined
+      if (found) title = label(found)
+    } catch {
+      // The heading keeps its default.
+    }
+  }
+
+  function start() {
+    if (/^\d+$/.test(id)) {
+      void loadEpisodes()
+      void loadTitle()
+    } else missing = true
+  }
+
+  start()
+
+  $effect(() => () => {
+    unmounted = true
+    clearTimeout(timer)
+  })
 </script>
 
 {#if missing}
@@ -76,11 +144,26 @@
   {:else if episodes.length === 0}
     <p>No Episodes yet.</p>
   {:else}
+    {#if refreshFailed}
+      <p role="alert">Could not refresh the Episodes. Retrying.</p>
+    {/if}
     {#each seasons as season (season)}
       <h2>Season {season}</h2>
       <ol>
         {#each episodes.filter((e) => e.season === season) as e (e.number)}
-          <li>{e.number}. {e.title} · {e.air_date ?? 'Air date unknown'} · {text[e.status]}</li>
+          <li>
+            {e.number}. {e.title} · {e.air_date ?? 'Air date unknown'} · {text[
+              e.status
+            ]}{#if e.status === 'wanted' && e.download}{@const d = e.download}{' · ' +
+                note(d)}{#if 'searched_at' in d}{lastSearch}<time
+                  datetime={stamp(d.searched_at).toISOString()}
+                >
+                  {stamp(d.searched_at).toLocaleString(undefined, {
+                    dateStyle: 'medium',
+                    timeStyle: 'short',
+                  })}
+                </time>{/if}{/if}
+          </li>
         {/each}
       </ol>
     {/each}

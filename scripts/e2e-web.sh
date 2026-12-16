@@ -97,6 +97,6 @@ version=$(node -p "require('./web/node_modules/@playwright/test/package.json').v
 status=0
 docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e BASE_URL="http://$addr" -v "$PWD/web:/web" -w /web \
-  "mcr.microsoft.com/playwright:v$version-noble" node_modules/.bin/playwright test || status=$?
+  "mcr.microsoft.com/playwright:v$version-noble" node_modules/.bin/playwright test "$@" || status=$?
 if [ "$status" -ne 0 ]; then cat "$log" >&2; fi
 exit "$status"
