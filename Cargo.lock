@@ -303,6 +303,8 @@ dependencies = [
  "axum",
  "entertainarr-core",
  "entertainarr-http",
+ "entertainarr-prowlarr",
+ "entertainarr-qbittorrent",
  "entertainarr-sqlite",
  "entertainarr-tmdb",
  "getrandom 0.4.4",

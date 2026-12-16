@@ -43,6 +43,8 @@ listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
 tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
+prowlarr = { url = "http://127.0.0.1:9", api_key = "e2e-prowlarr-key" }
+torrent = { url = "http://127.0.0.1:9" }
 
 [admin]
 username = "admin"
@@ -50,7 +52,8 @@ password_hash = "$hash"
 CONFIG
 
 log="$dir/log"
-ENTERTAINARR_CONFIG="$dir/config.toml" env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL "$bin" 2>"$log" &
+ENTERTAINARR_CONFIG="$dir/config.toml" env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL \
+  -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD "$bin" 2>"$log" &
 pid=$!
 addr=
 for _ in $(seq 50); do

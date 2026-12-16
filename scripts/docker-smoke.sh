@@ -45,6 +45,8 @@ cat >"$dir/config/entertainarr.toml" <<EOF
 listen = "0.0.0.0:8080"
 database = "/data/entertainarr.sqlite"
 tmdb = { access_token = "smoke-dummy-token" }
+prowlarr = { url = "http://127.0.0.1:9", api_key = "smoke-dummy-key" }
+torrent = { url = "http://127.0.0.1:9" }
 
 [admin]
 username = "admin"

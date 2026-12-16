@@ -36,6 +36,15 @@ password_hash = "$argon2id$..."
 
 [tmdb]
 access_token = "..."
+
+[prowlarr]
+url = "http://prowlarr:9696"
+api_key = "..."
+
+[torrent]
+url = "http://qbittorrent:8080"
+username = "..."
+password = "..."
 ```
 
 Each key can be overridden by an environment variable, which takes precedence over the file.
@@ -49,8 +58,15 @@ Each key can be overridden by an environment variable, which takes precedence ov
 | `admin.password_hash` | `ENTERTAINARR_ADMIN_PASSWORD_HASH` | required                     |
 | `tmdb.base_url`       | `ENTERTAINARR_TMDB_BASE_URL`       | `https://api.themoviedb.org` |
 | `tmdb.access_token`   | `ENTERTAINARR_TMDB_ACCESS_TOKEN`   | required                     |
+| `prowlarr.url`        | `ENTERTAINARR_PROWLARR_URL`        | required                     |
+| `prowlarr.api_key`    | `ENTERTAINARR_PROWLARR_API_KEY`    | required                     |
+| `torrent.url`         | `ENTERTAINARR_TORRENT_URL`         | required                     |
+| `torrent.username`    | `ENTERTAINARR_TORRENT_USERNAME`    | none                         |
+| `torrent.password`    | `ENTERTAINARR_TORRENT_PASSWORD`    | none                         |
 
 `tmdb.access_token` is a TMDB API Read Access Token. The app refuses to start without it.
+
+The `[prowlarr]` and `[torrent]` sections are both required, and the app refuses to start without them. The torrent username and password are optional, but set both or neither. The Prowlarr and torrent base URLs must be exact, because the app follows no redirects. Both URLs must be `http` or `https`.
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 
