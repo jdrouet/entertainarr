@@ -399,17 +399,14 @@ impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::collections::btree_map::Entry;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::block_on;
+    use crate::fakes::FakeStore;
 
     const NOW: i64 = 1_718_452_800;
-
-    type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
 
     #[derive(Clone, Default)]
     struct FakeMetadata {
@@ -437,89 +434,6 @@ mod tests {
             }
             let shows = self.shows.lock().expect("lock");
             Ok(shows.iter().find(|s| s.summary.id == id).cloned())
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct FakeStore {
-        rows: Rows,
-        fail: bool,
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "fakes keep the async signature of the port"
-    )]
-    impl ShowStore for FakeStore {
-        async fn insert_show(&self, show: &Show) -> Result<bool, Error> {
-            if self.fail {
-                return Err(Error::Store);
-            }
-            let mut rows = self.rows.lock().expect("lock");
-            let Entry::Vacant(slot) = rows.entry(show.summary.id.get()) else {
-                return Ok(false);
-            };
-            let mut episodes: Vec<_> = show.episodes.iter().cloned().map(|e| (e, false)).collect();
-            episodes.sort_by_key(|(e, _)| (e.season, e.number));
-            slot.insert((show.summary.clone(), episodes));
-            Ok(true)
-        }
-        async fn list_shows(&self) -> Result<Vec<ShowSummary>, Error> {
-            if self.fail {
-                return Err(Error::Store);
-            }
-            let rows = self.rows.lock().expect("lock");
-            let mut shows: Vec<_> = rows.values().map(|(s, _)| s.clone()).collect();
-            shows.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id)));
-            Ok(shows)
-        }
-        async fn show_episodes(&self, id: TmdbId) -> Result<Option<Vec<(Episode, bool)>>, Error> {
-            if self.fail {
-                return Err(Error::Store);
-            }
-            let rows = self.rows.lock().expect("lock");
-            Ok(rows.get(&id.get()).map(|(_, episodes)| episodes.clone()))
-        }
-        async fn delete_show(&self, id: TmdbId) -> Result<bool, Error> {
-            if self.fail {
-                return Err(Error::Store);
-            }
-            Ok(self.rows.lock().expect("lock").remove(&id.get()).is_some())
-        }
-        async fn searches(
-            &self,
-            _: TmdbId,
-        ) -> Result<Vec<(SeasonNumber, EpisodeNumber, LastSearch)>, Error> {
-            Ok(vec![])
-        }
-        async fn record_search(
-            &self,
-            _: TmdbId,
-            _: SeasonNumber,
-            _: EpisodeNumber,
-            _: &LastSearch,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-        async fn claim_download(
-            &self,
-            _: TmdbId,
-            _: SeasonNumber,
-            _: EpisodeNumber,
-            _: &InfoHash,
-            _: i64,
-        ) -> Result<bool, Error> {
-            Ok(true)
-        }
-        async fn release_download(
-            &self,
-            _: TmdbId,
-            _: SeasonNumber,
-            _: EpisodeNumber,
-            _: &InfoHash,
-            _: i64,
-        ) -> Result<(), Error> {
-            Ok(())
         }
     }
 
