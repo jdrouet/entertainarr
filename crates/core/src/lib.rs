@@ -10,6 +10,7 @@ mod fakes;
 mod imports;
 mod releases;
 mod shows;
+mod watched;
 
 use std::fmt;
 
@@ -30,6 +31,7 @@ pub use shows::{
     AirDate, CountryCode, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata,
     SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
 };
+pub use watched::{EpisodeView, WatchedStore, Watching};
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
@@ -91,6 +93,15 @@ pub enum Error {
     /// The system clock is outside the supported date range.
     #[error("system clock out of range")]
     Clock,
+    /// The Show has no such Episode.
+    #[error("unknown Episode")]
+    UnknownEpisode,
+    /// The Episode has not aired, or is a special.
+    #[error("Episode has not aired")]
+    NotMarkable,
+    /// The Admin is not a User and has no Watched marks.
+    #[error("only a User has Watched marks")]
+    NotAUser,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.

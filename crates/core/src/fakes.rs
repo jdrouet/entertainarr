@@ -4,16 +4,17 @@
     reason = "fakes keep the async signature of the port"
 )]
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
     AddError, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer,
     InfoHash, LastSearch, Library, LibraryPath, Release, SearchOutcome, SeasonNumber, Show,
-    ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource,
+    ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource, UserId, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -40,6 +41,8 @@ pub(crate) struct FakeStore {
     pub(crate) lose_claims: bool,
     /// Listed by `list_shows` but with no stored Episodes.
     pub(crate) ghosts: Vec<ShowSummary>,
+    /// Runs at the start of `show_episodes`.
+    pub(crate) on_read: Option<fn()>,
 }
 
 impl FakeStore {
@@ -81,6 +84,9 @@ impl ShowStore for FakeStore {
         Ok(shows)
     }
     async fn show_episodes(&self, id: TmdbId) -> Result<Option<Vec<(Episode, bool)>>, Error> {
+        if let Some(on_read) = self.on_read {
+            on_read();
+        }
         if self.fail {
             return Err(Error::Store);
         }
@@ -361,6 +367,67 @@ impl Library for FakeLibrary {
             destination.components().map(str::to_owned).collect(),
             source.to_path_buf(),
         );
+        Ok(())
+    }
+}
+
+type Marks = Arc<Mutex<BTreeSet<(i64, u32, SeasonNumber, EpisodeNumber)>>>;
+
+/// Marks per User and Show. `watched` answers in reverse (season, number) order and counts
+/// `reads`, so a caller cannot rely on the store's order.
+#[derive(Clone, Default)]
+pub(crate) struct FakeWatched {
+    pub(crate) marks: Marks,
+    pub(crate) reads: Arc<AtomicUsize>,
+    pub(crate) fail: bool,
+}
+
+impl WatchedStore for FakeWatched {
+    async fn watched(
+        &self,
+        user: UserId,
+        show: TmdbId,
+    ) -> Result<Vec<(SeasonNumber, EpisodeNumber)>, Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(Error::Store);
+        }
+        let marks = self.marks.lock().expect("lock");
+        Ok(marks
+            .iter()
+            .rev()
+            .filter(|(u, s, ..)| (*u, *s) == (user.get(), show.get()))
+            .map(|(_, _, season, number)| (*season, *number))
+            .collect())
+    }
+    async fn mark_watched(
+        &self,
+        user: UserId,
+        show: TmdbId,
+        episodes: &[(SeasonNumber, EpisodeNumber)],
+    ) -> Result<(), Error> {
+        if self.fail {
+            return Err(Error::Store);
+        }
+        let mut marks = self.marks.lock().expect("lock");
+        for (season, number) in episodes {
+            marks.insert((user.get(), show.get(), *season, *number));
+        }
+        Ok(())
+    }
+    async fn unmark_watched(
+        &self,
+        user: UserId,
+        show: TmdbId,
+        episodes: &[(SeasonNumber, EpisodeNumber)],
+    ) -> Result<(), Error> {
+        if self.fail {
+            return Err(Error::Store);
+        }
+        let mut marks = self.marks.lock().expect("lock");
+        for (season, number) in episodes {
+            marks.remove(&(user.get(), show.get(), *season, *number));
+        }
         Ok(())
     }
 }
