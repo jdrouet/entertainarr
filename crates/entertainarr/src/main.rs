@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use entertainarr_core::{Admin, Auth, Error, Subscriptions, hash_password};
+use entertainarr_core::{
+    Admin, Auth, Downloads, Error, ReleaseRules, Subscriptions, hash_password,
+};
 use entertainarr_http::router;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
@@ -64,8 +66,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let store = Sqlite::open(&config.database).await?;
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
-    let subscriptions = Arc::new(Subscriptions::new(tmdb, store, now));
-    // Built only to validate the settings at boot until downloads are wired in.
+    let subscriptions = Arc::new(Subscriptions::new(tmdb, store.clone(), now));
     let prowlarr = Prowlarr::new(&config.prowlarr_url, config.prowlarr_api_key.as_str())
         .map_err(|e| format!("prowlarr: {e}"))?;
     let credentials = config
@@ -74,9 +75,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(user, password)| (user.as_str(), password.as_str()));
     let qbittorrent =
         QBittorrent::new(&config.torrent_url, credentials).map_err(|e| format!("torrent: {e}"))?;
-    drop((prowlarr, qbittorrent));
+    let downloads = Arc::new(Downloads::new(
+        store,
+        prowlarr,
+        qbittorrent,
+        ReleaseRules::default(),
+        now,
+    ));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, router(auth, subscriptions, &config.web_dir)).await?;
+    axum::serve(
+        listener,
+        router(auth, subscriptions, downloads, &config.web_dir),
+    )
+    .await?;
     Ok(())
 }

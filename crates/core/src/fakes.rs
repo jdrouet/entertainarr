@@ -33,6 +33,7 @@ pub(crate) struct FakeStore {
     pub(crate) searches: Searches,
     pub(crate) log: Log,
     pub(crate) fail: bool,
+    pub(crate) fail_records: bool,
     pub(crate) lose_claims: bool,
 }
 
@@ -90,6 +91,9 @@ impl ShowStore for FakeStore {
         number: EpisodeNumber,
         search: &LastSearch,
     ) -> Result<(), Error> {
+        if self.fail_records {
+            return Err(Error::Store);
+        }
         let mut searches = self.searches.lock().expect("lock");
         let slot = searches.entry((id.get(), season, number));
         if !matches!(&slot, Entry::Occupied(e) if matches!(e.get().outcome, SearchOutcome::Sent(_)))
