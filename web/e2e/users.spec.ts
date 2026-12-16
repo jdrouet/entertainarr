@@ -6,13 +6,9 @@ import {
   type Page,
   type TestInfo,
 } from '@playwright/test'
-import { signIn, signInAsAdmin } from './helpers.ts'
+import { signIn, signInAsAdmin, uniqueName } from './helpers.ts'
 
 const password = 'pw for tests'
-
-function uniqueName(testInfo: TestInfo): string {
-  return `${testInfo.project.name}-${Math.random().toString(36).slice(2, 8)}`
-}
 
 async function adminCreatesUser(page: Page, username: string, pw: string): Promise<void> {
   await signInAsAdmin(page)
