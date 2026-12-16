@@ -29,9 +29,9 @@ impl Sqlite {
     /// Returns an error if the file cannot be opened or the schema cannot be created.
     pub fn open(path: &Path) -> Result<Self, Error> {
         let mut conn = Connection::open(path)?;
-        // Per connection, and its default depends on how SQLite was built;
-        // the session cascade depends on it.
-        conn.pragma_update(None, "foreign_keys", true)?;
+        // Off while migrating: dropping `users` would otherwise cascade and delete
+        // every User session, and the pragma is a no-op inside a transaction.
+        conn.pragma_update(None, "foreign_keys", false)?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions (\
              token_hash BLOB PRIMARY KEY NOT NULL, \
@@ -53,6 +53,24 @@ impl Sqlite {
             )?;
             tx.commit()?;
         }
+        if version < 2 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE users_new (\
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 username TEXT NOT NULL, \
+                 username_key TEXT NOT NULL UNIQUE, \
+                 password_hash TEXT NOT NULL) STRICT; \
+                 INSERT INTO users_new SELECT id, username, username_key, password_hash FROM users; \
+                 DROP TABLE users; \
+                 ALTER TABLE users_new RENAME TO users; \
+                 PRAGMA user_version = 2;",
+            )?;
+            tx.commit()?;
+        }
+        // Per connection, and its default depends on how SQLite was built;
+        // the session cascade depends on it.
+        conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -255,8 +273,68 @@ mod tests {
             .expect("raw open")
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("version");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         Sqlite::open(&path).expect("second open");
+    }
+
+    #[test]
+    fn removed_users_id_is_not_reused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir);
+        add(&store, "alice");
+        let bob = add(&store, "bob");
+        assert!(store.delete_user(bob).expect("delete"));
+        let carol = add(&store, "carol");
+        assert_ne!(carol, bob);
+    }
+
+    #[test]
+    fn version_one_database_upgrades_keeping_ids_and_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let old = Connection::open(&path).expect("raw open");
+        old.execute_batch(
+            "CREATE TABLE sessions (token_hash BLOB PRIMARY KEY NOT NULL, \
+             expires_at INTEGER NOT NULL, \
+             user_id INTEGER REFERENCES users(id) ON DELETE CASCADE) STRICT; \
+             CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, \
+             username_key TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL) STRICT; \
+             INSERT INTO users VALUES (3, 'alice', 'alice', 'h'), (7, 'bob', 'bob', 'h'); \
+             INSERT INTO sessions VALUES (x'01', 10, 3), (x'02', 10, 7), (x'03', 10, NULL); \
+             PRAGMA user_version = 1;",
+        )
+        .expect("v1 schema");
+        drop(old);
+        let store = Sqlite::open(&path).expect("open");
+        let version: i64 = Connection::open(&path)
+            .expect("raw open")
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, 2);
+        let ids: Vec<_> = store
+            .list_users()
+            .expect("list")
+            .into_iter()
+            .map(|u| (u.username.as_str().to_owned(), u.id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("alice".to_owned(), UserId::new(3)),
+                ("bob".to_owned(), UserId::new(7))
+            ]
+        );
+        assert_eq!(session_count(&path), 3);
+        for (token, id) in [(1u8, Some(3)), (2, Some(7)), (3, None)] {
+            let session = store.find(&[token]).expect("find").expect("session");
+            assert_eq!(session.user.map(|u| u.id), id.map(UserId::new));
+        }
+        assert!(store.delete_user(UserId::new(7)).expect("delete"));
+        assert_eq!(session_count(&path), 2);
+        assert!(store.find(&[2]).expect("find").is_none());
+        assert!(store.find(&[1]).expect("find").is_some());
+        let carol = add(&store, "carol");
+        assert!(carol.get() > 7);
     }
 
     #[test]
