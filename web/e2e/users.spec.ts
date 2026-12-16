@@ -136,6 +136,10 @@ test('removing a user someone else already removed still clears the row', async 
   expect(gone.status()).toBe(204)
   await expect(removeButton(page, name)).toBeVisible()
 
+  // A second real DELETE could hit an id reused by another test's User.
+  await page.route(`**/api/users/${String(id)}`, (route) =>
+    route.request().method() === 'DELETE' ? route.fulfill({ status: 404 }) : route.continue(),
+  )
   page.once('dialog', (d) => void d.accept())
   await removeButton(page, name).click()
   await expect(removeButton(page, name)).toHaveCount(0)
