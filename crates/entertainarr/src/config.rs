@@ -28,6 +28,10 @@ pub(crate) enum Error {
         name: &'static str,
         var: &'static str,
     },
+    #[error(
+        "set both torrent.username and torrent.password (or ENTERTAINARR_TORRENT_USERNAME and ENTERTAINARR_TORRENT_PASSWORD), or neither"
+    )]
+    Pair,
     #[error(transparent)]
     Admin(#[from] entertainarr_core::Error),
     #[error("invalid listen {value:?}: {source}")]
@@ -61,6 +65,10 @@ pub(crate) struct Config {
     pub admin_password_hash: PasswordHash,
     pub tmdb_base_url: String,
     pub tmdb_access_token: Secret,
+    pub prowlarr_url: String,
+    pub prowlarr_api_key: Secret,
+    pub torrent_url: String,
+    pub torrent_credentials: Option<(String, Secret)>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +79,8 @@ struct Raw {
     web_dir: Option<String>,
     admin: Option<RawAdmin>,
     tmdb: Option<RawTmdb>,
+    prowlarr: Option<RawProwlarr>,
+    torrent: Option<RawTorrent>,
 }
 
 #[derive(Default, Deserialize)]
@@ -85,6 +95,21 @@ struct RawAdmin {
 struct RawTmdb {
     base_url: Option<String>,
     access_token: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProwlarr {
+    url: Option<String>,
+    api_key: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTorrent {
+    url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
 }
 
 fn toml_error(text: &str, e: &toml::de::Error) -> Error {
@@ -123,6 +148,45 @@ fn non_empty(
     Ok(value)
 }
 
+fn secret(
+    env: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+    name: &'static str,
+    file: Option<String>,
+) -> Result<Secret, Error> {
+    let value = non_empty(env, var, name, file)?;
+    if value.trim().is_empty() {
+        return Err(Error::Empty { name, var });
+    }
+    Ok(Secret(value))
+}
+
+fn torrent_credentials(
+    env: &impl Fn(&str) -> Option<String>,
+    file_username: Option<String>,
+    file_password: Option<String>,
+) -> Result<Option<(String, Secret)>, Error> {
+    let username = field(env, "ENTERTAINARR_TORRENT_USERNAME", file_username);
+    let password = field(env, "ENTERTAINARR_TORRENT_PASSWORD", file_password);
+    if username.as_deref() == Some("") {
+        return Err(Error::Empty {
+            name: "torrent.username",
+            var: "ENTERTAINARR_TORRENT_USERNAME",
+        });
+    }
+    if password.as_deref() == Some("") {
+        return Err(Error::Empty {
+            name: "torrent.password",
+            var: "ENTERTAINARR_TORRENT_PASSWORD",
+        });
+    }
+    match (username, password) {
+        (None, None) => Ok(None),
+        (Some(username), Some(password)) => Ok(Some((username, Secret(password)))),
+        _ => Err(Error::Pair),
+    }
+}
+
 /// Parses the TOML `text`; each field is the env value, else the file value, else the default.
 ///
 /// # Errors
@@ -131,18 +195,27 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
     let raw: Raw = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
     let admin = raw.admin.unwrap_or_default();
     let tmdb = raw.tmdb.unwrap_or_default();
-    let access_token = non_empty(
+    let prowlarr = raw.prowlarr.unwrap_or_default();
+    let torrent = raw.torrent.unwrap_or_default();
+    let access_token = secret(
         &env,
         "ENTERTAINARR_TMDB_ACCESS_TOKEN",
         "tmdb.access_token",
         tmdb.access_token,
     )?;
-    if access_token.trim().is_empty() {
-        return Err(Error::Empty {
-            name: "tmdb.access_token",
-            var: "ENTERTAINARR_TMDB_ACCESS_TOKEN",
-        });
-    }
+    let prowlarr_url = non_empty(
+        &env,
+        "ENTERTAINARR_PROWLARR_URL",
+        "prowlarr.url",
+        prowlarr.url,
+    )?;
+    let prowlarr_api_key = secret(
+        &env,
+        "ENTERTAINARR_PROWLARR_API_KEY",
+        "prowlarr.api_key",
+        prowlarr.api_key,
+    )?;
+    let torrent_url = non_empty(&env, "ENTERTAINARR_TORRENT_URL", "torrent.url", torrent.url)?;
     let listen = required(&env, "ENTERTAINARR_LISTEN", "listen", raw.listen)?;
     let listen = listen.parse().map_err(|source| Error::Listen {
         value: listen,
@@ -168,7 +241,11 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         )?)?,
         tmdb_base_url: field(&env, "ENTERTAINARR_TMDB_BASE_URL", tmdb.base_url)
             .unwrap_or_else(|| "https://api.themoviedb.org".into()),
-        tmdb_access_token: Secret(access_token),
+        tmdb_access_token: access_token,
+        prowlarr_url,
+        prowlarr_api_key,
+        torrent_url,
+        torrent_credentials: torrent_credentials(&env, torrent.username, torrent.password)?,
     })
 }
 
@@ -199,6 +276,15 @@ web_dir = "/file-web"
 base_url = "http://file-tmdb"
 access_token = "file-token-123"
 
+[prowlarr]
+url = "http://file-prowlarr"
+api_key = "file-prowlarr-key"
+
+[torrent]
+url = "http://file-torrent"
+username = "file-user"
+password = "file-pass-789"
+
 [admin]
 username = "fileadmin"
 password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7+HXVu5ytXOVG67QKDcw3kaN7xlvZ/RysD4"
@@ -212,7 +298,8 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         }
     }
 
-    fn summary(c: &Config) -> [String; 7] {
+    fn summary(c: &Config) -> [String; 12] {
+        let (user, password) = c.torrent_credentials.as_ref().expect("credentials");
         [
             c.listen.to_string(),
             c.database.display().to_string(),
@@ -221,10 +308,15 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             c.admin_password_hash.as_str().to_owned(),
             c.tmdb_base_url.clone(),
             c.tmdb_access_token.as_str().to_owned(),
+            c.prowlarr_url.clone(),
+            c.prowlarr_api_key.as_str().to_owned(),
+            c.torrent_url.clone(),
+            user.clone(),
+            password.as_str().to_owned(),
         ]
     }
 
-    const FILE_VALUES: [&str; 7] = [
+    const FILE_VALUES: [&str; 12] = [
         "10.0.0.1:8080",
         "/file.db",
         "/file-web",
@@ -232,6 +324,11 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7+HXVu5ytXOVG67QKDcw3kaN7xlvZ/RysD4",
         "http://file-tmdb",
         "file-token-123",
+        "http://file-prowlarr",
+        "file-prowlarr-key",
+        "http://file-torrent",
+        "file-user",
+        "file-pass-789",
     ];
 
     #[test]
@@ -244,6 +341,8 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
     fn config_debug_redacts_secrets() {
         let c = parse(FULL, env_of(&[])).expect("parse");
         let debug = format!("{c:?}");
+        assert!(!debug.contains(FILE_VALUES[8]), "api key leaked: {debug}");
+        assert!(!debug.contains(FILE_VALUES[11]), "password leaked: {debug}");
         assert!(!debug.contains(FILE_VALUES[4]), "hash leaked: {debug}");
         assert!(!debug.contains(FILE_VALUES[6]), "token leaked: {debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
@@ -259,6 +358,11 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("ENTERTAINARR_ADMIN_PASSWORD_HASH", ENV_HASH),
             ("ENTERTAINARR_TMDB_BASE_URL", "http://env-tmdb"),
             ("ENTERTAINARR_TMDB_ACCESS_TOKEN", "env-token-456"),
+            ("ENTERTAINARR_PROWLARR_URL", "http://env-prowlarr"),
+            ("ENTERTAINARR_PROWLARR_API_KEY", "env-prowlarr-key"),
+            ("ENTERTAINARR_TORRENT_URL", "http://env-torrent"),
+            ("ENTERTAINARR_TORRENT_USERNAME", "env-user"),
+            ("ENTERTAINARR_TORRENT_PASSWORD", "env-pass"),
         ];
         for (i, row) in rows.iter().enumerate() {
             let c = parse(FULL, env_of(&[*row])).expect("parse");
@@ -275,6 +379,9 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("ENTERTAINARR_DATABASE", "/env.db"),
             ("ENTERTAINARR_ADMIN_PASSWORD_HASH", ENV_HASH),
             ("ENTERTAINARR_TMDB_ACCESS_TOKEN", "env-token-456"),
+            ("ENTERTAINARR_PROWLARR_URL", "http://p"),
+            ("ENTERTAINARR_PROWLARR_API_KEY", "k"),
+            ("ENTERTAINARR_TORRENT_URL", "http://t"),
         ];
         let c = parse("[admin]\nusername = \"a\"\n", env_of(&env)).expect("parse");
         assert_eq!(c.admin_username.as_str(), "a");
@@ -288,6 +395,9 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("listen", "listen = \"10.0.0.1:8080\"\n"),
             ("database", "database = \"/file.db\"\n"),
             ("tmdb.access_token", "access_token = \"file-token-123\"\n"),
+            ("prowlarr.url", "url = \"http://file-prowlarr\"\n"),
+            ("prowlarr.api_key", "api_key = \"file-prowlarr-key\"\n"),
+            ("torrent.url", "url = \"http://file-torrent\"\n"),
             ("admin.username", "username = \"fileadmin\"\n"),
             (
                 "admin.password_hash",
@@ -369,6 +479,102 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
                 assert!(!shown.contains("leak-marker-42"), "{shown}");
             }
             assert!(err.to_string().contains("line 2"), "{err}");
+        }
+    }
+
+    const NO_CREDENTIALS: &str = "username = \"file-user\"\npassword = \"file-pass-789\"\n";
+
+    #[test]
+    fn torrent_credentials_are_optional_as_a_pair() {
+        let file_less = FULL.replace(NO_CREDENTIALS, "");
+        let user = ("ENTERTAINARR_TORRENT_USERNAME", "env-user");
+        let password = ("ENTERTAINARR_TORRENT_PASSWORD", "env-pass");
+        let cases = [
+            (FULL, vec![], Some(("file-user", "file-pass-789"))),
+            (file_less.as_str(), vec![], None),
+            (
+                file_less.as_str(),
+                vec![user, password],
+                Some(("env-user", "env-pass")),
+            ),
+            (FULL, vec![password], Some(("file-user", "env-pass"))),
+        ];
+        for (text, env, want) in cases {
+            let c = parse(text, env_of(&env)).expect("parse");
+            let got = c
+                .torrent_credentials
+                .as_ref()
+                .map(|(u, p)| (u.as_str(), p.as_str()));
+            assert_eq!(got, want, "{env:?}");
+        }
+    }
+
+    #[test]
+    fn half_set_torrent_credentials_are_refused_without_values() {
+        let only_user = FULL.replace("password = \"file-pass-789\"\n", "");
+        let only_password = FULL.replace("username = \"file-user\"\n", "");
+        let no_credentials = FULL.replace(NO_CREDENTIALS, "");
+        let user = [("ENTERTAINARR_TORRENT_USERNAME", "env-user-marker")];
+        let password = [("ENTERTAINARR_TORRENT_PASSWORD", "env-pass-marker")];
+        let cases = [
+            (only_user, vec![]),
+            (only_password, vec![]),
+            (no_credentials.clone(), user.to_vec()),
+            (no_credentials, password.to_vec()),
+        ];
+        for (text, env) in cases {
+            let err = parse(&text, env_of(&env)).expect_err("half pair");
+            assert!(matches!(err, Error::Pair), "{err:?}");
+            for shown in [err.to_string(), format!("{err:?}")] {
+                for value in [
+                    "file-user",
+                    "file-pass-789",
+                    "env-user-marker",
+                    "env-pass-marker",
+                ] {
+                    assert!(!shown.contains(value), "{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blank_prowlarr_key_is_rejected() {
+        let blank_env = [("ENTERTAINARR_PROWLARR_API_KEY", " \t")];
+        for (text, env) in [
+            (FULL.replace("file-prowlarr-key", ""), &[][..]),
+            (FULL.replace("file-prowlarr-key", "  "), &[][..]),
+            (FULL.to_owned(), &blank_env[..]),
+        ] {
+            let err = parse(&text, env_of(env))
+                .expect_err("blank key")
+                .to_string();
+            assert!(err.contains("prowlarr.api_key"), "{err}");
+            assert!(err.contains("must not be empty"), "{err}");
+        }
+    }
+
+    #[test]
+    fn empty_torrent_username_when_set_is_rejected() {
+        let in_file = FULL.replace("\"file-user\"", "\"\"");
+        let env = [("ENTERTAINARR_TORRENT_USERNAME", "")];
+        for (text, env) in [(in_file.as_str(), &[][..]), (FULL, &env[..])] {
+            let err = parse(text, env_of(env))
+                .expect_err("empty username")
+                .to_string();
+            assert!(err.contains("torrent.username"), "{err}");
+        }
+    }
+
+    #[test]
+    fn empty_torrent_password_when_set_is_rejected() {
+        let in_file = FULL.replace("\"file-pass-789\"", "\"\"");
+        let env = [("ENTERTAINARR_TORRENT_PASSWORD", "")];
+        for (text, env) in [(in_file.as_str(), &[][..]), (FULL, &env[..])] {
+            let err = parse(text, env_of(env))
+                .expect_err("empty password")
+                .to_string();
+            assert!(err.contains("torrent.password"), "{err}");
         }
     }
 

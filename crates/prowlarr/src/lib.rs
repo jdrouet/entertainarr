@@ -28,6 +28,8 @@ pub enum Error {
     /// The API key cannot be sent as a header value. The key is not kept in the error.
     #[error("API key is not a valid header value")]
     ApiKey,
+    #[error("base URL must be http(s) with a host")]
+    InvalidUrl,
     #[error(transparent)]
     Client(#[from] reqwest::Error),
 }
@@ -50,13 +52,17 @@ impl fmt::Debug for Prowlarr {
 
 impl Prowlarr {
     /// # Errors
-    /// Returns an error if the API key is not a valid header value or the HTTP client cannot
-    /// be built.
+    /// Returns an error if the base URL is not http(s) with a host, the API key is not a valid
+    /// header value, or the HTTP client cannot be built.
     pub fn new(base_url: &str, api_key: &str) -> Result<Self, Error> {
         Self::with_timeout(base_url, api_key, TIMEOUT)
     }
 
     fn with_timeout(base_url: &str, api_key: &str, timeout: Duration) -> Result<Self, Error> {
+        let url = Url::parse(base_url).map_err(|_| Error::InvalidUrl)?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(Error::InvalidUrl);
+        }
         let mut key = HeaderValue::from_str(api_key).map_err(|_| Error::ApiKey)?;
         key.set_sensitive(true);
         Ok(Self {
@@ -549,6 +555,15 @@ mod tests {
         for text in [format!("{error}"), format!("{error:?}")] {
             assert!(!text.contains("secret"), "{text}");
         }
+    }
+
+    #[test]
+    fn base_url_must_be_http_with_a_host() {
+        for url in ["not-a-url", "ftp://host/", "mailto:foo", "file:///x"] {
+            let result = Prowlarr::new(url, KEY);
+            assert!(matches!(result, Err(Error::InvalidUrl)), "{url}");
+        }
+        assert!(Prowlarr::new("https://host:9696/prowlarr", KEY).is_ok());
     }
 
     #[tokio::test]

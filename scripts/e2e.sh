@@ -28,7 +28,8 @@ expect_status() {
 }
 
 # An env override from the caller must not mask what the config file says.
-app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL)
+app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
+  -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD)
 
 start() {
   log="$dir/log.$((++n))"
@@ -68,6 +69,8 @@ listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
 tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
+prowlarr = { url = "http://127.0.0.1:9", api_key = "e2e-prowlarr-key" }
+torrent = { url = "http://127.0.0.1:9", username = "e2e", password = "e2e-torrent-pw" }
 
 [admin]
 username = "admin"
@@ -245,5 +248,31 @@ ENTERTAINARR_CONFIG="$dir/wrong-type.toml" timeout 10 "${app_env[@]}" "$bin" 2>"
 [ "$status" = 1 ] || fail "wrong-type tmdb: want exit 1, got $status"
 grep -qF 'invalid configuration' "$dir/wrong-type.log" || fail "wrong-type tmdb: unexpected stderr: $(cat "$dir/wrong-type.log")"
 if grep -qF 'e2e-token' "$dir/wrong-type.log"; then fail "wrong-type tmdb: stderr echoes the token"; fi
+
+sed '/^prowlarr = /d' "$dir/config.toml" >"$dir/no-prowlarr.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/no-prowlarr.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/no-prowlarr.log" || status=$?
+[ "$status" = 1 ] || fail "missing prowlarr: want exit 1, got $status"
+grep -qF 'missing prowlarr.url' "$dir/no-prowlarr.log" || fail "missing prowlarr: unexpected stderr: $(cat "$dir/no-prowlarr.log")"
+
+sed 's|^torrent = .*|torrent = { url = "http://127.0.0.1:9" }|' "$dir/config.toml" >"$dir/half-pair.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/half-pair.toml" timeout 10 "${app_env[@]}" ENTERTAINARR_TORRENT_PASSWORD=x "$bin" 2>"$dir/half-pair.log" || status=$?
+[ "$status" = 1 ] || fail "half torrent credentials: want exit 1, got $status"
+grep -qF 'set both torrent.username' "$dir/half-pair.log" || fail "half torrent credentials: unexpected stderr: $(cat "$dir/half-pair.log")"
+
+sed 's|^torrent = .*|torrent = { url = "ftp://127.0.0.1:9" }|' "$dir/config.toml" >"$dir/ftp.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/ftp.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/ftp.log" || status=$?
+[ "$status" = 1 ] || fail "ftp torrent URL: want exit 1, got $status"
+grep -qF 'torrent: ' "$dir/ftp.log" || fail "ftp torrent URL: unexpected stderr: $(cat "$dir/ftp.log")"
+
+sed 's|^prowlarr = .*|prowlarr = { url = "ftp://127.0.0.1:9", api_key = "e2e-prowlarr-key" }|' "$dir/config.toml" >"$dir/ftp-prowlarr.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/ftp-prowlarr.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/ftp-prowlarr.log" || status=$?
+[ "$status" = 1 ] || fail "ftp prowlarr URL: want exit 1, got $status"
+grep -qF 'prowlarr: ' "$dir/ftp-prowlarr.log" || fail "ftp prowlarr URL: unexpected stderr: $(cat "$dir/ftp-prowlarr.log")"
+
+if grep -rqF -e 'e2e-prowlarr-key' -e 'e2e-torrent-pw' "$dir"/*.log; then fail "a log echoes the Prowlarr key or the torrent password"; fi
 
 echo "e2e: ok"
