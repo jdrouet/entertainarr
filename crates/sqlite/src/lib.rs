@@ -82,8 +82,12 @@ impl Sqlite {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "transitional: rusqlite is sync until the sqlx move (#71)"
+)]
 impl SessionStore for Sqlite {
-    fn insert(
+    async fn insert(
         &self,
         token_hash: &[u8],
         user: Option<UserId>,
@@ -98,7 +102,7 @@ impl SessionStore for Sqlite {
             .map_err(|_| CoreError::Store)
     }
 
-    fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, CoreError> {
+    async fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, CoreError> {
         // A set user_id with no matching User must not read as the Admin.
         let row = self
             .conn()
@@ -127,7 +131,7 @@ impl SessionStore for Sqlite {
         .transpose()
     }
 
-    fn delete(&self, token_hash: &[u8]) -> Result<(), CoreError> {
+    async fn delete(&self, token_hash: &[u8]) -> Result<(), CoreError> {
         self.conn()
             .execute(
                 "DELETE FROM sessions WHERE token_hash = ?1",
@@ -137,7 +141,7 @@ impl SessionStore for Sqlite {
             .map_err(|_| CoreError::Store)
     }
 
-    fn delete_expired(&self, now: i64) -> Result<(), CoreError> {
+    async fn delete_expired(&self, now: i64) -> Result<(), CoreError> {
         self.conn()
             .execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
             .map(|_| ())
@@ -145,8 +149,16 @@ impl SessionStore for Sqlite {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "transitional: rusqlite is sync until the sqlx move (#71)"
+)]
 impl UserStore for Sqlite {
-    fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, CoreError> {
+    async fn insert_user(
+        &self,
+        username: &Username,
+        hash: &PasswordHash,
+    ) -> Result<UserId, CoreError> {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO users (username, username_key, password_hash) VALUES (?1, ?2, ?3)",
@@ -163,7 +175,10 @@ impl UserStore for Sqlite {
         })
     }
 
-    fn find_user(&self, username: &Username) -> Result<Option<(User, PasswordHash)>, CoreError> {
+    async fn find_user(
+        &self,
+        username: &Username,
+    ) -> Result<Option<(User, PasswordHash)>, CoreError> {
         let row = self
             .conn()
             .query_row(
@@ -186,7 +201,7 @@ impl UserStore for Sqlite {
         .transpose()
     }
 
-    fn list_users(&self) -> Result<Vec<User>, CoreError> {
+    async fn list_users(&self) -> Result<Vec<User>, CoreError> {
         let conn = self.conn();
         let mut stmt = conn
             .prepare("SELECT id, username FROM users ORDER BY username_key, id")
@@ -203,7 +218,7 @@ impl UserStore for Sqlite {
         .collect()
     }
 
-    fn delete_user(&self, id: UserId) -> Result<bool, CoreError> {
+    async fn delete_user(&self, id: UserId) -> Result<bool, CoreError> {
         self.conn()
             .execute("DELETE FROM users WHERE id = ?1", params![id.get()])
             .map(|n| n > 0)
@@ -241,9 +256,10 @@ mod tests {
         entertainarr_core::hash_password("pw", &[7; 16]).expect("hash")
     }
 
-    fn add(store: &Sqlite, name: &str) -> UserId {
+    async fn add(store: &Sqlite, name: &str) -> UserId {
         store
             .insert_user(&username(name), &hash())
+            .await
             .expect("insert user")
     }
 
@@ -254,8 +270,8 @@ mod tests {
             .expect("count")
     }
 
-    #[test]
-    fn old_database_keeps_admin_sessions() {
+    #[tokio::test]
+    async fn old_database_keeps_admin_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite");
         let old = Connection::open(&path).expect("raw open");
@@ -267,7 +283,10 @@ mod tests {
         .expect("old schema");
         drop(old);
         let store = Sqlite::open(&path).expect("open");
-        assert_eq!(store.find(&[1]).expect("lookup"), Some(admin_session(500)));
+        assert_eq!(
+            store.find(&[1]).await.expect("lookup"),
+            Some(admin_session(500))
+        );
         drop(store);
         let version: i64 = Connection::open(&path)
             .expect("raw open")
@@ -277,14 +296,14 @@ mod tests {
         Sqlite::open(&path).expect("second open");
     }
 
-    #[test]
-    fn removed_users_id_is_not_reused() {
+    #[tokio::test]
+    async fn removed_users_id_is_not_reused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        add(&store, "alice");
-        let bob = add(&store, "bob");
-        assert!(store.delete_user(bob).expect("delete"));
-        let carol = add(&store, "carol");
+        add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        assert!(store.delete_user(bob).await.expect("delete"));
+        let carol = add(&store, "carol").await;
         assert_ne!(carol, bob);
     }
 
@@ -295,7 +314,7 @@ mod tests {
             .to_owned()
     }
 
-    fn signs_in(store: Sqlite, name: &str, password: &str) -> bool {
+    async fn signs_in(store: Sqlite, name: &str, password: &str) -> bool {
         let admin = entertainarr_core::Admin::new(username("admin"), hash());
         let auth = entertainarr_core::Auth::new(
             admin,
@@ -306,11 +325,14 @@ mod tests {
             },
             || 0,
         );
-        auth.sign_in(name, password).expect("sign in").is_some()
+        auth.sign_in(name, password)
+            .await
+            .expect("sign in")
+            .is_some()
     }
 
-    #[test]
-    fn version_two_database_keeps_users_sessions_and_sign_in() {
+    #[tokio::test]
+    async fn version_two_database_keeps_users_sessions_and_sign_in() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite");
         let old = Connection::open(&path).expect("raw open");
@@ -351,6 +373,7 @@ mod tests {
         assert_eq!(version, 2);
         let ids: Vec<_> = store
             .list_users()
+            .await
             .expect("list")
             .into_iter()
             .map(|u| (u.username.as_str().to_owned(), u.id))
@@ -363,15 +386,15 @@ mod tests {
             ]
         );
         for (token, id) in [(1u8, None), (3, Some(3)), (7, Some(7))] {
-            let session = store.find(&[token]).expect("find").expect("session");
+            let session = store.find(&[token]).await.expect("find").expect("session");
             assert_eq!(session.user.map(|u| u.id), id.map(UserId::new));
         }
-        assert!(add(&store, "dave").get() > 9);
-        assert!(signs_in(store, "alice", "alice-pw"));
+        assert!(add(&store, "dave").await.get() > 9);
+        assert!(signs_in(store, "alice", "alice-pw").await);
     }
 
-    #[test]
-    fn version_one_database_upgrades_keeping_ids_and_sessions() {
+    #[tokio::test]
+    async fn version_one_database_upgrades_keeping_ids_and_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite");
         let old = Connection::open(&path).expect("raw open");
@@ -404,6 +427,7 @@ mod tests {
         assert_eq!(version, 2);
         let ids: Vec<_> = store
             .list_users()
+            .await
             .expect("list")
             .into_iter()
             .map(|u| (u.username.as_str().to_owned(), u.id))
@@ -417,54 +441,62 @@ mod tests {
         );
         assert_eq!(session_count(&path), 3);
         for (token, id) in [(1u8, Some(3)), (2, Some(7)), (3, None)] {
-            let session = store.find(&[token]).expect("find").expect("session");
+            let session = store.find(&[token]).await.expect("find").expect("session");
             assert_eq!(session.user.map(|u| u.id), id.map(UserId::new));
         }
-        assert!(store.delete_user(UserId::new(7)).expect("delete"));
+        assert!(store.delete_user(UserId::new(7)).await.expect("delete"));
         assert_eq!(session_count(&path), 2);
-        assert!(store.find(&[2]).expect("find").is_none());
-        assert!(store.find(&[1]).expect("find").is_some());
-        let carol = add(&store, "carol");
+        assert!(store.find(&[2]).await.expect("find").is_none());
+        assert!(store.find(&[1]).await.expect("find").is_some());
+        let carol = add(&store, "carol").await;
         assert!(carol.get() > 7);
-        assert!(signs_in(store, "alice", "alice-pw"));
+        assert!(signs_in(store, "alice", "alice-pw").await);
     }
 
-    #[test]
-    fn usernames_are_unique_ignoring_case() {
+    #[tokio::test]
+    async fn usernames_are_unique_ignoring_case() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        add(&store, "Alice");
-        add(&store, "Straße");
+        add(&store, "Alice").await;
+        add(&store, "Straße").await;
         for taken in ["aLiCe", "STRASSE"] {
-            let err = store.insert_user(&username(taken), &hash());
+            let err = store.insert_user(&username(taken), &hash()).await;
             assert!(matches!(err, Err(CoreError::UsernameTaken)), "{taken}");
         }
     }
 
-    #[test]
-    fn user_found_by_any_case_with_hash() {
+    #[tokio::test]
+    async fn user_found_by_any_case_with_hash() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        let id = add(&store, "Alice");
+        let id = add(&store, "Alice").await;
         let (user, found) = store
             .find_user(&username("aLICE"))
+            .await
             .expect("lookup")
             .expect("found");
         assert_eq!(user.id, id);
         assert_eq!(user.username.as_str(), "Alice");
         assert_eq!(found.as_str(), hash().as_str());
-        assert!(store.find_user(&username("bob")).expect("lookup").is_none());
+        assert!(
+            store
+                .find_user(&username("bob"))
+                .await
+                .expect("lookup")
+                .is_none()
+        );
     }
 
-    #[test]
-    fn users_listed_by_username() {
+    #[tokio::test]
+    async fn users_listed_by_username() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
         for name in ["bob", "alice", "ALAN"] {
-            add(&store, name);
+            add(&store, name).await;
         }
         let names: Vec<_> = store
             .list_users()
+            .await
             .expect("list")
             .into_iter()
             .map(|u| u.username.as_str().to_owned())
@@ -472,95 +504,105 @@ mod tests {
         assert_eq!(names, ["ALAN", "alice", "bob"]);
     }
 
-    #[test]
-    fn removing_a_user_deletes_only_their_sessions() {
+    #[tokio::test]
+    async fn removing_a_user_deletes_only_their_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite");
         let store = Sqlite::open(&path).expect("open");
-        let alice = add(&store, "alice");
-        let bob = add(&store, "bob");
-        store.insert(&[1; 32], None, 10).expect("admin");
-        store.insert(&[2; 32], Some(alice), 10).expect("alice");
-        store.insert(&[3; 32], Some(bob), 10).expect("bob");
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        store.insert(&[1; 32], None, 10).await.expect("admin");
+        store
+            .insert(&[2; 32], Some(alice), 10)
+            .await
+            .expect("alice");
+        store.insert(&[3; 32], Some(bob), 10).await.expect("bob");
         drop(store);
         let store = Sqlite::open(&path).expect("reopen");
-        assert!(store.delete_user(alice).expect("delete"));
+        assert!(store.delete_user(alice).await.expect("delete"));
         assert_eq!(session_count(&path), 2);
-        assert!(store.find(&[1; 32]).expect("admin").is_some());
+        assert!(store.find(&[1; 32]).await.expect("admin").is_some());
         let bob = User {
             id: bob,
             username: username("bob"),
         };
         assert_eq!(
-            store.find(&[3; 32]).expect("bob"),
+            store.find(&[3; 32]).await.expect("bob"),
             Some(Session {
                 expires_at: 10,
                 user: Some(bob),
             })
         );
-        assert!(!store.delete_user(UserId::new(99)).expect("unknown"));
+        assert!(!store.delete_user(UserId::new(99)).await.expect("unknown"));
     }
 
-    #[test]
-    fn session_of_vanished_user_is_not_found() {
+    #[tokio::test]
+    async fn session_of_vanished_user_is_not_found() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        let id = add(&store, "alice");
-        store.insert(&[1; 32], Some(id), 10).expect("insert");
+        let id = add(&store, "alice").await;
+        store.insert(&[1; 32], Some(id), 10).await.expect("insert");
         {
             let conn = store.conn();
             conn.pragma_update(None, "foreign_keys", false)
                 .expect("pragma off");
             conn.execute("DELETE FROM users", []).expect("raw delete");
         }
-        assert_eq!(store.find(&[1; 32]).expect("lookup"), None);
+        assert_eq!(store.find(&[1; 32]).await.expect("lookup"), None);
     }
 
-    #[test]
-    fn session_survives_reopen() {
+    #[tokio::test]
+    async fn session_survives_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        store.insert(&[1; 32], None, 1_900_000_000).expect("insert");
+        store
+            .insert(&[1; 32], None, 1_900_000_000)
+            .await
+            .expect("insert");
         drop(store);
         let store = open_in(&dir);
         assert_eq!(
-            store.find(&[1; 32]).expect("lookup"),
+            store.find(&[1; 32]).await.expect("lookup"),
             Some(admin_session(1_900_000_000))
         );
     }
 
-    #[test]
-    fn delete_semantics() {
+    #[tokio::test]
+    async fn delete_semantics() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        store.insert(&[1; 32], None, 10).expect("insert a");
-        store.insert(&[2; 32], None, 20).expect("insert b");
-        store.delete(&[1; 32]).expect("delete a");
-        assert_eq!(store.find(&[1; 32]).expect("lookup a"), None);
+        store.insert(&[1; 32], None, 10).await.expect("insert a");
+        store.insert(&[2; 32], None, 20).await.expect("insert b");
+        store.delete(&[1; 32]).await.expect("delete a");
+        assert_eq!(store.find(&[1; 32]).await.expect("lookup a"), None);
         assert_eq!(
-            store.find(&[2; 32]).expect("lookup b"),
+            store.find(&[2; 32]).await.expect("lookup b"),
             Some(admin_session(20))
         );
-        store.delete(&[9; 32]).expect("delete unknown");
+        store.delete(&[9; 32]).await.expect("delete unknown");
         assert_eq!(
-            store.find(&[2; 32]).expect("lookup b"),
+            store.find(&[2; 32]).await.expect("lookup b"),
             Some(admin_session(20))
         );
     }
 
-    #[test]
-    fn delete_expired_boundary() {
+    #[tokio::test]
+    async fn delete_expired_boundary() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
         for (i, at) in [99, 100, 101].into_iter().enumerate() {
             store
                 .insert(&[u8::try_from(i).expect("small"); 32], None, at)
+                .await
                 .expect("insert");
         }
-        store.delete_expired(100).expect("purge");
-        let left: Vec<_> = (0..3u8)
-            .filter(|i| store.find(&[*i; 32]).expect("lookup").is_some())
-            .collect();
+        store.delete_expired(100).await.expect("purge");
+        let mut left = Vec::new();
+        for i in 0..3u8 {
+            if store.find(&[i; 32]).await.expect("lookup").is_some() {
+                left.push(i);
+            }
+        }
         assert_eq!(left, vec![2]);
     }
 }

@@ -155,9 +155,12 @@ async fn require_session<S: SessionStore + UserStore>(
     let is_api = path == "/api" || path.starts_with("/api/");
     let users_api = path == "/api/users" || path.starts_with("/api/users/");
     let users_page = path == "/users";
-    let principal = match session_token(req.headers()).map(|t| auth.signed_in(t)) {
-        Some(Ok(principal)) => principal,
-        Some(Err(_)) => return internal_error(),
+    let token = session_token(req.headers()).map(str::to_owned);
+    let principal = match token {
+        Some(t) => match auth.signed_in(&t).await {
+            Ok(principal) => principal,
+            Err(_) => return internal_error(),
+        },
         None => None,
     };
     let Some(principal) = principal else {
@@ -195,7 +198,10 @@ async fn sign_in<S: SessionStore + UserStore>(
     headers: HeaderMap,
     Json(credentials): Json<Credentials>,
 ) -> Response {
-    match auth.sign_in(&credentials.username, &credentials.password) {
+    match auth
+        .sign_in(&credentials.username, &credentials.password)
+        .await
+    {
         Ok(Some(token)) => set_session_cookie(&token, SESSION_TTL_SECS, is_https(&headers)),
         Ok(None) => error(StatusCode::UNAUTHORIZED, "wrong username or password"),
         Err(_) => internal_error(),
@@ -207,7 +213,7 @@ async fn sign_out<S: SessionStore + UserStore>(
     headers: HeaderMap,
 ) -> Response {
     let token = session_token(&headers).unwrap_or_default();
-    match auth.sign_out(token) {
+    match auth.sign_out(token).await {
         Ok(()) => set_session_cookie("", 0, is_https(&headers)),
         Err(_) => internal_error(),
     }
@@ -224,7 +230,7 @@ async fn list_users<S: SessionStore + UserStore>(
     State(auth): State<Arc<Auth<S>>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    match auth.list_users(&principal) {
+    match auth.list_users(&principal).await {
         Ok(users) => Json(users.iter().map(UserBody::from).collect::<Vec<_>>()).into_response(),
         Err(e) => user_error(&e),
     }
@@ -235,7 +241,10 @@ async fn create_user<S: SessionStore + UserStore>(
     Extension(principal): Extension<Principal>,
     Json(credentials): Json<Credentials>,
 ) -> Response {
-    match auth.create_user(&principal, &credentials.username, &credentials.password) {
+    match auth
+        .create_user(&principal, &credentials.username, &credentials.password)
+        .await
+    {
         Ok(user) => (StatusCode::CREATED, Json(UserBody::from(&user))).into_response(),
         Err(e) => user_error(&e),
     }
@@ -246,7 +255,7 @@ async fn remove_user<S: SessionStore + UserStore>(
     Extension(principal): Extension<Principal>,
     UrlPath(id): UrlPath<i64>,
 ) -> Response {
-    match auth.remove_user(&principal, UserId::new(id)) {
+    match auth.remove_user(&principal, UserId::new(id)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => user_error(&e),
     }
@@ -280,8 +289,12 @@ mod tests {
         users: Users,
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
     impl SessionStore for Fake {
-        fn insert(
+        async fn insert(
             &self,
             token_hash: &[u8],
             user: Option<UserId>,
@@ -293,7 +306,7 @@ mod tests {
                 .insert(token_hash.to_vec(), (expires_at, user));
             Ok(())
         }
-        fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error> {
+        async fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error> {
             let rows = self.rows.lock().expect("lock");
             let Some(&(expires_at, user)) = rows.get(token_hash) else {
                 return Ok(None);
@@ -310,11 +323,11 @@ mod tests {
             };
             Ok(Some(Session { expires_at, user }))
         }
-        fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
+        async fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
             self.rows.lock().expect("lock").remove(token_hash);
             Ok(())
         }
-        fn delete_expired(&self, now: i64) -> Result<(), Error> {
+        async fn delete_expired(&self, now: i64) -> Result<(), Error> {
             self.rows
                 .lock()
                 .expect("lock")
@@ -323,8 +336,16 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
     impl UserStore for Fake {
-        fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, Error> {
+        async fn insert_user(
+            &self,
+            username: &Username,
+            hash: &PasswordHash,
+        ) -> Result<UserId, Error> {
             let mut users = self.users.lock().expect("lock");
             let id = UserId::new(users.last().map_or(1, |(u, _)| u.id.get() + 1));
             let user = User {
@@ -334,7 +355,10 @@ mod tests {
             users.push((user, hash.as_str().to_owned()));
             Ok(id)
         }
-        fn find_user(&self, username: &Username) -> Result<Option<(User, PasswordHash)>, Error> {
+        async fn find_user(
+            &self,
+            username: &Username,
+        ) -> Result<Option<(User, PasswordHash)>, Error> {
             let users = self.users.lock().expect("lock");
             let Some((user, hash)) = users
                 .iter()
@@ -344,11 +368,11 @@ mod tests {
             };
             Ok(Some((user.clone(), PasswordHash::new(hash.clone())?)))
         }
-        fn list_users(&self) -> Result<Vec<User>, Error> {
+        async fn list_users(&self) -> Result<Vec<User>, Error> {
             let users = self.users.lock().expect("lock");
             Ok(users.iter().map(|(u, _)| u.clone()).collect())
         }
-        fn delete_user(&self, id: UserId) -> Result<bool, Error> {
+        async fn delete_user(&self, id: UserId) -> Result<bool, Error> {
             let mut users = self.users.lock().expect("lock");
             let before = users.len();
             users.retain(|(u, _)| u.id != id);
@@ -369,7 +393,7 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
-    fn fixture() -> Fixture {
+    async fn fixture() -> Fixture {
         static COUNTER: AtomicU8 = AtomicU8::new(0);
         let dir = tempfile::tempdir().expect("tempdir");
         let web_dir = dir.path().join("web");
@@ -383,6 +407,7 @@ mod tests {
         let alice = hash_password("alice pw", &[8; 16]).expect("hash");
         store
             .insert_user(&Username::new("alice".into()).expect("username"), &alice)
+            .await
             .expect("seed alice");
         let rows = Arc::clone(&store.rows);
         let auth = Auth::new(
@@ -464,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_in_sets_one_valid_cookie() {
-        let fx = fixture();
+        let fx = fixture().await;
         let r = send(
             &fx.app,
             "POST",
@@ -504,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn me_tells_admin_from_user() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let me = send(&fx.app, "GET", "/api/me", &[("cookie", &cookie)], "").await;
         assert_eq!(me.body, r#"{"username":"admin","admin":true}"#);
@@ -534,7 +559,7 @@ mod tests {
             (None, false),
         ];
         for (proto, secure) in cases {
-            let fx = fixture();
+            let fx = fixture().await;
             let mut headers = vec![("content-type", JSON)];
             if let Some(p) = proto {
                 headers.push(("x-forwarded-proto", p));
@@ -547,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_credentials_change_nothing() {
-        let fx = fixture();
+        let fx = fixture().await;
         for body in [
             r#"{"username":"admin","password":"wrong"}"#,
             r#"{"username":"eve","password":"correct horse"}"#,
@@ -572,7 +597,7 @@ mod tests {
 
     #[tokio::test]
     async fn unauthenticated_method_matrix() {
-        let fx = fixture();
+        let fx = fixture().await;
         let methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
         let api = [
             "/api/me",
@@ -610,7 +635,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_paths() {
-        let fx = fixture();
+        let fx = fixture().await;
         let page = send(&fx.app, "GET", "/sign-in", &[], "").await;
         assert_eq!(page.status, StatusCode::OK);
         assert!(page.body.contains("TEST"));
@@ -624,7 +649,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_in_flow_and_sign_out() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let auth = [("cookie", cookie.as_str())];
         let home = send(&fx.app, "GET", "/", &auth, "").await;
@@ -651,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn responses_are_not_cacheable_except_assets() {
-        let fx = fixture();
+        let fx = fixture().await;
         let want = Some("no-store");
 
         let r = send(&fx.app, "GET", "/api/me", &[], "").await;
@@ -690,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn csrf_requires_json() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let unsafe_methods = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
         for path in ["/api/nope", "/api/sign-out", "/api/users"] {
@@ -768,7 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_traversal() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let leaks = |body: &str| body.contains(SENTINEL) || body.contains("\"username\"");
         // Percent-encoded forms go straight to the router; http::Uri keeps them as written.
@@ -817,7 +842,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_creates_and_lists_users() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let headers = [("cookie", cookie.as_str()), ("content-type", JSON)];
         let body = r#"{"username":"  Bob  ","password":"bob pw"}"#;
@@ -835,7 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_creations_get_a_status_and_message() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let headers = [("cookie", cookie.as_str()), ("content-type", JSON)];
         for (body, status, message) in [
@@ -865,7 +890,7 @@ mod tests {
 
     #[tokio::test]
     async fn removed_user_is_signed_out_immediately() {
-        let fx = fixture();
+        let fx = fixture().await;
         let admin = sign_in(&fx).await;
         let alice = sign_in_with(&fx, ALICE).await;
         let me = |cookie: &str| {
@@ -891,7 +916,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_unknown_user_is_404() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let headers = [("cookie", cookie.as_str()), ("content-type", JSON)];
         let r = send(&fx.app, "DELETE", "/api/users/42", &headers, "").await;
@@ -901,7 +926,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_gets_403_on_users_api() {
-        let fx = fixture();
+        let fx = fixture().await;
         let cookie = sign_in_with(&fx, ALICE).await;
         let cookie = cookie.as_str();
         let new = r#"{"username":"carol","password":"x"}"#;
@@ -932,7 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_page_is_forbidden_to_a_user_but_still_serves_the_app() {
-        let fx = fixture();
+        let fx = fixture().await;
         let alice = sign_in_with(&fx, ALICE).await;
         let admin = sign_in(&fx).await;
         let app = "<div id=\"app\">TEST</div>";

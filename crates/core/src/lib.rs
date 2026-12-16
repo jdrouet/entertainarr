@@ -74,43 +74,57 @@ pub enum Error {
 pub trait SessionStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be written.
-    fn insert(&self, token_hash: &[u8], user: Option<UserId>, expires_at: i64)
-    -> Result<(), Error>;
+    fn insert(
+        &self,
+        token_hash: &[u8],
+        user: Option<UserId>,
+        expires_at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Returns `None` for an unknown session or one whose User was removed.
     ///
     /// # Errors
     /// Returns an error if the store cannot be read.
-    fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error>;
+    fn find(
+        &self,
+        token_hash: &[u8],
+    ) -> impl Future<Output = Result<Option<Session>, Error>> + Send;
     /// # Errors
     /// Returns an error if the store cannot be written.
-    fn delete(&self, token_hash: &[u8]) -> Result<(), Error>;
+    fn delete(&self, token_hash: &[u8]) -> impl Future<Output = Result<(), Error>> + Send;
     /// Removes sessions whose `expires_at <= now`.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
-    fn delete_expired(&self, now: i64) -> Result<(), Error>;
+    fn delete_expired(&self, now: i64) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Persistence port for Users. Usernames are unique by [`Username::key`].
 pub trait UserStore: Send + Sync + 'static {
     /// # Errors
     /// Returns [`Error::UsernameTaken`] if the key exists, or an error if the store fails.
-    fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, Error>;
+    fn insert_user(
+        &self,
+        username: &Username,
+        hash: &PasswordHash,
+    ) -> impl Future<Output = Result<UserId, Error>> + Send;
     /// Finds a User by username key.
     ///
     /// # Errors
     /// Returns an error if the store cannot be read.
-    fn find_user(&self, username: &Username) -> Result<Option<(User, PasswordHash)>, Error>;
+    fn find_user(
+        &self,
+        username: &Username,
+    ) -> impl Future<Output = Result<Option<(User, PasswordHash)>, Error>> + Send;
     /// Lists Users ordered by username key, then id.
     ///
     /// # Errors
     /// Returns an error if the store cannot be read.
-    fn list_users(&self) -> Result<Vec<User>, Error>;
+    fn list_users(&self) -> impl Future<Output = Result<Vec<User>, Error>> + Send;
     /// Returns `false` for an unknown id. The User's sessions are removed with them.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
-    fn delete_user(&self, id: UserId) -> Result<bool, Error>;
+    fn delete_user(&self, id: UserId) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
 /// A User's store identity.
@@ -314,11 +328,11 @@ impl<S: SessionStore + UserStore> Auth<S> {
 
     /// The User a non-Admin name refers to, and the hash its password must be verified against:
     /// that User's hash, or `DUMMY_HASH` for an unknown or blank name, so every path verifies once.
-    fn user_side(&self, username: &str) -> Result<(Option<UserId>, String), Error> {
+    async fn user_side(&self, username: &str) -> Result<(Option<UserId>, String), Error> {
         let Ok(username) = Username::trimmed(username) else {
             return Ok((None, DUMMY_HASH.to_owned()));
         };
-        Ok(match self.store.find_user(&username)? {
+        Ok(match self.store.find_user(&username).await? {
             Some((user, hash)) => (Some(user.id), hash.0),
             None => (None, DUMMY_HASH.to_owned()),
         })
@@ -328,14 +342,14 @@ impl<S: SessionStore + UserStore> Auth<S> {
     ///
     /// # Errors
     /// Returns an error if entropy or the session store fails; no session is created.
-    pub fn sign_in(&self, username: &str, password: &str) -> Result<Option<String>, Error> {
+    pub async fn sign_in(&self, username: &str, password: &str) -> Result<Option<String>, Error> {
         // The Admin hash is always verified; any other name also verifies one User-side hash.
         let admin_ok = verifies(password, self.admin.password_hash.as_str())
             && username == self.admin.username.as_str();
         let owner = if admin_ok {
             None
         } else {
-            let (id, hash) = self.user_side(username)?;
+            let (id, hash) = self.user_side(username).await?;
             let ok = verifies(password, &hash);
             match id {
                 Some(id) if ok => Some(id),
@@ -347,17 +361,18 @@ impl<S: SessionStore + UserStore> Auth<S> {
         let token = hex(&bytes);
         let now = (self.now)();
         // Purge first so a purge failure never leaves an orphan new session.
-        self.store.delete_expired(now)?;
+        self.store.delete_expired(now).await?;
         self.store
-            .insert(&digest(&token), owner, now + SESSION_TTL_SECS)?;
+            .insert(&digest(&token), owner, now + SESSION_TTL_SECS)
+            .await?;
         Ok(Some(token))
     }
 
     /// # Errors
     /// Returns an error if the session store fails.
-    pub fn signed_in(&self, token: &str) -> Result<Option<Principal>, Error> {
+    pub async fn signed_in(&self, token: &str) -> Result<Option<Principal>, Error> {
         let key = digest(token);
-        match self.store.find(&key)? {
+        match self.store.find(&key).await? {
             Some(session) if (self.now)() < session.expires_at => {
                 Ok(Some(session.user.map_or_else(
                     || Principal::Admin(self.admin.username.clone()),
@@ -365,7 +380,7 @@ impl<S: SessionStore + UserStore> Auth<S> {
                 )))
             }
             Some(_) => {
-                self.store.delete(&key)?;
+                self.store.delete(&key).await?;
                 Ok(None)
             }
             None => Ok(None),
@@ -377,7 +392,7 @@ impl<S: SessionStore + UserStore> Auth<S> {
     /// # Errors
     /// `Forbidden` unless `by` is the Admin, `EmptyUsername`, `EmptyPassword`, `UsernameTaken`,
     /// or an entropy, hashing or store error; no User is created on error.
-    pub fn create_user(
+    pub async fn create_user(
         &self,
         by: &Principal,
         username: &str,
@@ -394,24 +409,24 @@ impl<S: SessionStore + UserStore> Auth<S> {
         let mut salt = [0u8; 16];
         (self.fill_random)(&mut salt)?;
         let hash = hash_password(password, &salt)?;
-        let id = self.store.insert_user(&name, &hash)?;
+        let id = self.store.insert_user(&name, &hash).await?;
         Ok(User { id, username: name })
     }
 
     /// # Errors
     /// `Forbidden` unless `by` is the Admin, or a store error.
-    pub fn list_users(&self, by: &Principal) -> Result<Vec<User>, Error> {
+    pub async fn list_users(&self, by: &Principal) -> Result<Vec<User>, Error> {
         by.authorize_user_management()?;
-        self.store.list_users()
+        self.store.list_users().await
     }
 
     /// Removes a User; their sessions stop working at once.
     ///
     /// # Errors
     /// `Forbidden` unless `by` is the Admin, `UnknownUser`, or a store error.
-    pub fn remove_user(&self, by: &Principal, id: UserId) -> Result<(), Error> {
+    pub async fn remove_user(&self, by: &Principal, id: UserId) -> Result<(), Error> {
         by.authorize_user_management()?;
-        if self.store.delete_user(id)? {
+        if self.store.delete_user(id).await? {
             Ok(())
         } else {
             Err(Error::UnknownUser)
@@ -420,8 +435,8 @@ impl<S: SessionStore + UserStore> Auth<S> {
 
     /// # Errors
     /// Returns an error if the session store fails.
-    pub fn sign_out(&self, token: &str) -> Result<(), Error> {
-        self.store.delete(&digest(token))
+    pub async fn sign_out(&self, token: &str) -> Result<(), Error> {
+        self.store.delete(&digest(token)).await
     }
 }
 
@@ -478,8 +493,12 @@ mod tests {
         fail_purge: bool,
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
     impl SessionStore for Fake {
-        fn insert(
+        async fn insert(
             &self,
             token_hash: &[u8],
             user: Option<UserId>,
@@ -491,7 +510,7 @@ mod tests {
                 .insert(token_hash.to_vec(), (expires_at, user));
             Ok(())
         }
-        fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error> {
+        async fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error> {
             let rows = self.rows.lock().expect("lock");
             let Some(&(expires_at, owner)) = rows.get(token_hash) else {
                 return Ok(None);
@@ -508,11 +527,11 @@ mod tests {
             };
             Ok(Some(Session { expires_at, user }))
         }
-        fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
+        async fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
             self.rows.lock().expect("lock").remove(token_hash);
             Ok(())
         }
-        fn delete_expired(&self, now: i64) -> Result<(), Error> {
+        async fn delete_expired(&self, now: i64) -> Result<(), Error> {
             if self.fail_purge {
                 return Err(Error::Store);
             }
@@ -524,8 +543,16 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
     impl UserStore for Fake {
-        fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, Error> {
+        async fn insert_user(
+            &self,
+            username: &Username,
+            hash: &PasswordHash,
+        ) -> Result<UserId, Error> {
             let mut users = self.users.lock().expect("lock");
             let id = UserId::new(users.last().map_or(1, |(u, _)| u.id.get() + 1));
             let user = User {
@@ -535,7 +562,10 @@ mod tests {
             users.push((user, hash.as_str().to_owned()));
             Ok(id)
         }
-        fn find_user(&self, username: &Username) -> Result<Option<(User, PasswordHash)>, Error> {
+        async fn find_user(
+            &self,
+            username: &Username,
+        ) -> Result<Option<(User, PasswordHash)>, Error> {
             self.lookups.fetch_add(1, Ordering::Relaxed);
             let users = self.users.lock().expect("lock");
             let Some((user, hash)) = users
@@ -546,11 +576,11 @@ mod tests {
             };
             Ok(Some((user.clone(), PasswordHash::new(hash.clone())?)))
         }
-        fn list_users(&self) -> Result<Vec<User>, Error> {
+        async fn list_users(&self) -> Result<Vec<User>, Error> {
             let users = self.users.lock().expect("lock");
             Ok(users.iter().map(|(u, _)| u.clone()).collect())
         }
-        fn delete_user(&self, id: UserId) -> Result<bool, Error> {
+        async fn delete_user(&self, id: UserId) -> Result<bool, Error> {
             let mut users = self.users.lock().expect("lock");
             let before = users.len();
             users.retain(|(u, _)| u.id != id);
@@ -561,7 +591,7 @@ mod tests {
     fn add_alice(store: &Fake) -> (User, String) {
         let username = Username::new("alice".into()).expect("username");
         let hash = hash_password("alice pw", &[9; 16]).expect("hash");
-        let id = store.insert_user(&username, &hash).expect("insert");
+        let id = block_on(store.insert_user(&username, &hash)).expect("insert");
         (User { id, username }, hash.as_str().to_owned())
     }
 
@@ -611,7 +641,7 @@ mod tests {
     #[test]
     fn sign_in_token_and_digest_are_exact() {
         let (auth, store) = auth();
-        let token = auth.sign_in("admin", "correct horse").expect("sign in");
+        let token = block_on(auth.sign_in("admin", "correct horse")).expect("sign in");
         assert_eq!(token.as_deref(), Some(TOKEN));
         assert_eq!(
             rows(&store),
@@ -629,7 +659,11 @@ mod tests {
             ("Admin", "correct horse"),
         ] {
             let (auth, store) = auth();
-            assert_eq!(auth.sign_in(user, pass).expect("sign in"), None, "{user}");
+            assert_eq!(
+                block_on(auth.sign_in(user, pass)).expect("sign in"),
+                None,
+                "{user}"
+            );
             assert!(rows(&store).is_empty(), "{user}");
         }
     }
@@ -637,23 +671,27 @@ mod tests {
     #[test]
     fn token_identifies_admin() {
         let (auth, _) = auth();
-        let token = auth
-            .sign_in("admin", "correct horse")
+        let token = block_on(auth.sign_in("admin", "correct horse"))
             .expect("sign in")
             .expect("token");
         let admin = Principal::Admin(Username::new("admin".into()).expect("username"));
-        assert_eq!(auth.signed_in(&token).expect("lookup"), Some(admin));
-        assert!(auth.signed_in("deadbeef").expect("lookup").is_none());
+        assert_eq!(
+            block_on(auth.signed_in(&token)).expect("lookup"),
+            Some(admin)
+        );
+        assert!(
+            block_on(auth.signed_in("deadbeef"))
+                .expect("lookup")
+                .is_none()
+        );
     }
 
     #[test]
     fn user_session_identifies_the_user() {
         let (auth, store) = auth();
         let (alice, _) = add_alice(&store);
-        store
-            .insert(&digest("tok"), Some(alice.id), NOW + 1)
-            .expect("pre-insert");
-        let principal = auth.signed_in("tok").expect("lookup");
+        block_on(store.insert(&digest("tok"), Some(alice.id), NOW + 1)).expect("pre-insert");
+        let principal = block_on(auth.signed_in("tok")).expect("lookup");
         assert_eq!(principal, Some(Principal::User(alice)));
         assert!(!principal.expect("principal").is_admin());
     }
@@ -663,11 +701,11 @@ mod tests {
         for name in ["alice", "ALICE", "  alice  ", "\talice\n"] {
             let (auth, store) = auth();
             let (alice, _) = add_alice(&store);
-            let token = auth.sign_in(name, "alice pw").expect("sign in");
+            let token = block_on(auth.sign_in(name, "alice pw")).expect("sign in");
             let token = token.expect("a session");
             let owner = store.rows.lock().expect("lock")[digest(&token).as_slice()].1;
             assert_eq!(owner, Some(alice.id), "{name:?}");
-            let principal = auth.signed_in(&token).expect("lookup");
+            let principal = block_on(auth.signed_in(&token)).expect("lookup");
             assert_eq!(principal, Some(Principal::User(alice)), "{name:?}");
         }
     }
@@ -683,7 +721,11 @@ mod tests {
         ] {
             let (auth, store) = auth();
             add_alice(&store);
-            assert_eq!(auth.sign_in(user, pass).expect("sign in"), None, "{user:?}");
+            assert_eq!(
+                block_on(auth.sign_in(user, pass)).expect("sign in"),
+                None,
+                "{user:?}"
+            );
             assert!(rows(&store).is_empty(), "{user:?}");
         }
     }
@@ -693,7 +735,7 @@ mod tests {
         let (auth, store) = auth();
         add_alice(&store);
         assert_eq!(
-            auth.sign_in("alice", "correct horse").expect("sign in"),
+            block_on(auth.sign_in("alice", "correct horse")).expect("sign in"),
             None
         );
     }
@@ -703,14 +745,14 @@ mod tests {
         let (auth, store) = auth();
         let (alice, alice_hash) = add_alice(&store);
         assert_eq!(
-            auth.user_side("ALICE").expect("user side"),
+            block_on(auth.user_side("ALICE")).expect("user side"),
             (Some(alice.id), alice_hash)
         );
         let dummy = (None, DUMMY_HASH.to_owned());
-        assert_eq!(auth.user_side("bob").expect("user side"), dummy);
+        assert_eq!(block_on(auth.user_side("bob")).expect("user side"), dummy);
         let before = store.lookups.load(Ordering::Relaxed);
-        assert_eq!(auth.user_side("   ").expect("user side"), dummy);
-        assert_eq!(auth.user_side("").expect("user side"), dummy);
+        assert_eq!(block_on(auth.user_side("   ")).expect("user side"), dummy);
+        assert_eq!(block_on(auth.user_side("")).expect("user side"), dummy);
         assert_eq!(store.lookups.load(Ordering::Relaxed), before);
     }
 
@@ -757,10 +799,8 @@ mod tests {
     fn expiry_boundary() {
         for (expires_at, valid) in [(NOW - 1, false), (NOW, false), (NOW + 1, true)] {
             let (auth, store) = auth();
-            store
-                .insert(&digest("tok"), None, expires_at)
-                .expect("pre-insert");
-            let found = auth.signed_in("tok").expect("lookup").is_some();
+            block_on(store.insert(&digest("tok"), None, expires_at)).expect("pre-insert");
+            let found = block_on(auth.signed_in("tok")).expect("lookup").is_some();
             assert_eq!(found, valid, "expires_at {expires_at}");
             assert_eq!(
                 rows(&store).len(),
@@ -775,12 +815,16 @@ mod tests {
         let store = Fake::default();
         let a = auth_with(store.clone(), SEQUENTIAL);
         let b = auth_with(store.clone(), CONSTANT_FF);
-        let token_a = a.sign_in("admin", "correct horse").expect("a").expect("a");
-        let token_b = b.sign_in("admin", "correct horse").expect("b").expect("b");
-        a.sign_out(&token_a).expect("sign out");
-        assert!(a.signed_in(&token_a).expect("lookup a").is_none());
+        let token_a = block_on(a.sign_in("admin", "correct horse"))
+            .expect("a")
+            .expect("a");
+        let token_b = block_on(b.sign_in("admin", "correct horse"))
+            .expect("b")
+            .expect("b");
+        block_on(a.sign_out(&token_a)).expect("sign out");
+        assert!(block_on(a.signed_in(&token_a)).expect("lookup a").is_none());
         assert!(!rows(&store).contains_key(digest(&token_a).as_slice()));
-        assert!(a.signed_in(&token_b).expect("lookup b").is_some());
+        assert!(block_on(a.signed_in(&token_b)).expect("lookup b").is_some());
     }
 
     #[test]
@@ -795,7 +839,11 @@ mod tests {
         let hash = PasswordHash::new(hash.as_str().to_owned()).expect("accepted");
         let admin = Admin::new(Username::new("admin".into()).expect("username"), hash);
         let auth = Auth::new(admin, Fake::default(), SEQUENTIAL, now);
-        assert!(auth.sign_in("admin", "pw").expect("sign in").is_some());
+        assert!(
+            block_on(auth.sign_in("admin", "pw"))
+                .expect("sign in")
+                .is_some()
+        );
         for bad in ["not-a-hash", ARGON2I_HASH, PBKDF2_HASH] {
             assert!(PasswordHash::new(bad.into()).is_err(), "{bad}");
         }
@@ -805,16 +853,16 @@ mod tests {
     fn entropy_failure_is_error_without_insert() {
         let store = Fake::default();
         let auth = auth_with(store.clone(), failing);
-        assert!(auth.sign_in("admin", "correct horse").is_err());
+        assert!(block_on(auth.sign_in("admin", "correct horse")).is_err());
         assert!(rows(&store).is_empty());
     }
 
     #[test]
     fn sign_in_purges_expired_rows() {
         let (auth, store) = auth();
-        store.insert(b"x", None, NOW).expect("x");
-        store.insert(b"y", None, NOW + 5).expect("y");
-        auth.sign_in("admin", "correct horse").expect("sign in");
+        block_on(store.insert(b"x", None, NOW)).expect("x");
+        block_on(store.insert(b"y", None, NOW + 5)).expect("y");
+        block_on(auth.sign_in("admin", "correct horse")).expect("sign in");
         let left = rows(&store);
         assert!(!left.contains_key(b"x".as_slice()));
         assert!(left.contains_key(b"y".as_slice()));
@@ -828,7 +876,7 @@ mod tests {
             ..Fake::default()
         };
         let auth = auth_with(store.clone(), SEQUENTIAL);
-        assert!(auth.sign_in("admin", "correct horse").is_err());
+        assert!(block_on(auth.sign_in("admin", "correct horse")).is_err());
         assert!(rows(&store).is_empty());
     }
 
@@ -845,16 +893,14 @@ mod tests {
     #[test]
     fn admin_creates_a_user_who_can_sign_in() {
         let (auth, store) = auth();
-        let bob = auth
-            .create_user(&by_admin(), "  Bob  ", "bob pw")
-            .expect("create");
+        let bob = block_on(auth.create_user(&by_admin(), "  Bob  ", "bob pw")).expect("create");
         assert_eq!(bob.username.as_str(), "Bob");
-        let listed = auth.list_users(&by_admin()).expect("list");
+        let listed = block_on(auth.list_users(&by_admin())).expect("list");
         assert_eq!(listed, std::slice::from_ref(&bob));
-        let token = auth.sign_in("bob", "bob pw").expect("sign in");
+        let token = block_on(auth.sign_in("bob", "bob pw")).expect("sign in");
         let token = token.expect("a session");
         assert_eq!(
-            auth.signed_in(&token).expect("lookup"),
+            block_on(auth.signed_in(&token)).expect("lookup"),
             Some(Principal::User(bob))
         );
         assert_eq!(store.users.lock().expect("lock").len(), 1);
@@ -864,7 +910,7 @@ mod tests {
     fn admin_username_is_reserved_ignoring_case() {
         for name in ["admin", "ADMIN", " Admin "] {
             let (auth, store) = auth();
-            let err = auth.create_user(&by_admin(), name, "pw");
+            let err = block_on(auth.create_user(&by_admin(), name, "pw"));
             assert!(matches!(err, Err(Error::UsernameTaken)), "{name:?}");
             assert!(store.users.lock().expect("lock").is_empty(), "{name:?}");
         }
@@ -874,10 +920,10 @@ mod tests {
     fn blank_username_or_empty_password_is_refused() {
         let (auth, store) = auth();
         for name in ["", " \t "] {
-            let err = auth.create_user(&by_admin(), name, "pw");
+            let err = block_on(auth.create_user(&by_admin(), name, "pw"));
             assert!(matches!(err, Err(Error::EmptyUsername)), "{name:?}");
         }
-        let err = auth.create_user(&by_admin(), "carol", "");
+        let err = block_on(auth.create_user(&by_admin(), "carol", ""));
         assert!(matches!(err, Err(Error::EmptyPassword)));
         assert!(store.users.lock().expect("lock").is_empty());
         assert_eq!(
@@ -892,10 +938,13 @@ mod tests {
         let (alice, _) = add_alice(&store);
         let by = Principal::User(alice);
         assert!(matches!(
-            auth.create_user(&by, "", ""),
+            block_on(auth.create_user(&by, "", "")),
             Err(Error::Forbidden)
         ));
-        assert!(matches!(auth.list_users(&by), Err(Error::Forbidden)));
+        assert!(matches!(
+            block_on(auth.list_users(&by)),
+            Err(Error::Forbidden)
+        ));
         assert_eq!(store.users.lock().expect("lock").len(), 1);
     }
 
@@ -903,23 +952,25 @@ mod tests {
     fn removing_user_ends_sessions_and_sign_in() {
         let (auth, store) = auth();
         let (alice, _) = add_alice(&store);
-        let token = auth
-            .sign_in("alice", "alice pw")
+        let token = block_on(auth.sign_in("alice", "alice pw"))
             .expect("sign in")
             .expect("a session");
-        auth.remove_user(&by_admin(), alice.id).expect("remove");
-        assert_eq!(auth.signed_in(&token).expect("lookup"), None);
-        assert_eq!(auth.sign_in("alice", "alice pw").expect("sign in"), None);
+        block_on(auth.remove_user(&by_admin(), alice.id)).expect("remove");
+        assert_eq!(block_on(auth.signed_in(&token)).expect("lookup"), None);
+        assert_eq!(
+            block_on(auth.sign_in("alice", "alice pw")).expect("sign in"),
+            None
+        );
     }
 
     #[test]
     fn user_cannot_remove_users() {
         let (auth, store) = auth();
         let (alice, _) = add_alice(&store);
-        let err = auth.remove_user(&Principal::User(alice.clone()), alice.id);
+        let err = block_on(auth.remove_user(&Principal::User(alice.clone()), alice.id));
         assert!(matches!(err, Err(Error::Forbidden)));
         assert!(
-            auth.sign_in("alice", "alice pw")
+            block_on(auth.sign_in("alice", "alice pw"))
                 .expect("sign in")
                 .is_some()
         );
@@ -928,7 +979,7 @@ mod tests {
     #[test]
     fn removing_unknown_user_is_error() {
         let (auth, _) = auth();
-        let err = auth.remove_user(&by_admin(), UserId::new(42));
+        let err = block_on(auth.remove_user(&by_admin(), UserId::new(42)));
         assert!(matches!(err, Err(Error::UnknownUser)));
     }
 
@@ -936,7 +987,7 @@ mod tests {
     fn entropy_failure_creates_no_user() {
         let store = Fake::default();
         let auth = auth_with(store.clone(), failing);
-        let err = auth.create_user(&by_admin(), "carol", "pw");
+        let err = block_on(auth.create_user(&by_admin(), "carol", "pw"));
         assert!(matches!(err, Err(Error::Entropy)));
         assert!(store.users.lock().expect("lock").is_empty());
     }
