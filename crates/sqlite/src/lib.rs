@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session and user ports.
+//! SQLite adapter for the core session, user and Show ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -7,7 +7,8 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    Error as CoreError, PasswordHash, Session, SessionStore, User, UserId, UserStore, Username,
+    AirDate, Episode, EpisodeNumber, Error as CoreError, PasswordHash, SeasonNumber, Session,
+    SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -17,7 +18,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 #[error(transparent)]
 pub struct Error(#[from] sqlx::Error);
 
-#[derive(Debug)]
+/// Clones share one connection pool.
+#[derive(Clone, Debug)]
 pub struct Sqlite {
     pool: SqlitePool,
 }
@@ -156,6 +158,123 @@ impl UserStore for Sqlite {
     }
 }
 
+impl ShowStore for Sqlite {
+    async fn insert_show(&self, show: &Show) -> Result<bool, CoreError> {
+        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        let summary = &show.summary;
+        let created = sqlx::query(
+            "INSERT INTO shows (tmdb_id, title, first_air_date, poster_url) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(tmdb_id) DO NOTHING",
+        )
+        .bind(i64::from(summary.id.get()))
+        .bind(&summary.title)
+        .bind(summary.first_air_date.map(|date| date.to_string()))
+        .bind(summary.poster_url.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(store_err)?
+        .rows_affected()
+            == 1;
+        if !created {
+            return Ok(false);
+        }
+        for episode in &show.episodes {
+            sqlx::query(
+                "INSERT INTO episodes (show_id, season, number, title, air_date) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(show_id, season, number) DO NOTHING",
+            )
+            .bind(i64::from(summary.id.get()))
+            .bind(i64::from(episode.season.get()))
+            .bind(i64::from(episode.number.get()))
+            .bind(&episode.title)
+            .bind(episode.air_date.map(|date| date.to_string()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)?;
+        Ok(true)
+    }
+
+    async fn list_shows(&self) -> Result<Vec<ShowSummary>, CoreError> {
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT tmdb_id, title, first_air_date, poster_url FROM shows ORDER BY title, tmdb_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(id, title, first_air_date, poster_url)| {
+                Ok(ShowSummary {
+                    id: TmdbId::new(narrow(id)?).ok_or(CoreError::Store)?,
+                    title,
+                    first_air_date: air_date(first_air_date)?,
+                    poster_url,
+                })
+            })
+            .collect()
+    }
+
+    async fn show_episodes(&self, id: TmdbId) -> Result<Option<Vec<(Episode, bool)>>, CoreError> {
+        let id = i64::from(id.get());
+        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        let stored: Option<i64> = sqlx::query_scalar("SELECT 1 FROM shows WHERE tmdb_id = ?1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        if stored.is_none() {
+            return Ok(None);
+        }
+        let rows: Vec<(i64, i64, String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT season, number, title, air_date, in_library FROM episodes \
+             WHERE show_id = ?1 ORDER BY season, number",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(season, number, title, date, in_library)| {
+                let episode = Episode {
+                    season: SeasonNumber::new(narrow(season)?),
+                    number: EpisodeNumber::new(narrow(number)?),
+                    title,
+                    air_date: air_date(date)?,
+                };
+                match in_library {
+                    0 => Ok((episode, false)),
+                    1 => Ok((episode, true)),
+                    _ => Err(CoreError::Store),
+                }
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    async fn delete_show(&self, id: TmdbId) -> Result<bool, CoreError> {
+        sqlx::query("DELETE FROM shows WHERE tmdb_id = ?1")
+            .bind(i64::from(id.get()))
+            .execute(&self.pool)
+            .await
+            .map(|result| result.rows_affected() > 0)
+            .map_err(store_err)
+    }
+}
+
+fn store_err(_: sqlx::Error) -> CoreError {
+    CoreError::Store
+}
+
+fn narrow<T: TryFrom<i64>>(value: i64) -> Result<T, CoreError> {
+    T::try_from(value).map_err(|_| CoreError::Store)
+}
+
+fn air_date(text: Option<String>) -> Result<Option<AirDate>, CoreError> {
+    text.map(|text| AirDate::parse(&text).ok_or(CoreError::Store))
+        .transpose()
+}
+
 fn user_from(id: i64, username: String) -> Result<User, CoreError> {
     Ok(User {
         id: UserId::new(id),
@@ -165,6 +284,8 @@ fn user_from(id: i64, username: String) -> Result<User, CoreError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use sqlx::{Connection, SqliteConnection};
 
     use super::*;
@@ -226,8 +347,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 1);
-        assert_eq!(succeeded, 1);
+        assert_eq!(applied, 2);
+        assert_eq!(succeeded, 2);
     }
 
     #[tokio::test]
@@ -406,6 +527,266 @@ mod tests {
                 .await
                 .expect("pragma");
             assert_eq!(on, 1);
+        }
+    }
+
+    fn tmdb(id: u32) -> TmdbId {
+        TmdbId::new(id).expect("id")
+    }
+
+    fn episode(season: u16, number: u16, title: &str, air_date: Option<&str>) -> Episode {
+        Episode {
+            season: SeasonNumber::new(season),
+            number: EpisodeNumber::new(number),
+            title: title.into(),
+            air_date: air_date.map(|d| AirDate::parse(d).expect("date")),
+        }
+    }
+
+    fn show(id: u32, title: &str, episodes: Vec<Episode>) -> Show {
+        Show {
+            summary: ShowSummary {
+                id: tmdb(id),
+                title: title.into(),
+                first_air_date: None,
+                poster_url: None,
+            },
+            episodes,
+        }
+    }
+
+    async fn episodes_of(store: &Sqlite, id: u32) -> Option<Vec<(Episode, bool)>> {
+        store.show_episodes(tmdb(id)).await.expect("episodes")
+    }
+
+    async fn raw_exec(path: &Path, sql: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut raw(path).await)
+            .await
+            .expect("raw sql");
+    }
+
+    async fn count(path: &Path, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql)
+            .fetch_one(&mut raw(path).await)
+            .await
+            .expect("count")
+    }
+
+    #[tokio::test]
+    async fn episodes_listed_by_season_then_number() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let keys = [(2, 1), (1, 2), (1, 1), (1, 10)];
+        let episodes = keys.map(|(s, n)| episode(s, n, "t", None)).to_vec();
+        assert!(
+            store
+                .insert_show(&show(1, "Show", episodes))
+                .await
+                .expect("insert")
+        );
+        let listed: Vec<_> = episodes_of(&store, 1)
+            .await
+            .expect("stored")
+            .into_iter()
+            .map(|(e, _)| (e.season.get(), e.number.get()))
+            .collect();
+        assert_eq!(listed, [(1, 1), (1, 2), (1, 10), (2, 1)]);
+    }
+
+    #[tokio::test]
+    async fn show_without_episodes_lists_none_and_unknown_show_is_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        store
+            .insert_show(&show(1, "Empty", vec![]))
+            .await
+            .expect("insert");
+        assert_eq!(episodes_of(&store, 1).await, Some(vec![]));
+        assert_eq!(episodes_of(&store, 2).await, None);
+    }
+
+    #[tokio::test]
+    async fn subscribing_twice_creates_no_duplicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let first = show(1, "First", vec![episode(1, 1, "a", None)]);
+        let second = show(
+            1,
+            "Second",
+            vec![episode(1, 1, "b", None), episode(1, 2, "c", None)],
+        );
+        assert!(store.insert_show(&first).await.expect("first"));
+        assert!(!store.insert_show(&second).await.expect("second"));
+        assert_eq!(
+            store.list_shows().await.expect("list"),
+            std::slice::from_ref(&first.summary)
+        );
+        assert_eq!(
+            episodes_of(&store, 1).await,
+            Some(vec![(first.episodes[0].clone(), false)])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_subscribes_store_the_show_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    let show = show(
+                        1,
+                        "Show",
+                        vec![episode(1, 1, "a", None), episode(1, 2, "b", None)],
+                    );
+                    barrier.wait().await;
+                    store.insert_show(&show).await
+                })
+            })
+            .collect();
+        let mut created = 0;
+        for task in tasks {
+            if task.await.expect("join").expect("insert") {
+                created += 1;
+            }
+        }
+        assert_eq!(created, 1);
+        assert_eq!(store.list_shows().await.expect("list").len(), 1);
+        assert_eq!(episodes_of(&store, 1).await.expect("stored").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_episode_keeps_the_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let episodes = vec![episode(1, 1, "first", None), episode(1, 1, "second", None)];
+        assert!(
+            store
+                .insert_show(&show(1, "Show", episodes))
+                .await
+                .expect("insert")
+        );
+        let stored = episodes_of(&store, 1).await.expect("stored");
+        assert_eq!(stored, [(episode(1, 1, "first", None), false)]);
+    }
+
+    #[tokio::test]
+    async fn failed_episode_insert_stores_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        raw_exec(
+            &path,
+            "CREATE TRIGGER refuse BEFORE INSERT ON episodes BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .await;
+        let result = store
+            .insert_show(&show(1, "Show", vec![episode(1, 1, "a", None)]))
+            .await;
+        assert!(matches!(result, Err(CoreError::Store)));
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM shows").await, 0);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM episodes").await, 0);
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_removes_only_that_shows_episodes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        for id in [1, 2] {
+            let episodes = vec![episode(1, 1, "a", None), episode(1, 2, "b", None)];
+            store
+                .insert_show(&show(id, "Show", episodes))
+                .await
+                .expect("insert");
+        }
+        assert!(store.delete_show(tmdb(1)).await.expect("delete"));
+        let path = dir.path().join("db.sqlite");
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM episodes WHERE show_id = 1").await,
+            0
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM episodes WHERE show_id = 2").await,
+            2
+        );
+        assert!(!store.delete_show(tmdb(9)).await.expect("unknown"));
+    }
+
+    #[tokio::test]
+    async fn round_trip_and_library_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let mut dated = show(7, "Dated", vec![episode(1, 1, "a", Some("2008-01-20"))]);
+        dated.summary.first_air_date = AirDate::parse("2008-01-20");
+        dated.summary.poster_url = Some("https://img/p.jpg".into());
+        let undated = show(5, "Same", vec![episode(1, 1, "b", None)]);
+        let tied = show(3, "Same", vec![]);
+        for s in [&dated, &undated, &tied] {
+            store.insert_show(s).await.expect("insert");
+        }
+        let expected = [&dated, &tied, &undated].map(|s| s.summary.clone());
+        assert_eq!(store.list_shows().await.expect("list"), expected);
+        assert_eq!(
+            episodes_of(&store, 7).await,
+            Some(vec![(dated.episodes[0].clone(), false)])
+        );
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "UPDATE episodes SET in_library = 1 WHERE show_id = 5",
+        )
+        .await;
+        assert_eq!(
+            episodes_of(&store, 5).await,
+            Some(vec![(undated.episodes[0].clone(), true)])
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_rows_are_store_errors() {
+        const SHOW: &str = "INSERT INTO shows (tmdb_id, title) VALUES (1, 's'); ";
+        const EP: &str = "INSERT INTO episodes (show_id, season, number, title";
+        let cases = [
+            ("INSERT INTO shows (tmdb_id, title) VALUES (0, 's')", false),
+            ("INSERT INTO shows (tmdb_id, title) VALUES (-1, 's')", false),
+            (
+                "INSERT INTO shows (tmdb_id, title) VALUES (4294967296, 's')",
+                false,
+            ),
+            (
+                "INSERT INTO shows (tmdb_id, title, first_air_date) VALUES (1, 's', '2024-13-01')",
+                false,
+            ),
+            (&format!("{SHOW}{EP}) VALUES (1, -1, 1, 't')"), true),
+            (&format!("{SHOW}{EP}) VALUES (1, 65536, 1, 't')"), true),
+            (&format!("{SHOW}{EP}) VALUES (1, 1, -1, 't')"), true),
+            (&format!("{SHOW}{EP}) VALUES (1, 1, 65536, 't')"), true),
+            (
+                &format!("{SHOW}{EP}, air_date) VALUES (1, 1, 1, 't', 'soon')"),
+                true,
+            ),
+            (
+                &format!("{SHOW}{EP}, in_library) VALUES (1, 1, 1, 't', 2)"),
+                true,
+            ),
+        ];
+        for (sql, reads_episodes) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = open_in(&dir).await;
+            raw_exec(
+                &dir.path().join("db.sqlite"),
+                &format!("PRAGMA ignore_check_constraints = ON; {sql}"),
+            )
+            .await;
+            let read = if reads_episodes {
+                store.show_episodes(tmdb(1)).await.map(drop)
+            } else {
+                store.list_shows().await.map(drop)
+            };
+            assert!(matches!(read, Err(CoreError::Store)), "{sql}");
         }
     }
 }
