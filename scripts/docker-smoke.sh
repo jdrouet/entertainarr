@@ -44,6 +44,7 @@ mkdir "$dir/config" "$dir/data"
 cat >"$dir/config/entertainarr.toml" <<EOF
 listen = "0.0.0.0:8080"
 database = "/data/entertainarr.sqlite"
+tmdb = { access_token = "smoke-dummy-token" }
 
 [admin]
 username = "admin"

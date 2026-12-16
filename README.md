@@ -33,17 +33,24 @@ web_dir = "web/dist"
 [admin]
 username = "admin"
 password_hash = "$argon2id$..."
+
+[tmdb]
+access_token = "..."
 ```
 
 Each key can be overridden by an environment variable, which takes precedence over the file.
 
-| Key                   | Environment variable               | Default    |
-| --------------------- | ---------------------------------- | ---------- |
-| `listen`              | `ENTERTAINARR_LISTEN`              | required   |
-| `database`            | `ENTERTAINARR_DATABASE`            | required   |
-| `web_dir`             | `ENTERTAINARR_WEB_DIR`             | `web/dist` |
-| `admin.username`      | `ENTERTAINARR_ADMIN_USERNAME`      | required   |
-| `admin.password_hash` | `ENTERTAINARR_ADMIN_PASSWORD_HASH` | required   |
+| Key                   | Environment variable               | Default                      |
+| --------------------- | ---------------------------------- | ---------------------------- |
+| `listen`              | `ENTERTAINARR_LISTEN`              | required                     |
+| `database`            | `ENTERTAINARR_DATABASE`            | required                     |
+| `web_dir`             | `ENTERTAINARR_WEB_DIR`             | `web/dist`                   |
+| `admin.username`      | `ENTERTAINARR_ADMIN_USERNAME`      | required                     |
+| `admin.password_hash` | `ENTERTAINARR_ADMIN_PASSWORD_HASH` | required                     |
+| `tmdb.base_url`       | `ENTERTAINARR_TMDB_BASE_URL`       | `https://api.themoviedb.org` |
+| `tmdb.access_token`   | `ENTERTAINARR_TMDB_ACCESS_TOKEN`   | required                     |
+
+`tmdb.access_token` is a TMDB API Read Access Token. The app refuses to start without it.
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 

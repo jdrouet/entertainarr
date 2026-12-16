@@ -26,9 +26,12 @@ expect_status() {
   [ "$2" = "$1" ] || fail "$3: want $1, got $2"
 }
 
+# An env override from the caller must not mask what the config file says.
+app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL)
+
 start() {
   log="$dir/log.$((++n))"
-  ENTERTAINARR_CONFIG="$dir/config.toml" "$bin" 2>"$log" &
+  ENTERTAINARR_CONFIG="$dir/config.toml" "${app_env[@]}" "$bin" 2>"$log" &
   pid=$!
   addr=
   for _ in $(seq 50); do
@@ -52,6 +55,7 @@ cat >"$dir/config.toml" <<EOF
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
+tmdb = { access_token = "e2e-dummy-token" }
 
 [admin]
 username = "admin"
@@ -133,6 +137,14 @@ s=$(req GET /api/users -H "cookie: $cookie") || fail "Admin list users request"
 expect_status 200 "$s" "Admin lists users"
 grep -qF "{\"id\":$alice_id,\"username\":\"alice\"}" "$dir/b" || fail "Admin list lacks alice: $(cat "$dir/b")"
 
+# Smoke check that the routes reach the real SQLite store; behaviour is covered by the http tests.
+s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "Admin list subscriptions request"
+expect_status 200 "$s" "Admin lists subscriptions"
+[ "$(cat "$dir/b")" = '[]' ] || fail "Admin list subscriptions: unexpected body: $(cat "$dir/b")"
+s=$(req GET /api/subscriptions/1/episodes -H "cookie: $cookie") || fail "Admin episodes request"
+expect_status 404 "$s" "Admin episodes of an unknown Show"
+[ "$(cat "$dir/b")" = '{"error":"unknown Show"}' ] || fail "Admin episodes: unexpected body: $(cat "$dir/b")"
+
 stop
 start
 s=$(req GET /api/me -H "cookie: $cookie") || fail "/api/me after restart request"
@@ -163,8 +175,23 @@ expect_status 401 "$s" "/api/me after sign-out"
 
 sed 's|^password_hash = .*|password_hash = "not-a-hash"|' "$dir/config.toml" >"$dir/bad.toml"
 status=0
-ENTERTAINARR_CONFIG="$dir/bad.toml" timeout 10 "$bin" 2>"$dir/bad.log" || status=$?
+ENTERTAINARR_CONFIG="$dir/bad.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/bad.log" || status=$?
 [ "$status" = 1 ] || fail "invalid password hash: want exit 1, got $status"
 grep -qF 'Error: "invalid admin password hash: ' "$dir/bad.log" || fail "invalid password hash: unexpected stderr: $(cat "$dir/bad.log")"
+if grep -qF 'e2e-dummy-token' "$dir/bad.log"; then fail "invalid password hash: stderr echoes the token"; fi
+
+sed '/^tmdb = /d' "$dir/config.toml" >"$dir/no-token.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/no-token.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/no-token.log" || status=$?
+[ "$status" = 1 ] || fail "missing TMDB token: want exit 1, got $status"
+grep -qF 'missing tmdb.access_token' "$dir/no-token.log" || fail "missing TMDB token: unexpected stderr: $(cat "$dir/no-token.log")"
+if grep -qF 'e2e-dummy-token' "$dir/no-token.log"; then fail "missing TMDB token: stderr echoes the token"; fi
+
+sed 's|^tmdb = .*|tmdb = { access_token = "e2e-dummy-token" |' "$dir/config.toml" >"$dir/malformed.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/malformed.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/malformed.log" || status=$?
+[ "$status" = 1 ] || fail "malformed config: want exit 1, got $status"
+grep -qF 'invalid configuration' "$dir/malformed.log" || fail "malformed config: unexpected stderr: $(cat "$dir/malformed.log")"
+if grep -qF 'e2e-dummy-token' "$dir/malformed.log"; then fail "malformed config: stderr echoes the token"; fi
 
 echo "e2e: ok"

@@ -21,6 +21,7 @@ cat >"$dir/config.toml" <<CONFIG
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
+tmdb = { access_token = "e2e-dummy-token" }
 
 [admin]
 username = "admin"

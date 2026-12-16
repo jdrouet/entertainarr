@@ -15,8 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    Auth, Episode, EpisodeStatus, Error, Metadata, Principal, SESSION_TTL_SECS, SessionStore,
-    ShowStore, ShowSummary, Subscriptions, TmdbId, User, UserId, UserStore,
+    AirDate, Auth, Episode, EpisodeStatus, Error, Metadata, Principal, SESSION_TTL_SECS,
+    SessionStore, ShowStore, ShowSummary, Subscriptions, TmdbId, User, UserId, UserStore,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -78,7 +78,7 @@ impl From<&ShowSummary> for ShowBody {
         Self {
             tmdb_id: show.id.get(),
             title: show.title.clone(),
-            first_air_year: show.first_air_date.map(|d| d.year()),
+            first_air_year: show.first_air_date.map(AirDate::year),
             poster_url: show.poster_url.clone(),
         }
     }
@@ -411,8 +411,8 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        Admin, AirDate, EpisodeNumber, PasswordHash, SeasonNumber, Session, Show, User, UserId,
-        Username, hash_password,
+        Admin, EpisodeNumber, PasswordHash, SeasonNumber, Session, Show, User, UserId, Username,
+        hash_password,
     };
     use tower::ServiceExt;
 
