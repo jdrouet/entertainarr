@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session port.
+//! SQLite adapter for the core session and user ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -7,7 +7,9 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use entertainarr_core::{Error as CoreError, SessionStore};
+use entertainarr_core::{
+    Error as CoreError, PasswordHash, Session, SessionStore, User, UserId, UserStore, Username,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The database could not be opened or its schema created.
@@ -26,13 +28,31 @@ impl Sqlite {
     /// # Errors
     /// Returns an error if the file cannot be opened or the schema cannot be created.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
+        // Per connection, and its default depends on how SQLite was built;
+        // the session cascade depends on it.
+        conn.pragma_update(None, "foreign_keys", true)?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions (\
              token_hash BLOB PRIMARY KEY NOT NULL, \
              expires_at INTEGER NOT NULL) STRICT",
             [],
         )?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 1 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE users (\
+                 id INTEGER PRIMARY KEY, \
+                 username TEXT NOT NULL, \
+                 username_key TEXT NOT NULL UNIQUE, \
+                 password_hash TEXT NOT NULL) STRICT; \
+                 ALTER TABLE sessions ADD COLUMN \
+                 user_id INTEGER REFERENCES users(id) ON DELETE CASCADE; \
+                 PRAGMA user_version = 1;",
+            )?;
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -45,25 +65,48 @@ impl Sqlite {
 }
 
 impl SessionStore for Sqlite {
-    fn insert(&self, token_hash: &[u8], expires_at: i64) -> Result<(), CoreError> {
+    fn insert(
+        &self,
+        token_hash: &[u8],
+        user: Option<UserId>,
+        expires_at: i64,
+    ) -> Result<(), CoreError> {
         self.conn()
             .execute(
-                "INSERT INTO sessions (token_hash, expires_at) VALUES (?1, ?2)",
-                params![token_hash, expires_at],
+                "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
+                params![token_hash, user.map(UserId::get), expires_at],
             )
             .map(|_| ())
             .map_err(|_| CoreError::Store)
     }
 
-    fn expires_at(&self, token_hash: &[u8]) -> Result<Option<i64>, CoreError> {
-        self.conn()
+    fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, CoreError> {
+        // A set user_id with no matching User must not read as the Admin.
+        let row = self
+            .conn()
             .query_row(
-                "SELECT expires_at FROM sessions WHERE token_hash = ?1",
+                "SELECT s.expires_at, u.id, u.username FROM sessions s \
+                 LEFT JOIN users u ON u.id = s.user_id \
+                 WHERE s.token_hash = ?1 AND (s.user_id IS NULL OR u.id IS NOT NULL)",
                 params![token_hash],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()
-            .map_err(|_| CoreError::Store)
+            .map_err(|_| CoreError::Store)?;
+        row.map(|(expires_at, id, name)| {
+            let user = id
+                .zip(name)
+                .map(|(id, name)| user_from(id, name))
+                .transpose()?;
+            Ok(Session { expires_at, user })
+        })
+        .transpose()
     }
 
     fn delete(&self, token_hash: &[u8]) -> Result<(), CoreError> {
@@ -84,6 +127,79 @@ impl SessionStore for Sqlite {
     }
 }
 
+impl UserStore for Sqlite {
+    fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, CoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO users (username, username_key, password_hash) VALUES (?1, ?2, ?3)",
+            params![username.as_str(), username.key(), hash.as_str()],
+        )
+        .map(|_| UserId::new(conn.last_insert_rowid()))
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(f, _)
+                if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+            {
+                CoreError::UsernameTaken
+            }
+            _ => CoreError::Store,
+        })
+    }
+
+    fn find_user(&self, username: &Username) -> Result<Option<(User, PasswordHash)>, CoreError> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT id, username, password_hash FROM users WHERE username_key = ?1",
+                params![username.key()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| CoreError::Store)?;
+        row.map(|(id, name, hash)| {
+            let hash = PasswordHash::new(hash).map_err(|_| CoreError::Store)?;
+            Ok((user_from(id, name)?, hash))
+        })
+        .transpose()
+    }
+
+    fn list_users(&self) -> Result<Vec<User>, CoreError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare("SELECT id, username FROM users ORDER BY username_key, id")
+            .map_err(|_| CoreError::Store)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| CoreError::Store)?;
+        rows.map(|row| {
+            let (id, name) = row.map_err(|_| CoreError::Store)?;
+            user_from(id, name)
+        })
+        .collect()
+    }
+
+    fn delete_user(&self, id: UserId) -> Result<bool, CoreError> {
+        self.conn()
+            .execute("DELETE FROM users WHERE id = ?1", params![id.get()])
+            .map(|n| n > 0)
+            .map_err(|_| CoreError::Store)
+    }
+}
+
+fn user_from(id: i64, username: String) -> Result<User, CoreError> {
+    Ok(User {
+        id: UserId::new(id),
+        username: Username::new(username).map_err(|_| CoreError::Store)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,16 +208,154 @@ mod tests {
         Sqlite::open(&dir.path().join("db.sqlite")).expect("open database")
     }
 
+    fn admin_session(expires_at: i64) -> Session {
+        Session {
+            expires_at,
+            user: None,
+        }
+    }
+
+    fn username(name: &str) -> Username {
+        Username::new(name.into()).expect("username")
+    }
+
+    fn hash() -> PasswordHash {
+        entertainarr_core::hash_password("pw", &[7; 16]).expect("hash")
+    }
+
+    fn add(store: &Sqlite, name: &str) -> UserId {
+        store
+            .insert_user(&username(name), &hash())
+            .expect("insert user")
+    }
+
+    fn session_count(path: &Path) -> i64 {
+        Connection::open(path)
+            .expect("raw open")
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .expect("count")
+    }
+
+    #[test]
+    fn old_database_keeps_admin_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let old = Connection::open(&path).expect("raw open");
+        old.execute_batch(
+            "CREATE TABLE sessions (token_hash BLOB PRIMARY KEY NOT NULL, \
+             expires_at INTEGER NOT NULL) STRICT; \
+             INSERT INTO sessions VALUES (x'01', 500);",
+        )
+        .expect("old schema");
+        drop(old);
+        let store = Sqlite::open(&path).expect("open");
+        assert_eq!(store.find(&[1]).expect("lookup"), Some(admin_session(500)));
+        drop(store);
+        let version: i64 = Connection::open(&path)
+            .expect("raw open")
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, 1);
+        Sqlite::open(&path).expect("second open");
+    }
+
+    #[test]
+    fn usernames_are_unique_ignoring_case() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir);
+        add(&store, "Alice");
+        add(&store, "Straße");
+        for taken in ["aLiCe", "STRASSE"] {
+            let err = store.insert_user(&username(taken), &hash());
+            assert!(matches!(err, Err(CoreError::UsernameTaken)), "{taken}");
+        }
+    }
+
+    #[test]
+    fn user_found_by_any_case_with_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir);
+        let id = add(&store, "Alice");
+        let (user, found) = store
+            .find_user(&username("aLICE"))
+            .expect("lookup")
+            .expect("found");
+        assert_eq!(user.id, id);
+        assert_eq!(user.username.as_str(), "Alice");
+        assert_eq!(found.as_str(), hash().as_str());
+        assert!(store.find_user(&username("bob")).expect("lookup").is_none());
+    }
+
+    #[test]
+    fn users_listed_by_username() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir);
+        for name in ["bob", "alice", "ALAN"] {
+            add(&store, name);
+        }
+        let names: Vec<_> = store
+            .list_users()
+            .expect("list")
+            .into_iter()
+            .map(|u| u.username.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["ALAN", "alice", "bob"]);
+    }
+
+    #[test]
+    fn removing_a_user_deletes_only_their_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = Sqlite::open(&path).expect("open");
+        let alice = add(&store, "alice");
+        let bob = add(&store, "bob");
+        store.insert(&[1; 32], None, 10).expect("admin");
+        store.insert(&[2; 32], Some(alice), 10).expect("alice");
+        store.insert(&[3; 32], Some(bob), 10).expect("bob");
+        drop(store);
+        let store = Sqlite::open(&path).expect("reopen");
+        assert!(store.delete_user(alice).expect("delete"));
+        assert_eq!(session_count(&path), 2);
+        assert!(store.find(&[1; 32]).expect("admin").is_some());
+        let bob = User {
+            id: bob,
+            username: username("bob"),
+        };
+        assert_eq!(
+            store.find(&[3; 32]).expect("bob"),
+            Some(Session {
+                expires_at: 10,
+                user: Some(bob),
+            })
+        );
+        assert!(!store.delete_user(UserId::new(99)).expect("unknown"));
+    }
+
+    #[test]
+    fn session_of_vanished_user_is_not_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir);
+        let id = add(&store, "alice");
+        store.insert(&[1; 32], Some(id), 10).expect("insert");
+        {
+            let conn = store.conn();
+            conn.pragma_update(None, "foreign_keys", false)
+                .expect("pragma off");
+            conn.execute("DELETE FROM users", []).expect("raw delete");
+        }
+        assert_eq!(store.find(&[1; 32]).expect("lookup"), None);
+    }
+
     #[test]
     fn session_survives_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        store.insert(&[1; 32], 1_900_000_000).expect("insert");
+        store.insert(&[1; 32], None, 1_900_000_000).expect("insert");
         drop(store);
         let store = open_in(&dir);
         assert_eq!(
-            store.expires_at(&[1; 32]).expect("lookup"),
-            Some(1_900_000_000)
+            store.find(&[1; 32]).expect("lookup"),
+            Some(admin_session(1_900_000_000))
         );
     }
 
@@ -109,13 +363,19 @@ mod tests {
     fn delete_semantics() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir);
-        store.insert(&[1; 32], 10).expect("insert a");
-        store.insert(&[2; 32], 20).expect("insert b");
+        store.insert(&[1; 32], None, 10).expect("insert a");
+        store.insert(&[2; 32], None, 20).expect("insert b");
         store.delete(&[1; 32]).expect("delete a");
-        assert_eq!(store.expires_at(&[1; 32]).expect("lookup a"), None);
-        assert_eq!(store.expires_at(&[2; 32]).expect("lookup b"), Some(20));
+        assert_eq!(store.find(&[1; 32]).expect("lookup a"), None);
+        assert_eq!(
+            store.find(&[2; 32]).expect("lookup b"),
+            Some(admin_session(20))
+        );
         store.delete(&[9; 32]).expect("delete unknown");
-        assert_eq!(store.expires_at(&[2; 32]).expect("lookup b"), Some(20));
+        assert_eq!(
+            store.find(&[2; 32]).expect("lookup b"),
+            Some(admin_session(20))
+        );
     }
 
     #[test]
@@ -124,12 +384,12 @@ mod tests {
         let store = open_in(&dir);
         for (i, at) in [99, 100, 101].into_iter().enumerate() {
             store
-                .insert(&[u8::try_from(i).expect("small"); 32], at)
+                .insert(&[u8::try_from(i).expect("small"); 32], None, at)
                 .expect("insert");
         }
         store.delete_expired(100).expect("purge");
         let left: Vec<_> = (0..3u8)
-            .filter(|i| store.expires_at(&[*i; 32]).expect("lookup").is_some())
+            .filter(|i| store.find(&[*i; 32]).expect("lookup").is_some())
             .collect();
         assert_eq!(left, vec![2]);
     }

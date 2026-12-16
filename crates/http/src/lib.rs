@@ -187,7 +187,7 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use axum::body::{Body, to_bytes};
-    use entertainarr_core::{Admin, Error, Username, hash_password};
+    use entertainarr_core::{Admin, Error, Session, UserId, Username, hash_password};
     use tower::ServiceExt;
 
     use super::*;
@@ -201,15 +201,28 @@ mod tests {
     struct Fake(Rows);
 
     impl SessionStore for Fake {
-        fn insert(&self, token_hash: &[u8], expires_at: i64) -> Result<(), Error> {
+        fn insert(
+            &self,
+            token_hash: &[u8],
+            _user: Option<UserId>,
+            expires_at: i64,
+        ) -> Result<(), Error> {
             self.0
                 .lock()
                 .expect("lock")
                 .insert(token_hash.to_vec(), expires_at);
             Ok(())
         }
-        fn expires_at(&self, token_hash: &[u8]) -> Result<Option<i64>, Error> {
-            Ok(self.0.lock().expect("lock").get(token_hash).copied())
+        fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error> {
+            Ok(self
+                .0
+                .lock()
+                .expect("lock")
+                .get(token_hash)
+                .map(|&expires_at| Session {
+                    expires_at,
+                    user: None,
+                }))
         }
         fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
             self.0.lock().expect("lock").remove(token_hash);
