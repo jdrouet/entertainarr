@@ -251,6 +251,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             let search = LastSearch {
                 at: (self.now)(),
                 outcome: SearchOutcome::NotFound,
+                import_error: None,
             };
             return self
                 .store
@@ -289,6 +290,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         let search = LastSearch {
             at: (self.now)(),
             outcome: SearchOutcome::Failed,
+            import_error: None,
         };
         self.store.record_search(id, season, number, &search).await
     }
@@ -433,7 +435,11 @@ mod tests {
     }
 
     fn at_now(outcome: SearchOutcome) -> LastSearch {
-        LastSearch { at: NOW, outcome }
+        LastSearch {
+            at: NOW,
+            outcome,
+            import_error: None,
+        }
     }
 
     fn added(rig: &Rig) -> Vec<InfoHash> {
@@ -521,6 +527,7 @@ mod tests {
         let sent = LastSearch {
             at: NOW,
             outcome: SearchOutcome::Sent(hash(9)),
+            import_error: None,
         };
         rig.store
             .searches
@@ -774,7 +781,11 @@ mod tests {
 
     fn store_search(rig: &Rig, number: u16, outcome: SearchOutcome) {
         let (season, number) = key(1, number);
-        let search = LastSearch { at: 10, outcome };
+        let search = LastSearch {
+            at: 10,
+            outcome,
+            import_error: None,
+        };
         let mut searches = rig.store.searches.lock().expect("lock");
         searches.insert((7, season, number), search);
     }

@@ -704,6 +704,25 @@ mod tests {
         ) -> Result<(), Error> {
             Ok(())
         }
+        async fn mark_imported(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &InfoHash,
+        ) -> Result<bool, Error> {
+            Ok(false)
+        }
+        async fn record_import_failure(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &InfoHash,
+            _: &str,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     struct FakeMetadata {
@@ -1716,7 +1735,11 @@ mod tests {
         let cookie = sign_in_with(&fx, ALICE).await;
         let headers = json_headers(&cookie);
         seed_show(&fx, 3);
-        let at = |outcome| LastSearch { at: 5, outcome };
+        let at = |outcome| LastSearch {
+            at: 5,
+            outcome,
+            import_error: None,
+        };
         fx.shows
             .seed_search(4, 1, 1, at(SearchOutcome::Sent(info_hash(1))));
         fx.shows

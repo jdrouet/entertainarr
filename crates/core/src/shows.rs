@@ -237,6 +237,8 @@ pub enum SearchOutcome {
 pub struct LastSearch {
     pub at: i64,
     pub outcome: SearchOutcome,
+    /// The last import failure of the claim in `outcome`; only a `Sent` claim carries one.
+    pub import_error: Option<String>,
 }
 
 /// Persistence port for Subscriptions: a stored Show is a Subscription.
@@ -289,6 +291,7 @@ pub trait ShowStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Atomically claims the Episode under `hash`; `true` only for the one caller that finds it
     /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Episode.
+    /// A won claim starts without an import error.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -301,7 +304,8 @@ pub trait ShowStore: Send + Sync + 'static {
         at: i64,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Gives up a claim after a failed add: if the Episode is claimed under `hash`, clears it and
-    /// records a `Failed` search at `at`. Any other claim is left as it was.
+    /// records a `Failed` search at `at` and clears its import error. Any other claim is left as
+    /// it was.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -312,6 +316,31 @@ pub trait ShowStore: Send + Sync + 'static {
         number: EpisodeNumber,
         hash: &InfoHash,
         at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Puts the Episode in the Library and clears its import error, only if it is claimed under
+    /// `hash` and not in the Library yet; `true` only then. Otherwise `false`, nothing changed.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn mark_imported(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Stores `error` on the Episode only if it is claimed under `hash`. Any other claim, an
+    /// unclaimed Episode and an unknown one are left as they were, with `Ok`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn record_import_failure(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+        error: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 

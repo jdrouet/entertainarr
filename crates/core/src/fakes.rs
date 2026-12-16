@@ -121,6 +121,7 @@ impl ShowStore for FakeStore {
         slot.insert_entry(LastSearch {
             at,
             outcome: SearchOutcome::Sent(hash.clone()),
+            import_error: None,
         });
         Ok(true)
     }
@@ -139,7 +140,61 @@ impl ShowStore for FakeStore {
             *last = LastSearch {
                 at,
                 outcome: SearchOutcome::Failed,
+                import_error: None,
             };
+        }
+        Ok(())
+    }
+    async fn mark_imported(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+    ) -> Result<bool, Error> {
+        self.log.lock().expect("lock").push("import");
+        if self.fail_records {
+            return Err(Error::Store);
+        }
+        let mut searches = self.searches.lock().expect("lock");
+        let mut rows = self.rows.lock().expect("lock");
+        let Some(last) = searches.get_mut(&(id.get(), season, number)) else {
+            return Ok(false);
+        };
+        let Some((_, in_library)) = rows
+            .get_mut(&id.get())
+            .and_then(|(_, episodes)| {
+                episodes
+                    .iter_mut()
+                    .find(|(e, _)| (e.season, e.number) == (season, number))
+            })
+            .filter(|(_, in_library)| !in_library)
+        else {
+            return Ok(false);
+        };
+        if last.outcome != SearchOutcome::Sent(hash.clone()) {
+            return Ok(false);
+        }
+        *in_library = true;
+        last.import_error = None;
+        Ok(true)
+    }
+    async fn record_import_failure(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+        error: &str,
+    ) -> Result<(), Error> {
+        if self.fail_records {
+            return Err(Error::Store);
+        }
+        let mut searches = self.searches.lock().expect("lock");
+        if let Some(last) = searches.get_mut(&(id.get(), season, number))
+            && last.outcome == SearchOutcome::Sent(hash.clone())
+        {
+            last.import_error = Some(error.to_owned());
         }
         Ok(())
     }
