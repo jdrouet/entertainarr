@@ -60,7 +60,7 @@ pub enum Error {
     #[error("only the Admin may manage Users")]
     Forbidden,
     /// The session or user store failed.
-    #[error("session store failed")]
+    #[error("store failed")]
     Store,
     /// The entropy source failed.
     #[error("no entropy available")]

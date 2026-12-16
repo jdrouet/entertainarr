@@ -72,15 +72,19 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
     }
 
     /// Marks the Show's Wanted Episodes without a sent Release as searching and returns the task
-    /// that searches them. The caller runs it. `None` if a search of this Show is already
-    /// running or no Episode is searchable.
+    /// that searches them. The caller runs it, and the task ends with the store error that
+    /// stopped it, if any. `None` if a search of this Show is already running or no Episode is
+    /// searchable.
     ///
     /// # Errors
     /// `UnknownShow` if not subscribed, `Clock` if the clock is out of range, or a store error.
     pub async fn search(
         self: &Arc<Self>,
         id: TmdbId,
-    ) -> Result<Option<impl Future<Output = ()> + Send + 'static + use<S, I, C>>, Error> {
+    ) -> Result<
+        Option<impl Future<Output = Result<(), Error>> + Send + 'static + use<S, I, C>>,
+        Error,
+    > {
         let episodes = self
             .store
             .show_episodes(id)
@@ -123,9 +127,9 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             downloads: Arc::clone(self),
             id,
         };
-        Ok(Some(async move {
-            running.downloads.run(&summary, &todo).await;
-        }))
+        Ok(Some(
+            async move { running.downloads.run(&summary, &todo).await },
+        ))
     }
 
     /// Each Episode with its status and, if Wanted, its download state. Progress comes live
@@ -201,21 +205,19 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             .collect())
     }
 
-    /// Stops at a store error. After an indexer or client failure, the remaining Episodes
-    /// are stored as `Failed` with no further port calls.
-    async fn run(&self, summary: &ShowSummary, todo: &[Key]) {
+    /// Stops at a store error and returns it. After an indexer or client failure, the remaining
+    /// Episodes are stored as `Failed` with no further port calls.
+    async fn run(&self, summary: &ShowSummary, todo: &[Key]) -> Result<(), Error> {
         let name = ShowName::new(summary);
         let mut healthy = true;
         for &(season, number) in todo {
-            let result = if healthy {
-                self.send(summary, &name, season, number).await
+            healthy = if healthy {
+                self.send(summary, &name, season, number).await?
             } else {
-                self.fail(summary.id, season, number).await.map(|()| false)
+                self.fail(summary.id, season, number)
+                    .await
+                    .map(|()| false)?
             };
-            match result {
-                Ok(still_healthy) => healthy = still_healthy,
-                Err(_) => return,
-            }
             self.searching
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -224,6 +226,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
                     left.remove(&(season, number));
                 });
         }
+        Ok(())
     }
 
     /// Returns whether the ports are still usable for the next Episode.
@@ -416,7 +419,7 @@ mod tests {
         let task = block_on(downloads.search(show_id()))
             .expect("search")
             .expect("started");
-        block_on(task);
+        block_on(task).expect("run");
     }
 
     fn last(store: &FakeStore, season: u16, number: u16) -> Option<LastSearch> {
@@ -609,6 +612,19 @@ mod tests {
     }
 
     #[test]
+    fn store_failure_ends_the_task_with_its_error() {
+        let store = FakeStore {
+            fail_records: true,
+            ..FakeStore::default()
+        };
+        let rig = rig_with(store, FakeIndexer::default(), two_wanted());
+        let task = block_on(rig.downloads.search(show_id()))
+            .expect("search")
+            .expect("started");
+        assert!(matches!(block_on(task), Err(Error::Store)));
+    }
+
+    #[test]
     fn claim_happens_before_add() {
         let rig = rig();
         offer_both(&rig);
@@ -646,8 +662,8 @@ mod tests {
         let task_b = block_on(b.search(show_id()))
             .expect("search")
             .expect("started");
-        block_on(task_a);
-        block_on(task_b);
+        block_on(task_a).expect("run a");
+        block_on(task_b).expect("run b");
         assert_eq!(added(&a), [hash(1), hash(2)]);
     }
 
@@ -658,7 +674,7 @@ mod tests {
         assert!(first.is_some());
         let second = block_on(rig.downloads.search(show_id())).expect("search");
         assert!(second.is_none());
-        block_on(first.expect("started"));
+        block_on(first.expect("started")).expect("run");
         let third = block_on(rig.downloads.search(show_id())).expect("search");
         assert!(third.is_some());
     }

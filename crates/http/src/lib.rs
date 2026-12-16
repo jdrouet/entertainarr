@@ -15,8 +15,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    AirDate, Auth, Episode, EpisodeStatus, Error, Metadata, Principal, SESSION_TTL_SECS,
-    SessionStore, ShowStore, ShowSummary, Subscriptions, TmdbId, User, UserId, UserStore,
+    AirDate, Auth, Download, Downloads, Episode, EpisodeStatus, Error, Indexer, Metadata,
+    Principal, SESSION_TTL_SECS, SessionStore, ShowStore, ShowSummary, Subscriptions, TmdbId,
+    TorrentClient, User, UserId, UserStore,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -91,10 +92,31 @@ struct EpisodeBody {
     title: String,
     air_date: Option<String>,
     status: &'static str,
+    download: Option<DownloadBody>,
 }
 
-impl From<&(Episode, EpisodeStatus)> for EpisodeBody {
-    fn from((episode, status): &(Episode, EpisodeStatus)) -> Self {
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum DownloadBody {
+    Searching,
+    Downloading { progress: Option<u8> },
+    NotFound { searched_at: i64 },
+    Failed { searched_at: i64 },
+}
+
+impl From<Download> for DownloadBody {
+    fn from(download: Download) -> Self {
+        match download {
+            Download::Searching => Self::Searching,
+            Download::Downloading { progress } => Self::Downloading { progress },
+            Download::NotFound { searched_at } => Self::NotFound { searched_at },
+            Download::Failed { searched_at } => Self::Failed { searched_at },
+        }
+    }
+}
+
+impl From<&(Episode, EpisodeStatus, Option<Download>)> for EpisodeBody {
+    fn from((episode, status, download): &(Episode, EpisodeStatus, Option<Download>)) -> Self {
         Self {
             season: episode.season.get(),
             number: episode.number.get(),
@@ -105,6 +127,7 @@ impl From<&(Episode, EpisodeStatus)> for EpisodeBody {
                 EpisodeStatus::Wanted => "wanted",
                 EpisodeStatus::NotAired => "not_aired",
             },
+            download: download.map(DownloadBody::from),
         }
     }
 }
@@ -132,9 +155,16 @@ fn user_error(e: &Error) -> Response {
 }
 
 /// Builds the application router; every route except the public paths needs a session.
-pub fn router<S: SessionStore + UserStore, M: Metadata, T: ShowStore>(
+pub fn router<
+    S: SessionStore + UserStore,
+    M: Metadata,
+    T: ShowStore,
+    I: Indexer,
+    C: TorrentClient,
+>(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T>>,
+    downloads: Arc<Downloads<T, I, C>>,
     web_dir: &Path,
 ) -> Router {
     let api = Router::new()
@@ -151,10 +181,15 @@ pub fn router<S: SessionStore + UserStore, M: Metadata, T: ShowStore>(
         .route("/subscriptions/{tmdb_id}", delete(unsubscribe::<M, T>))
         .route(
             "/subscriptions/{tmdb_id}/episodes",
-            get(list_episodes::<M, T>),
+            get(list_episodes::<T, I, C>),
+        )
+        .route(
+            "/subscriptions/{tmdb_id}/search",
+            post(search_now::<T, I, C>),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
-        .layer(Extension(subscriptions));
+        .layer(Extension(subscriptions))
+        .layer(Extension(downloads));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
@@ -385,17 +420,44 @@ async fn unsubscribe<M: Metadata, T: ShowStore>(
     }
 }
 
-async fn list_episodes<M: Metadata, T: ShowStore>(
-    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+async fn list_episodes<T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(downloads): Extension<Arc<Downloads<T, I, C>>>,
     UrlPath(tmdb_id): UrlPath<u32>,
 ) -> Response {
     let id = match show_id(tmdb_id) {
         Ok(id) => id,
         Err(res) => return res,
     };
-    match subscriptions.episodes(id).await {
+    match downloads.episodes(id).await {
         Ok(episodes) => {
             Json(episodes.iter().map(EpisodeBody::from).collect::<Vec<_>>()).into_response()
+        }
+        Err(e) => user_error(&e),
+    }
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "a failed background search has no other log line"
+)]
+async fn search_now<T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(downloads): Extension<Arc<Downloads<T, I, C>>>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    match downloads.search(id).await {
+        Ok(task) => {
+            if let Some(task) = task {
+                tokio::spawn(async move {
+                    if let Err(e) = task.await {
+                        eprintln!("search of Show {tmdb_id} failed: {e}");
+                    }
+                });
+            }
+            StatusCode::ACCEPTED.into_response()
         }
         Err(e) => user_error(&e),
     }
@@ -411,7 +473,8 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        Admin, EpisodeNumber, InfoHash, LastSearch, PasswordHash, SeasonNumber, Session, Show,
+        AddError, Admin, DownloadLink, EpisodeNumber, EpisodeQuery, InfoHash, LastSearch,
+        PasswordHash, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, Torrent,
         User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
@@ -523,12 +586,24 @@ mod tests {
 
     type Stored = Vec<(ShowSummary, Vec<(Episode, bool)>)>;
 
+    type StoredSearches = Vec<(TmdbId, SeasonNumber, EpisodeNumber, LastSearch)>;
+
     #[derive(Clone, Default)]
     struct FakeShows {
         rows: Arc<Mutex<Stored>>,
+        searches: Arc<Mutex<StoredSearches>>,
     }
 
     impl FakeShows {
+        fn seed_search(&self, id: u32, season: u16, number: u16, last: LastSearch) {
+            self.searches.lock().expect("lock").push((
+                TmdbId::new(id).expect("id"),
+                SeasonNumber::new(season),
+                EpisodeNumber::new(number),
+                last,
+            ));
+        }
+
         fn mark_in_library(&self, id: u32, season: u16, number: u16) {
             let mut rows = self.rows.lock().expect("lock");
             let (_, episodes) = rows
@@ -579,9 +654,14 @@ mod tests {
         }
         async fn searches(
             &self,
-            _: TmdbId,
+            id: TmdbId,
         ) -> Result<Vec<(SeasonNumber, EpisodeNumber, LastSearch)>, Error> {
-            Ok(vec![])
+            let searches = self.searches.lock().expect("lock");
+            Ok(searches
+                .iter()
+                .filter(|(show, ..)| *show == id)
+                .map(|(_, season, number, last)| (*season, *number, last.clone()))
+                .collect())
         }
         async fn record_search(
             &self,
@@ -647,6 +727,43 @@ mod tests {
         }
     }
 
+    struct FakeIndexer;
+
+    impl Indexer for FakeIndexer {
+        async fn search(&self, _: &EpisodeQuery<'_>) -> Result<Vec<Release>, Error> {
+            std::future::pending().await
+        }
+        async fn torrent(&self, _: &DownloadLink) -> Result<Torrent, Error> {
+            std::future::pending().await
+        }
+    }
+
+    /// Knows only the torrent `known`, at 42%.
+    struct FakeClient {
+        known: InfoHash,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl TorrentClient for FakeClient {
+        async fn add(&self, _: &Torrent) -> Result<(), AddError> {
+            Ok(())
+        }
+        async fn progress(&self, hashes: &[InfoHash]) -> Result<Vec<(InfoHash, u8)>, Error> {
+            Ok(hashes
+                .iter()
+                .filter(|h| **h == self.known)
+                .map(|h| (h.clone(), 42))
+                .collect())
+        }
+    }
+
+    fn info_hash(n: u32) -> InfoHash {
+        InfoHash::parse(&format!("{n:040x}")).expect("hash")
+    }
+
     fn air(text: &str) -> AirDate {
         AirDate::parse(text).expect("date")
     }
@@ -690,6 +807,18 @@ mod tests {
             ),
             show(2, "Zulu Office", None, vec![]),
             show(3, "Alpha Office", None, vec![]),
+            show(
+                4,
+                "Beta Office",
+                None,
+                vec![
+                    episode(1, 1, "One", Some("1970-01-01")),
+                    episode(1, 2, "Two", Some("1970-01-01")),
+                    episode(1, 3, "Three", Some("1970-01-01")),
+                    episode(1, 4, "Four", Some("1970-01-01")),
+                    episode(1, 5, "Five", Some("1970-02-01")),
+                ],
+            ),
         ]
     }
 
@@ -741,8 +870,22 @@ mod tests {
             down: Arc::clone(&metadata_down),
         };
         let subscriptions = Subscriptions::new(metadata, shows.clone(), || 1_000_000);
+        let downloads = Downloads::new(
+            shows.clone(),
+            FakeIndexer,
+            FakeClient {
+                known: info_hash(1),
+            },
+            ReleaseRules::default(),
+            || 1_000_000,
+        );
         Fixture {
-            app: router(Arc::new(auth), Arc::new(subscriptions), &web_dir),
+            app: router(
+                Arc::new(auth),
+                Arc::new(subscriptions),
+                Arc::new(downloads),
+                &web_dir,
+            ),
             rows,
             shows,
             metadata_down,
@@ -935,6 +1078,7 @@ mod tests {
             "/api/subscriptions",
             "/api/subscriptions/1",
             "/api/subscriptions/1/episodes",
+            "/api/subscriptions/1/search",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -1408,10 +1552,10 @@ mod tests {
         assert_eq!(
             r.body,
             concat!(
-                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"library"},"#,
-                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted"},"#,
-                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired"},"#,
-                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired"}]"#,
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"library","download":null},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":null},"#,
+                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null},"#,
+                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null}]"#,
             )
         );
 
@@ -1471,6 +1615,79 @@ mod tests {
             let r = send(&fx.app, "GET", path, &headers, "").await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}");
         }
+    }
+
+    async fn episodes_body(fx: &Fixture, headers: &[(&str, &str)], id: u32) -> String {
+        let path = format!("/api/subscriptions/{id}/episodes");
+        let r = send(&fx.app, "GET", &path, headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        r.body
+    }
+
+    #[tokio::test]
+    async fn search_now_answers_202_and_marks_wanted_episodes_searching() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        subscribe_to(&fx, &headers, 1).await;
+        let r = send(&fx.app, "POST", "/api/subscriptions/1/search", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::ACCEPTED, ""));
+        assert_eq!(
+            episodes_body(&fx, &headers, 1).await,
+            concat!(
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"wanted","download":{"state":"searching"}},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"}},"#,
+                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null},"#,
+                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null}]"#,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn search_now_rejects_unknown_show_bad_id_and_missing_json_type() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let json = json_headers(&cookie);
+        let plain = [("cookie", cookie.as_str())];
+        let unknown = r#"{"error":"unknown Show"}"#;
+        for (path, headers, status, body) in [
+            ("99", &json[..], StatusCode::NOT_FOUND, Some(unknown)),
+            ("0", &json[..], StatusCode::NOT_FOUND, Some(unknown)),
+            ("abc", &json[..], StatusCode::BAD_REQUEST, None),
+            ("1", &plain[..], StatusCode::UNSUPPORTED_MEDIA_TYPE, None),
+        ] {
+            let uri = format!("/api/subscriptions/{path}/search");
+            let r = send(&fx.app, "POST", &uri, headers, "").await;
+            assert_eq!(r.status, status, "{uri}");
+            if let Some(body) = body {
+                assert_eq!(r.body, body, "{uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn episode_list_carries_each_download_state() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        subscribe_to(&fx, &headers, 4).await;
+        let at = |outcome| LastSearch { at: 5, outcome };
+        fx.shows
+            .seed_search(4, 1, 1, at(SearchOutcome::Sent(info_hash(1))));
+        fx.shows
+            .seed_search(4, 1, 2, at(SearchOutcome::Sent(info_hash(2))));
+        fx.shows.seed_search(4, 1, 3, at(SearchOutcome::NotFound));
+        fx.shows.seed_search(4, 1, 4, at(SearchOutcome::Failed));
+        assert_eq!(
+            episodes_body(&fx, &headers, 4).await,
+            concat!(
+                r#"[{"season":1,"number":1,"title":"One","air_date":"1970-01-01","status":"wanted","download":{"state":"downloading","progress":42}},"#,
+                r#"{"season":1,"number":2,"title":"Two","air_date":"1970-01-01","status":"wanted","download":{"state":"downloading","progress":null}},"#,
+                r#"{"season":1,"number":3,"title":"Three","air_date":"1970-01-01","status":"wanted","download":{"state":"not_found","searched_at":5}},"#,
+                r#"{"season":1,"number":4,"title":"Four","air_date":"1970-01-01","status":"wanted","download":{"state":"failed","searched_at":5}},"#,
+                r#"{"season":1,"number":5,"title":"Five","air_date":"1970-02-01","status":"not_aired","download":null}]"#,
+            )
+        );
     }
 
     #[tokio::test]

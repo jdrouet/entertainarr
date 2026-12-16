@@ -166,7 +166,7 @@ expect_status 200 "$s" "search"
 
 show='{"tmdb_id":7,"title":"Stub Show","first_air_year":2020,"poster_url":"https://image.tmdb.org/t/p/w342/stub.jpg"}'
 # Season 0 (Specials) is in the fixtures and must not come back; season 1 ends with two Episodes not aired yet.
-episodes='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted"},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired"},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired"},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted"}]'
+episodes='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":null},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":null}]'
 
 s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "subscribe request"
 expect_status 201 "$s" "subscribe"
@@ -183,6 +183,23 @@ s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "list subscriptions
 [ "$(cat "$dir/b")" = "[$show]" ] || fail "second subscribe duplicated the Show: $(cat "$dir/b")"
 s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "list episodes after second subscribe request"
 [ "$(cat "$dir/b")" = "$episodes" ] || fail "second subscribe changed the Episodes: $(cat "$dir/b")"
+
+s=$(req POST /api/subscriptions/99/search -H "cookie: $cookie" -H "$json") || fail "search of an unknown Show request"
+expect_status 404 "$s" "search of an unknown Show"
+s=$(req POST /api/subscriptions/7/search -H "cookie: $cookie" -H "$json") || fail "search request"
+expect_status 202 "$s" "search"
+[ ! -s "$dir/b" ] || fail "search: unexpected body: $(cat "$dir/b")"
+# Prowlarr is unreachable, so the search ends with both Wanted Episodes Failed; searched_at is a live time.
+failed='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":{"state":"failed","searched_at":0}},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":{"state":"failed","searched_at":0}}]'
+seen=
+for _ in $(seq 50); do
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "episodes after search request"
+  expect_status 200 "$s" "episodes after search"
+  seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "episodes after search: sed failed"
+  if [ "$seen" = "$failed" ]; then break; fi
+  sleep 0.1
+done
+[ "$seen" = "$failed" ] || fail "search did not fail the Wanted Episodes: $(cat "$dir/b")"
 
 s=$(req DELETE /api/subscriptions/7 -H "cookie: $cookie" -H "$json") || fail "unsubscribe request"
 expect_status 204 "$s" "unsubscribe"
@@ -273,6 +290,6 @@ ENTERTAINARR_CONFIG="$dir/ftp-prowlarr.toml" timeout 10 "${app_env[@]}" "$bin" 2
 [ "$status" = 1 ] || fail "ftp prowlarr URL: want exit 1, got $status"
 grep -qF 'prowlarr: ' "$dir/ftp-prowlarr.log" || fail "ftp prowlarr URL: unexpected stderr: $(cat "$dir/ftp-prowlarr.log")"
 
-if grep -rqF -e 'e2e-prowlarr-key' -e 'e2e-torrent-pw' "$dir"/*.log; then fail "a log echoes the Prowlarr key or the torrent password"; fi
+if grep -rqF -e 'e2e-prowlarr-key' -e 'e2e-torrent-pw' "$dir"/*.log "$dir"/log.*; then fail "a log echoes the Prowlarr key or the torrent password"; fi
 
 echo "e2e: ok"
