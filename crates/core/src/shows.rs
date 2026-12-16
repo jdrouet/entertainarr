@@ -214,14 +214,24 @@ pub trait ShowStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be read.
     fn list_shows(&self) -> Result<Vec<ShowSummary>, Error>;
+    /// Ordered by season, then number; the store owns the order. The bool is "in the Library".
+    /// `None` if the Show is not stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    fn show_episodes(&self, id: TmdbId) -> Result<Option<Vec<(Episode, bool)>>, Error>;
+    /// Removes the Show and its Episodes only; `false` for an unknown id.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn delete_show(&self, id: TmdbId) -> Result<bool, Error>;
 }
 
-/// Search for Shows and subscribe to them.
+/// Search for Shows, subscribe to them and read their Episodes.
 #[derive(Debug)]
 pub struct Subscriptions<M, S> {
     metadata: M,
     store: S,
-    #[expect(dead_code, reason = "first read by the Episode status use case")]
     now: fn() -> i64,
 }
 
@@ -266,12 +276,41 @@ impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
     pub fn list(&self) -> Result<Vec<ShowSummary>, Error> {
         self.store.list_shows()
     }
+
+    /// Unsubscribes from a Show, deleting it and its Episodes. No file is deleted.
+    ///
+    /// # Errors
+    /// `UnknownShow` if not subscribed, or a store error.
+    pub fn unsubscribe(&self, id: TmdbId) -> Result<(), Error> {
+        if self.store.delete_show(id)? {
+            Ok(())
+        } else {
+            Err(Error::UnknownShow)
+        }
+    }
+
+    /// Lists a subscribed Show's Episodes, by season then number, with their status today (UTC).
+    ///
+    /// # Errors
+    /// `UnknownShow` if not subscribed, `Clock` if the clock is out of range, or a store error.
+    pub fn episodes(&self, id: TmdbId) -> Result<Vec<(Episode, EpisodeStatus)>, Error> {
+        let episodes = self.store.show_episodes(id)?.ok_or(Error::UnknownShow)?;
+        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
+        Ok(episodes
+            .into_iter()
+            .map(|(e, in_library)| {
+                let status = EpisodeStatus::of(in_library, e.air_date, today);
+                (e, status)
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::collections::btree_map::Entry;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -334,10 +373,33 @@ mod tests {
             shows.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id)));
             Ok(shows)
         }
+        fn show_episodes(&self, id: TmdbId) -> Result<Option<Vec<(Episode, bool)>>, Error> {
+            if self.fail {
+                return Err(Error::Store);
+            }
+            let rows = self.rows.lock().expect("lock");
+            Ok(rows.get(&id.get()).map(|(_, episodes)| episodes.clone()))
+        }
+        fn delete_show(&self, id: TmdbId) -> Result<bool, Error> {
+            if self.fail {
+                return Err(Error::Store);
+            }
+            Ok(self.rows.lock().expect("lock").remove(&id.get()).is_some())
+        }
     }
 
     fn now() -> i64 {
         NOW
+    }
+
+    fn far_future() -> i64 {
+        i64::MAX
+    }
+
+    static TICKS: AtomicI64 = AtomicI64::new(0);
+
+    fn ticking() -> i64 {
+        1_718_495_999 + TICKS.fetch_add(1, Ordering::SeqCst)
     }
 
     fn id(id: u32) -> TmdbId {
@@ -489,6 +551,92 @@ mod tests {
         subs.store.fail = true;
         assert!(matches!(subs.subscribe(id(1396)), Err(Error::Store)));
         assert!(matches!(subs.list(), Err(Error::Store)));
+    }
+
+    #[test]
+    fn unsubscribing_removes_only_that_show() {
+        let (subs, _, _) = subs();
+        subs.subscribe(id(1396)).expect("bb");
+        subs.subscribe(id(1399)).expect("got");
+        subs.unsubscribe(id(1396)).expect("unsubscribe");
+        assert_eq!(
+            subs.list().expect("list"),
+            [summary(1399, "Game of Thrones", None)]
+        );
+        assert!(matches!(subs.episodes(id(1396)), Err(Error::UnknownShow)));
+        assert_eq!(subs.episodes(id(1399)).expect("episodes").len(), 1);
+    }
+
+    #[test]
+    fn unsubscribing_a_show_not_subscribed_is_an_error() {
+        let (subs, _, _) = subs();
+        assert!(matches!(
+            subs.unsubscribe(id(1396)),
+            Err(Error::UnknownShow)
+        ));
+    }
+
+    fn preload(store: &FakeStore, episodes: Vec<(Episode, bool)>) {
+        store
+            .rows
+            .lock()
+            .expect("lock")
+            .insert(1396, (summary(1396, "Breaking Bad", None), episodes));
+    }
+
+    #[test]
+    fn episode_statuses_use_the_library_flag_and_today() {
+        let (subs, _, store) = subs();
+        let rows = vec![
+            (episode(1, 1, Some("2024-06-01")), true),
+            (episode(1, 2, Some("2024-06-01")), false),
+            (episode(1, 3, Some("2024-06-15")), false),
+            (episode(1, 4, Some("2024-06-16")), false),
+            (episode(1, 5, None), false),
+        ];
+        preload(&store, rows.clone());
+        let statuses = [
+            EpisodeStatus::Library,
+            EpisodeStatus::Wanted,
+            EpisodeStatus::Wanted,
+            EpisodeStatus::NotAired,
+            EpisodeStatus::NotAired,
+        ];
+        let expected: Vec<_> = rows.into_iter().map(|(e, _)| e).zip(statuses).collect();
+        assert_eq!(subs.episodes(id(1396)).expect("episodes"), expected);
+    }
+
+    #[test]
+    fn one_episode_list_reads_the_clock_once() {
+        TICKS.store(0, Ordering::SeqCst);
+        let (mut subs, _, store) = subs();
+        subs.now = ticking;
+        preload(
+            &store,
+            vec![
+                (episode(1, 1, Some("2024-06-16")), false),
+                (episode(1, 2, Some("2024-06-16")), false),
+            ],
+        );
+        let listed = subs.episodes(id(1396)).expect("episodes");
+        assert!(listed.iter().all(|(_, s)| *s == EpisodeStatus::NotAired));
+        assert_eq!(TICKS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn clock_out_of_range_is_an_error() {
+        let (mut subs, _, store) = subs();
+        subs.now = far_future;
+        preload(&store, vec![(episode(1, 1, None), false)]);
+        assert!(matches!(subs.episodes(id(1396)), Err(Error::Clock)));
+    }
+
+    #[test]
+    fn store_failures_reach_the_caller_2b() {
+        let (mut subs, _, _) = subs();
+        subs.store.fail = true;
+        assert!(matches!(subs.unsubscribe(id(1396)), Err(Error::Store)));
+        assert!(matches!(subs.episodes(id(1396)), Err(Error::Store)));
     }
 
     fn date(text: &str) -> AirDate {

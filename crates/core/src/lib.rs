@@ -65,6 +65,9 @@ pub enum Error {
     /// The metadata source failed.
     #[error("metadata source failed")]
     Metadata,
+    /// The system clock is outside the supported date range.
+    #[error("system clock out of range")]
+    Clock,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
