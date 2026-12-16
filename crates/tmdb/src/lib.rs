@@ -1,0 +1,514 @@
+//! TMDB adapter for the core `Metadata` port.
+#![cfg_attr(
+    test,
+    expect(clippy::expect_used, reason = "a failed expect is the test failure")
+)]
+
+use std::fmt;
+use std::time::Duration;
+
+use entertainarr_core::{
+    AirDate, Episode, EpisodeNumber, Error as CoreError, Metadata, SeasonNumber, Show, ShowSummary,
+    TmdbId,
+};
+use reqwest::{RequestBuilder, Response, StatusCode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+const POSTER_BASE: &str = "https://image.tmdb.org/t/p/w342";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The HTTP client could not be built.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct Error(#[from] reqwest::Error);
+
+/// Reads Show data from TMDB with an API Read Access Token.
+pub struct Tmdb {
+    client: reqwest::Client,
+    base_url: String,
+    token: String,
+}
+
+impl fmt::Debug for Tmdb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tmdb")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Tmdb {
+    /// # Errors
+    /// Returns an error if the HTTP client cannot be built.
+    pub fn new(base_url: &str, token: &str) -> Result<Self, Error> {
+        Self::with_timeout(base_url, token, TIMEOUT)
+    }
+
+    fn with_timeout(base_url: &str, token: &str, timeout: Duration) -> Result<Self, Error> {
+        Ok(Self {
+            client: reqwest::Client::builder().timeout(timeout).build()?,
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            token: token.to_owned(),
+        })
+    }
+
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.client
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
+    }
+}
+
+/// Only a 2xx answer counts: a 3xx that was not followed is not a result.
+async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, CoreError> {
+    if !response.status().is_success() {
+        return Err(CoreError::Metadata);
+    }
+    response.json().await.map_err(|_| CoreError::Metadata)
+}
+
+fn summary(
+    id: TmdbId,
+    title: String,
+    first_air_date: Option<&str>,
+    poster_path: Option<String>,
+) -> ShowSummary {
+    ShowSummary {
+        id,
+        title,
+        first_air_date: first_air_date.and_then(AirDate::parse),
+        poster_url: poster_path.map(|path| format!("{POSTER_BASE}{path}")),
+    }
+}
+
+impl Metadata for Tmdb {
+    async fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, CoreError> {
+        let response = self
+            .get("/3/search/tv")
+            .query(&[("query", query)])
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        let page: SearchPage = decode(response).await?;
+        Ok(page
+            .results
+            .into_iter()
+            .filter_map(|r| {
+                Some(summary(
+                    TmdbId::new(r.id)?,
+                    r.name,
+                    r.first_air_date.as_deref(),
+                    r.poster_path,
+                ))
+            })
+            .collect())
+    }
+
+    async fn show(&self, id: TmdbId) -> Result<Option<Show>, CoreError> {
+        let response = self
+            .get(&format!("/3/tv/{}", id.get()))
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let details: ShowDetails = decode(response).await?;
+        let mut episodes = Vec::new();
+        for season in details.seasons {
+            let response = self
+                .get(&format!(
+                    "/3/tv/{}/season/{}",
+                    id.get(),
+                    season.season_number
+                ))
+                .send()
+                .await
+                .map_err(|_| CoreError::Metadata)?;
+            let season: SeasonDetails = decode(response).await?;
+            episodes.extend(season.episodes.into_iter().map(|e| Episode {
+                season: SeasonNumber::new(e.season_number),
+                number: EpisodeNumber::new(e.episode_number),
+                title: e.name,
+                air_date: e.air_date.as_deref().and_then(AirDate::parse),
+            }));
+        }
+        Ok(Some(Show {
+            summary: summary(
+                id,
+                details.name,
+                details.first_air_date.as_deref(),
+                details.poster_path,
+            ),
+            episodes,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchPage {
+    results: Vec<SearchResult>,
+}
+
+#[derive(Deserialize)]
+struct SearchResult {
+    id: u32,
+    name: String,
+    first_air_date: Option<String>,
+    poster_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ShowDetails {
+    name: String,
+    first_air_date: Option<String>,
+    poster_path: Option<String>,
+    seasons: Vec<SeasonRef>,
+}
+
+#[derive(Deserialize)]
+struct SeasonRef {
+    season_number: u16,
+}
+
+#[derive(Deserialize)]
+struct SeasonDetails {
+    episodes: Vec<EpisodeDetails>,
+}
+
+#[derive(Deserialize)]
+struct EpisodeDetails {
+    season_number: u16,
+    episode_number: u16,
+    name: String,
+    air_date: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+
+    use reqwest::Url;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    const TOKEN: &str = "test-token-not-a-real-one";
+    const STEP: Duration = Duration::from_secs(5);
+
+    type Route = (&'static str, u16, &'static str);
+
+    struct Stub {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        task: JoinHandle<()>,
+    }
+
+    async fn within<T>(fut: impl Future<Output = T>) -> T {
+        timeout(STEP, fut).await.expect("timed out")
+    }
+
+    async fn read_head(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert!(buf.len() <= 8192, "header too large");
+            let n = within(stream.read(&mut chunk)).await.expect("read");
+            assert!(n > 0, "closed before the end of the headers");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8(buf).expect("utf8")
+    }
+
+    fn has_bearer(head: &str) -> bool {
+        head.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization")
+                    && value.trim() == format!("Bearer {TOKEN}")
+            })
+        })
+    }
+
+    async fn serve(listener: TcpListener, routes: Vec<Route>, requests: Arc<Mutex<Vec<String>>>) {
+        for _ in 0..routes.len() {
+            let (mut stream, _) = within(listener.accept()).await.expect("accept");
+            let head = read_head(&mut stream).await;
+            let target = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .expect("request target")
+                .to_owned();
+            let path = target.split('?').next().unwrap_or_default();
+            let (status, body) = if has_bearer(&head) {
+                routes
+                    .iter()
+                    .find(|(route, _, _)| *route == path)
+                    .map_or((404, "{}"), |&(_, status, body)| (status, body))
+            } else {
+                (401, "{}")
+            };
+            requests.lock().expect("lock").push(target);
+            let response = format!(
+                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            within(stream.write_all(response.as_bytes()))
+                .await
+                .expect("write");
+            within(stream.shutdown()).await.expect("shutdown");
+        }
+    }
+
+    async fn stub(routes: Vec<Route>) -> Stub {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn(serve(listener, routes, Arc::clone(&requests)));
+        Stub {
+            base_url,
+            requests,
+            task,
+        }
+    }
+
+    impl Stub {
+        fn tmdb(&self) -> Tmdb {
+            Tmdb::new(&self.base_url, TOKEN).expect("client")
+        }
+
+        async fn finish(self) -> Vec<String> {
+            within(self.task).await.expect("stub task");
+            self.requests.lock().expect("lock").clone()
+        }
+    }
+
+    fn id(id: u32) -> TmdbId {
+        TmdbId::new(id).expect("id")
+    }
+
+    fn date(text: &str) -> AirDate {
+        AirDate::parse(text).expect("date")
+    }
+
+    #[tokio::test]
+    async fn search_maps_results_and_skips_id_zero() {
+        let input = "breaking bad&x=1";
+        let stub = stub(vec![(
+            "/3/search/tv",
+            200,
+            r#"{"results":[
+                {"id":1,"name":"One","first_air_date":"2008-01-20","poster_path":"/a.jpg"},
+                {"id":0,"name":"Zero","first_air_date":null,"poster_path":null},
+                {"id":2,"name":"Two","first_air_date":"","poster_path":null}]}"#,
+        )])
+        .await;
+        let found = within(stub.tmdb().search_shows(input))
+            .await
+            .expect("search");
+        assert_eq!(
+            found,
+            [
+                ShowSummary {
+                    id: id(1),
+                    title: "One".to_owned(),
+                    first_air_date: Some(date("2008-01-20")),
+                    poster_url: Some("https://image.tmdb.org/t/p/w342/a.jpg".to_owned()),
+                },
+                ShowSummary {
+                    id: id(2),
+                    title: "Two".to_owned(),
+                    first_air_date: None,
+                    poster_url: None,
+                },
+            ]
+        );
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 1);
+        let url = Url::parse(&format!("http://stub{}", requests[0])).expect("url");
+        assert_eq!(url.path(), "/3/search/tv");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs, [("query".to_owned(), input.to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn show_fetches_every_listed_season() {
+        let stub = stub(vec![
+            (
+                "/3/tv/7",
+                200,
+                r#"{"id":99,"name":"Seven","first_air_date":"2020-05-01","poster_path":"/p.png",
+                    "seasons":[{"season_number":0},{"season_number":1}]}"#,
+            ),
+            (
+                "/3/tv/7/season/0",
+                200,
+                r#"{"episodes":[{"season_number":0,"episode_number":1,"name":"Special","air_date":null}]}"#,
+            ),
+            (
+                "/3/tv/7/season/1",
+                200,
+                r#"{"episodes":[
+                    {"season_number":1,"episode_number":1,"name":"Pilot","air_date":"2020-05-01"},
+                    {"season_number":1,"episode_number":2,"name":"Two","air_date":"garbage"}]}"#,
+            ),
+        ])
+        .await;
+        let show = within(stub.tmdb().show(id(7)))
+            .await
+            .expect("show")
+            .expect("some");
+        assert_eq!(
+            show.summary,
+            ShowSummary {
+                id: id(7),
+                title: "Seven".to_owned(),
+                first_air_date: Some(date("2020-05-01")),
+                poster_url: Some("https://image.tmdb.org/t/p/w342/p.png".to_owned()),
+            }
+        );
+        let episode = |season, number, title: &str, air_date| Episode {
+            season: SeasonNumber::new(season),
+            number: EpisodeNumber::new(number),
+            title: title.to_owned(),
+            air_date,
+        };
+        assert_eq!(
+            show.episodes,
+            [
+                episode(0, 1, "Special", None),
+                episode(1, 1, "Pilot", Some(date("2020-05-01"))),
+                episode(1, 2, "Two", None),
+            ]
+        );
+        assert_eq!(
+            stub.finish().await,
+            ["/3/tv/7", "/3/tv/7/season/0", "/3/tv/7/season/1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_show_is_none() {
+        let stub = stub(vec![("/3/tv/9", 404, r#"{"success":false}"#)]).await;
+        assert!(
+            within(stub.tmdb().show(id(9)))
+                .await
+                .expect("show")
+                .is_none()
+        );
+        stub.finish().await;
+    }
+
+    enum Call {
+        Search,
+        Show,
+    }
+
+    const SHOW_BODY: &str = r#"{"name":"Five","first_air_date":null,"poster_path":null,"seasons":[{"season_number":1}]}"#;
+
+    #[tokio::test]
+    async fn failures_are_metadata_errors() {
+        let rows: [(&str, Call, Vec<Route>); 6] = [
+            (
+                "search 500",
+                Call::Search,
+                vec![("/3/search/tv", 500, r#"{"results":[]}"#)],
+            ),
+            (
+                "search body is not JSON",
+                Call::Search,
+                vec![("/3/search/tv", 200, "not json")],
+            ),
+            (
+                "show 500",
+                Call::Show,
+                vec![(
+                    "/3/tv/5",
+                    500,
+                    r#"{"name":"Five","first_air_date":null,"poster_path":null,"seasons":[]}"#,
+                )],
+            ),
+            (
+                "show body without seasons",
+                Call::Show,
+                vec![("/3/tv/5", 200, r#"{"name":"Five"}"#)],
+            ),
+            (
+                "season 404",
+                Call::Show,
+                vec![
+                    ("/3/tv/5", 200, SHOW_BODY),
+                    ("/3/tv/5/season/1", 404, r#"{"episodes":[]}"#),
+                ],
+            ),
+            (
+                "season 300",
+                Call::Show,
+                vec![
+                    ("/3/tv/5", 200, SHOW_BODY),
+                    ("/3/tv/5/season/1", 300, r#"{"episodes":[]}"#),
+                ],
+            ),
+        ];
+        for (name, call, routes) in rows {
+            let stub = stub(routes).await;
+            let tmdb = stub.tmdb();
+            let failed = match call {
+                Call::Search => matches!(
+                    within(tmdb.search_shows("x")).await,
+                    Err(CoreError::Metadata)
+                ),
+                Call::Show => matches!(within(tmdb.show(id(5))).await, Err(CoreError::Metadata)),
+            };
+            assert!(failed, "{name}");
+            stub.finish().await;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        drop(listener);
+        let tmdb = Tmdb::new(&base_url, TOKEN).expect("client");
+        assert!(matches!(
+            within(tmdb.search_shows("x")).await,
+            Err(CoreError::Metadata)
+        ));
+    }
+
+    #[tokio::test]
+    async fn token_is_sent_only_as_a_bearer_header() {
+        let stub = stub(vec![("/3/search/tv", 200, r#"{"results":[]}"#)]).await;
+        within(stub.tmdb().search_shows("x")).await.expect("search");
+        for request in stub.finish().await {
+            assert!(!request.contains(TOKEN), "{request}");
+        }
+    }
+
+    #[test]
+    fn debug_output_hides_the_token() {
+        let tmdb = Tmdb::new("http://127.0.0.1:1", TOKEN).expect("client");
+        assert!(!format!("{tmdb:?}").contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn hung_tmdb_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let hold = tokio::spawn(async move {
+            let _held = listener.accept().await;
+            tokio::time::sleep(STEP).await;
+        });
+        let tmdb =
+            Tmdb::with_timeout(&base_url, TOKEN, Duration::from_millis(200)).expect("client");
+        assert!(matches!(
+            within(tmdb.search_shows("x")).await,
+            Err(CoreError::Metadata)
+        ));
+        hold.abort();
+    }
+}
