@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::Error;
+use crate::imports::DownloadedFile;
 use crate::shows::{EpisodeNumber, SeasonNumber, ShowSummary, TmdbId};
 
 /// A video resolution such as 1080p, stored as its height.
@@ -285,6 +286,14 @@ pub trait TorrentClient: Send + Sync + 'static {
         &self,
         hashes: &[InfoHash],
     ) -> impl Future<Output = Result<Vec<(InfoHash, u8)>, Error>> + Send;
+    /// The completed files of a download, with absolute paths this process can read.
+    ///
+    /// # Errors
+    /// Returns [`Error::TorrentClient`] for an unknown hash or any client failure.
+    fn files(
+        &self,
+        hash: &InfoHash,
+    ) -> impl Future<Output = Result<Vec<DownloadedFile>, Error>> + Send;
 }
 
 #[cfg(test)]
