@@ -112,7 +112,7 @@ services:
       - ./config:/config:ro
       - ./data:/data
       - /srv/downloads:/srv/downloads:ro
-      - /mnt/rclone/tv:/media/tv
+      - /mnt/rclone:/media/rclone:rslave
 ```
 
 Put environment overrides under `environment:`, and write each `$` in the password hash as `$$` (see above). Generate the hash with the image:
@@ -125,7 +125,7 @@ To update: `docker compose pull && docker compose up -d`.
 
 ## Deploy
 
-Every five minutes, and once at boot, the app copies each completed download into `library.tv`. The folder is named `Show Name (Year)`, then `Season 01`, then `Show Name - S01E01 - Title.mkv`. The compose entry above shows both mounts. Set `library.tv = "/media/tv"` in the config for it.
+Every five minutes, and once at boot, the app copies each completed download into `library.tv`. The folder is named `Show Name (Year)`, then `Season 01`, then `Show Name - S01E01 - Title.mkv`. The compose entry above shows both mounts: it mounts the whole rclone mount, and the example config sets `library.tv` to its `tv` folder. The `rslave` option lets the container see the mount again after rclone restarts.
 
 - **Same downloads path in both containers.** The torrent client reports where it saved a download, and the app reads the file at that path. Mount the downloads folder at the same path in the client's container and in entertainarr, for example `/srv/downloads` in both. The app only reads it, so mount it read-only.
 - **`library.tv` is a folder inside the rclone mount.** Do not set it to the mount point. The app never creates this folder, so create it on the mount before the first start. When the mount is down the folder is missing and imports fail and retry. With the mount point as the root, a dropped mount would send imports to the Pi's local disk.
