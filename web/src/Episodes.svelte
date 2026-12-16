@@ -17,6 +17,7 @@
     | { state: 'downloading'; progress: number | null }
     | { state: 'not_found' | 'failed'; searched_at: number }
 
+  const couldNot = 'Could not start the search. Try again.'
   const text = { library: 'In Library', wanted: 'Wanted', not_aired: 'Not aired yet' }
 
   function isDownload(v: unknown): v is Download {
@@ -61,6 +62,12 @@
   let episodes = $state<Episode[] | null>(null)
   let error = $state('')
   let refreshFailed = $state(false)
+  let status = $state('')
+  let searchError = $state('')
+  let posting = $state(false)
+  let awaitingResult = false
+  let marked: string[] = []
+  let loads = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let unmounted = false
   const seasons = $derived([...new Set((episodes ?? []).map((e) => e.season))])
@@ -72,6 +79,11 @@
           (e.download?.state === 'searching' || e.download?.state === 'downloading'),
       ),
   )
+
+  const searching = (e: Episode) => e.download?.state === 'searching'
+  const hasWanted = $derived((episodes ?? []).some((e) => e.status === 'wanted'))
+  const busy = $derived(posting || (episodes ?? []).some(searching))
+  const key = (e: Episode) => `${String(e.season)}:${String(e.number)}`
 
   const lastSearch = ' · last search '
   const stamp = (seconds: number) => new Date(seconds * 1000)
@@ -88,19 +100,67 @@
     else refreshFailed = true
   }
 
+  function finish(list: Episode[]) {
+    if (!awaitingResult || list.some(searching)) return
+    awaitingResult = false
+    const final = list.filter((e) => marked.includes(key(e)))
+    const count = (state: string) => final.filter((e) => e.download?.state === state).length
+    const failures = count('failed')
+    status = `Search finished: ${String(count('downloading'))} downloading, ${String(count('not_found'))} with no release found${failures > 0 ? `, ${String(failures)} failed` : ''}.`
+  }
+
   async function loadEpisodes() {
+    clearTimeout(timer)
+    const n = ++loads
     try {
       const res = await call('GET', `/api/subscriptions/${id}/episodes`)
       const body: unknown = res.ok ? await res.json() : null
+      if (n !== loads) return
       if ((res.status === 404 || res.status === 400) && episodes === null) missing = true
       else if (Array.isArray(body) && body.every(isEpisode)) {
         episodes = body
         refreshFailed = false
+        finish(body)
       } else if (res.status !== 401) fail()
     } catch {
+      if (n !== loads) return
       fail()
     }
     if (active && !unmounted) timer = setTimeout(() => void loadEpisodes(), 5000)
+  }
+
+  async function searchNow() {
+    if (busy) return
+    status = ''
+    searchError = ''
+    posting = true
+    try {
+      const res = await call('POST', `/api/subscriptions/${id}/search`)
+      if (res.status === 202) {
+        const rows = (episodes ?? []).filter(
+          (e) => e.status === 'wanted' && e.download?.state !== 'downloading',
+        )
+        marked = rows.map(key)
+        episodes = (episodes ?? []).map((e) =>
+          marked.includes(key(e)) ? { ...e, download: { state: 'searching' } } : e,
+        )
+        status = `Searching for ${String(rows.length)} Wanted Episodes…`
+        posting = false
+        awaitingResult = true
+        // Starts synchronously, so a pre-click poll can no longer land on the marks.
+        void loadEpisodes()
+        return
+      }
+      if (res.status === 404) {
+        missing = true
+        clearTimeout(timer)
+        loads++
+      } else if (res.status !== 401) searchError = couldNot
+    } catch {
+      searchError = couldNot
+    }
+    posting = false
+    if (!missing) void loadEpisodes()
   }
 
   async function loadTitle() {
@@ -137,6 +197,13 @@
 {:else}
   <h1>{title}</h1>
   <a href="/shows">Back to Shows</a>
+  {#if hasWanted}
+    <button type="button" aria-disabled={busy ? 'true' : undefined} onclick={searchNow}>
+      Search now
+    </button>
+  {/if}
+  <p role="status">{status}</p>
+  {#if searchError}<p role="alert">{searchError}</p>{/if}
   {#if error}
     <p role="alert">{error}</p>
   {:else if episodes === null}

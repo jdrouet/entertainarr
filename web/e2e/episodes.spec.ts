@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { signInAsAdmin } from './helpers.ts'
+import { hold, releaseAndSettle, signInAsAdmin } from './helpers.ts'
 
 type Download =
   | { state: 'searching' }
@@ -7,7 +7,7 @@ type Download =
   | { state: 'not_found' | 'failed'; searched_at: number }
 
 type Body = Record<string, unknown>[]
-type Answer = Body | number | 'abort'
+type Answer = Body | number | 'abort' | (() => Promise<Body>)
 
 const searchedAt = 1_700_000_000
 const alert = 'Could not refresh the Episodes. Retrying.'
@@ -25,14 +25,45 @@ async function fakeEpisodes(page: Page, id: number, answers: Answer[]) {
   let requests = 0
   await page.route(
     (url) => url.pathname === `/api/subscriptions/${String(id)}/episodes`,
-    (route) => {
+    async (route) => {
       const answer = answers[Math.min(requests++, answers.length - 1)]
       if (answer === 'abort') return route.abort()
       if (typeof answer === 'number') return route.fulfill({ status: answer })
+      if (typeof answer === 'function') return route.fulfill({ json: await answer() })
       return route.fulfill({ json: answer })
     },
   )
   return { requests: () => requests }
+}
+
+async function fakeSearch(
+  page: Page,
+  id: number,
+  answer: number | 'abort' | (() => Promise<number>),
+) {
+  let posts = 0
+  await page.route(
+    (url) => url.pathname === `/api/subscriptions/${String(id)}/search`,
+    async (route) => {
+      posts++
+      if (answer === 'abort') return route.abort()
+      return route.fulfill({ status: typeof answer === 'number' ? answer : await answer() })
+    },
+  )
+  return { posts: () => posts }
+}
+
+// Resolves with the final list once released, after telling the test it was asked.
+function held(body: Body) {
+  const h = hold()
+  return {
+    ...h,
+    answer: async () => {
+      h.hit()
+      await h.released
+      return body
+    },
+  }
 }
 
 async function open(page: Page, id: number, answers: Answer[]) {
@@ -160,3 +191,181 @@ for (const [name, download] of [
     await expect(rows(page)).toHaveCount(0)
   })
 }
+
+const searchNow = (page: Page) => page.getByRole('button', { name: 'Search now' })
+const episodesPath = (id: number) => `/api/subscriptions/${String(id)}/episodes`
+const status = (page: Page) => page.getByRole('status')
+
+test('a Show with no Wanted Episode has no Search now button', async ({ page }) => {
+  await open(page, 130, [[episode(1, 'Pilot', 'library'), episode(2, 'Next', 'not_aired')]])
+  await expect(rows(page)).toHaveCount(2)
+  await expect(searchNow(page)).toHaveCount(0)
+})
+
+test('Search now keeps focus and ignores clicks while its request is pending', async ({ page }) => {
+  const post = hold()
+  const get = held(wanted({ state: 'downloading', progress: 5 }))
+  await open(page, 131, [wanted(null), get.answer])
+  const fake = await fakeSearch(page, 131, async () => {
+    post.hit()
+    await post.released
+    return 202
+  })
+  await searchNow(page).click()
+  await post.heldHit
+  await expect(searchNow(page)).toHaveAttribute('aria-disabled', 'true')
+  await expect(searchNow(page)).toBeFocused()
+  await searchNow(page).click({ force: true })
+  await page.waitForTimeout(200)
+  expect(fake.posts()).toBe(1)
+
+  post.release()
+  await get.heldHit
+  await expect(status(page)).toHaveText('Searching for 1 Wanted Episodes…')
+  await expect(searchNow(page)).toBeFocused()
+  await releaseAndSettle(page, episodesPath(131), get.release)
+  await expect(status(page)).toHaveText('Search finished: 1 downloading, 0 with no release found.')
+  await expect(searchNow(page)).toBeFocused()
+})
+
+test('Search now is aria-disabled while an Episode is searching and sends nothing', async ({
+  page,
+}) => {
+  await open(page, 132, [wanted({ state: 'searching' })])
+  const fake = await fakeSearch(page, 132, 202)
+  await expect(searchNow(page)).toHaveAttribute('aria-disabled', 'true')
+  await searchNow(page).click({ force: true })
+  await page.waitForTimeout(200)
+  expect(fake.posts()).toBe(0)
+})
+
+test('Search now on a Show that is gone shows the missing-Show view', async ({ page }) => {
+  await open(page, 133, [wanted(null)])
+  await fakeSearch(page, 133, 404)
+  await searchNow(page).click()
+  await expect(
+    page.getByRole('heading', { name: 'This Show is not in the Subscriptions.' }),
+  ).toBeVisible()
+})
+
+test('Search now on a Show that is gone stops polling', async ({ page }) => {
+  const fake = await open(page, 140, [wanted({ state: 'downloading', progress: 42 })])
+  await fakeSearch(page, 140, 404)
+  await searchNow(page).click()
+  await expect(
+    page.getByRole('heading', { name: 'This Show is not in the Subscriptions.' }),
+  ).toBeVisible()
+  await page.clock.runFor(6000)
+  await page.waitForTimeout(200)
+  expect(fake.requests()).toBe(1)
+})
+
+for (const [name, failure, id] of [
+  ['a server error', 500, 134],
+  ['a network failure', 'abort', 135],
+] as const) {
+  test(`${name} on Search now shows the alert and reloads the rows`, async ({ page }) => {
+    await open(page, id, [wanted(null), wanted({ state: 'downloading', progress: 7 })])
+    await fakeSearch(page, id, failure)
+    await searchNow(page).click()
+    await expect(page.getByRole('alert')).toHaveText('Could not start the search. Try again.')
+    await expect(rows(page)).toHaveText('1. Pilot · 2005-03-24 · Wanted · Downloading 7%')
+    await expect(searchNow(page)).not.toHaveAttribute('aria-disabled', 'true')
+  })
+}
+
+function race() {
+  return [
+    episode(1, 'One', 'wanted'),
+    episode(2, 'Two', 'wanted', { state: 'not_found', searched_at: searchedAt }),
+    episode(3, 'Three', 'wanted', { state: 'downloading', progress: 50 }),
+  ]
+}
+
+for (const [name, first, copy, id] of [
+  [
+    'a downloading and a missing Release',
+    { state: 'downloading', progress: 10 },
+    'Search finished: 1 downloading, 1 with no release found.',
+    136,
+  ],
+  [
+    'a failed and a missing Release',
+    { state: 'failed', searched_at: searchedAt },
+    'Search finished: 0 downloading, 1 with no release found, 1 failed.',
+    137,
+  ],
+] as const) {
+  test(`the final states of ${name} give the finished status`, async ({ page }) => {
+    const [one, two, three] = race()
+    const final = held([
+      { ...one, download: first },
+      { ...two, download: { state: 'not_found', searched_at: searchedAt } },
+      three,
+    ])
+    await open(page, id, [race(), final.answer])
+    await fakeSearch(page, id, 202)
+    await searchNow(page).click()
+    await final.heldHit
+    await expect(rows(page).nth(0)).toContainText('Searching…')
+    await expect(rows(page).nth(1)).toContainText('Searching…')
+    await expect(rows(page).nth(2)).toContainText('Downloading 50%')
+    await expect(status(page)).toHaveText('Searching for 2 Wanted Episodes…')
+    await releaseAndSettle(page, episodesPath(id), final.release)
+    await expect(status(page)).toHaveText(copy)
+  })
+}
+
+test('an older poll that answers after the Search now re-fetch is dropped', async ({ page }) => {
+  const poll = held([
+    episode(1, 'Pilot', 'wanted', { state: 'downloading', progress: 10 }),
+    episode(2, 'Next', 'wanted', { state: 'searching' }),
+  ])
+  await open(page, 138, [
+    [
+      episode(1, 'Pilot', 'wanted', { state: 'downloading', progress: 10 }),
+      episode(2, 'Next', 'wanted'),
+    ],
+    poll.answer,
+    [
+      episode(1, 'Pilot', 'wanted', { state: 'downloading', progress: 10 }),
+      episode(2, 'Next', 'wanted', { state: 'not_found', searched_at: searchedAt }),
+    ],
+  ])
+  await fakeSearch(page, 138, 202)
+  await expect(rows(page)).toHaveCount(2)
+  await page.clock.runFor(5000)
+  await poll.heldHit
+  await searchNow(page).click()
+  await expect(status(page)).toHaveText('Search finished: 0 downloading, 1 with no release found.')
+  await releaseAndSettle(page, episodesPath(138), poll.release)
+  // Read once: a retrying assertion would pass when a later poll fixes the rows.
+  expect(await rows(page).nth(1).textContent()).toContain('No release found')
+  expect(await status(page).textContent()).toBe(
+    'Search finished: 0 downloading, 1 with no release found.',
+  )
+})
+
+test('no poll starts a second request while the Search now re-fetch is in flight', async ({
+  page,
+}) => {
+  const get = held([
+    episode(1, 'Pilot', 'wanted', { state: 'downloading', progress: 10 }),
+    episode(2, 'Next', 'wanted', { state: 'downloading', progress: 1 }),
+  ])
+  const fake = await open(page, 139, [
+    [
+      episode(1, 'Pilot', 'wanted', { state: 'downloading', progress: 10 }),
+      episode(2, 'Next', 'wanted'),
+    ],
+    get.answer,
+  ])
+  await fakeSearch(page, 139, 202)
+  await searchNow(page).click()
+  await get.heldHit
+  await page.clock.runFor(6000)
+  await page.waitForTimeout(200)
+  expect(fake.requests()).toBe(2)
+  await releaseAndSettle(page, episodesPath(139), get.release)
+  await expect(status(page)).toHaveText('Search finished: 1 downloading, 0 with no release found.')
+})
