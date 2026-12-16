@@ -667,6 +667,7 @@ mod tests {
                 title: title.to_owned(),
                 first_air_date: extras.map(|(date, _)| air(date)),
                 poster_url: extras.map(|(_, poster)| poster.to_owned()),
+                origin_country: None,
             },
             episodes,
         }

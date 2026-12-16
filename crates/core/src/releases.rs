@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::Error;
-use crate::shows::{EpisodeNumber, SeasonNumber};
+use crate::shows::{EpisodeNumber, SeasonNumber, ShowSummary};
 
 /// A video resolution such as 1080p, stored as its height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,74 @@ fn season_episode(token: &str) -> Option<(u16, u16)> {
             .flatten()
     };
     Some((digits(season)?, digits(episode)?))
+}
+
+/// Lowercase alphanumeric tokens of `title`. Apostrophes vanish, `&` reads as `and`.
+// ponytail: accented titles split into tokens, so they never match.
+fn normalise(title: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for c in title.chars() {
+        if c == '\'' || c == '’' {
+            continue;
+        }
+        if c.is_ascii_alphanumeric() {
+            word.push(c.to_ascii_lowercase());
+            continue;
+        }
+        if !word.is_empty() {
+            out.push(std::mem::take(&mut word));
+        }
+        if c == '&' {
+            out.push("and".to_owned());
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+/// A Show's title as releases spell it, plus the words that tell same-titled Shows apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowName {
+    name: Vec<String>,
+    qualifiers: Vec<String>,
+}
+
+impl ShowName {
+    #[must_use]
+    pub fn new(show: &ShowSummary) -> Self {
+        let mut qualifiers = Vec::new();
+        if let Some(date) = show.first_air_date {
+            qualifiers.push(format!("{:04}", date.year()));
+        }
+        if let Some(country) = &show.origin_country {
+            qualifiers.push(country.as_str().to_owned());
+            if country.as_str() == "gb" {
+                qualifiers.push("uk".to_owned());
+            }
+        }
+        let mut name = normalise(&show.title);
+        while name.len() > 1 && name.last().is_some_and(|t| qualifiers.contains(t)) {
+            name.pop();
+        }
+        Self { name, qualifiers }
+    }
+
+    /// The release title starts with the name, then only qualifiers, then an `SxxEyy` token.
+    fn matches(&self, title: &str) -> bool {
+        let tokens = normalise(title);
+        let Some(episode) = tokens.iter().position(|t| season_episode(t).is_some()) else {
+            return false;
+        };
+        let n = self.name.len();
+        n <= episode
+            && tokens[..n] == self.name[..]
+            && tokens[n..episode]
+                .iter()
+                .all(|t| self.qualifiers.contains(t))
+    }
 }
 
 /// A torrent's info hash: 40 hex digits, stored lowercase.
@@ -124,10 +192,12 @@ impl Default for ReleaseRules {
 
 impl ReleaseRules {
     /// Picks the Release with the most seeders at the preferred resolution, else at the
-    /// fallback one. Ties keep the first. Releases of other Episodes or too large never win.
+    /// fallback one. Ties keep the first. Releases of other Shows or Episodes, or too large,
+    /// never win.
     #[must_use]
     pub fn choose<'a>(
         &self,
+        show: &ShowName,
         season: SeasonNumber,
         number: EpisodeNumber,
         releases: &'a [Release],
@@ -136,6 +206,7 @@ impl ReleaseRules {
             releases
                 .iter()
                 .filter(|r| r.size <= self.max_size)
+                .filter(|r| show.matches(&r.title))
                 .filter(|r| matches_episode(&r.title, season, number))
                 .filter(|r| Resolution::in_title(&r.title) == Some(wanted))
                 .reduce(|best, r| if r.seeders > best.seeders { r } else { best })
@@ -194,10 +265,80 @@ mod tests {
         }
     }
 
+    fn name(title: &str, first_air: Option<&str>, country: Option<&str>) -> ShowName {
+        ShowName::new(&ShowSummary {
+            id: crate::TmdbId::new(1).expect("id"),
+            title: title.to_owned(),
+            first_air_date: first_air.map(|d| crate::AirDate::parse(d).expect("date")),
+            poster_url: None,
+            origin_country: country.map(|c| crate::CountryCode::parse(c).expect("country")),
+        })
+    }
+
     fn pick<'a>(rules: &ReleaseRules, releases: &'a [Release]) -> Option<&'a str> {
+        pick_for(&name("Show", None, None), rules, releases)
+    }
+
+    fn pick_for<'a>(
+        show: &ShowName,
+        rules: &ReleaseRules,
+        releases: &'a [Release],
+    ) -> Option<&'a str> {
         rules
-            .choose(SeasonNumber::new(1), EpisodeNumber::new(2), releases)
+            .choose(show, SeasonNumber::new(1), EpisodeNumber::new(2), releases)
             .map(|r| r.title.as_str())
+    }
+
+    #[test]
+    fn the_office_us_and_uk_are_not_confused() {
+        let us = name("The Office", Some("2005-03-24"), Some("US"));
+        let uk = name("The Office", Some("2001-07-09"), Some("GB"));
+        for (title, in_us, in_uk) in [
+            ("The.Office.US.S01E01.720p", true, false),
+            ("The.Office.UK.S01E01", false, true),
+            ("The.Office.2005.S01E01", true, false),
+            ("The.Office.S01E01", true, true),
+        ] {
+            assert_eq!(us.matches(title), in_us, "us {title}");
+            assert_eq!(uk.matches(title), in_uk, "uk {title}");
+        }
+    }
+
+    #[test]
+    fn show_title_qualifier_is_optional_in_the_release() {
+        let show = name("The Office (US)", None, Some("us"));
+        assert!(show.matches("The.Office.S01E01"));
+        assert!(show.matches("The.Office.US.S01E01"));
+    }
+
+    #[test]
+    fn release_must_name_the_subscribed_show() {
+        let show = name("Breaking Bad", None, None);
+        assert!(show.matches("Breaking.Bad.S01E01"));
+        for title in [
+            "Not.Breaking.Bad.S01E01",
+            "Breaking.Badly.S01E01",
+            "Breaking.Bad.1080p",
+        ] {
+            assert!(!show.matches(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn titles_are_normalised_before_matching() {
+        let grey = name("Grey's Anatomy", None, None);
+        assert!(grey.matches("Greys.Anatomy.S01E01"));
+        assert!(grey.matches("GREYS ANATOMY s01e01"));
+        assert!(name("Grey’s Anatomy", None, None).matches("Greys.Anatomy.S01E01"));
+        assert!(name("Law & Order", None, None).matches("Law.and.Order.S01E01"));
+        assert_eq!(normalise("Law & Order"), ["law", "and", "order"]);
+    }
+
+    #[test]
+    fn release_of_another_show_is_never_chosen() {
+        let us = name("The Office", Some("2005-03-24"), Some("us"));
+        let rs = [release("The.Office.UK.S01E02.1080p", 1, 9)];
+        assert_eq!(pick_for(&us, &ReleaseRules::default(), &rs), None);
     }
 
     #[test]
@@ -251,11 +392,14 @@ mod tests {
     #[test]
     fn most_seeders_wins_and_ties_keep_the_first() {
         let rs = [
-            release("A S01E02 1080p", 1, 7),
-            release("B S01E02 1080p", 1, 9),
-            release("C S01E02 1080p", 1, 9),
+            release("Show S01E02 1080p A", 1, 7),
+            release("Show S01E02 1080p B", 1, 9),
+            release("Show S01E02 1080p C", 1, 9),
         ];
-        assert_eq!(pick(&ReleaseRules::default(), &rs), Some("B S01E02 1080p"));
+        assert_eq!(
+            pick(&ReleaseRules::default(), &rs),
+            Some("Show S01E02 1080p B")
+        );
     }
 
     #[test]

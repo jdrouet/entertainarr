@@ -8,8 +8,8 @@ use std::fmt;
 use std::time::Duration;
 
 use entertainarr_core::{
-    AirDate, Episode, EpisodeNumber, Error as CoreError, Metadata, SeasonNumber, Show, ShowSummary,
-    TmdbId,
+    AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, Metadata, SeasonNumber, Show,
+    ShowSummary, TmdbId,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
@@ -74,12 +74,14 @@ fn summary(
     title: String,
     first_air_date: Option<&str>,
     poster_path: Option<String>,
+    origin_country: Option<CountryCode>,
 ) -> ShowSummary {
     ShowSummary {
         id,
         title,
         first_air_date: first_air_date.and_then(AirDate::parse),
         poster_url: poster_path.map(|path| format!("{POSTER_BASE}{path}")),
+        origin_country,
     }
 }
 
@@ -101,6 +103,7 @@ impl Metadata for Tmdb {
                     r.name,
                     r.first_air_date.as_deref(),
                     r.poster_path,
+                    None,
                 ))
             })
             .collect())
@@ -141,6 +144,10 @@ impl Metadata for Tmdb {
                 details.name,
                 details.first_air_date.as_deref(),
                 details.poster_path,
+                details
+                    .origin_country
+                    .first()
+                    .and_then(|code| CountryCode::parse(code)),
             ),
             episodes,
         }))
@@ -165,6 +172,8 @@ struct ShowDetails {
     name: String,
     first_air_date: Option<String>,
     poster_path: Option<String>,
+    #[serde(default)]
+    origin_country: Vec<String>,
     seasons: Vec<SeasonRef>,
 }
 
@@ -320,12 +329,14 @@ mod tests {
                     title: "One".to_owned(),
                     first_air_date: Some(date("2008-01-20")),
                     poster_url: Some("https://image.tmdb.org/t/p/w342/a.jpg".to_owned()),
+                    origin_country: None,
                 },
                 ShowSummary {
                     id: id(2),
                     title: "Two".to_owned(),
                     first_air_date: None,
                     poster_url: None,
+                    origin_country: None,
                 },
             ]
         );
@@ -371,6 +382,7 @@ mod tests {
                 title: "Seven".to_owned(),
                 first_air_date: Some(date("2020-05-01")),
                 poster_url: Some("https://image.tmdb.org/t/p/w342/p.png".to_owned()),
+                origin_country: None,
             }
         );
         let episode = |season, number, title: &str, air_date| Episode {
@@ -391,6 +403,26 @@ mod tests {
             stub.finish().await,
             ["/3/tv/7", "/3/tv/7/season/0", "/3/tv/7/season/1"]
         );
+    }
+
+    #[tokio::test]
+    async fn show_details_carry_the_origin_country() {
+        for (body, expected) in [
+            (
+                r#"{"name":"S","origin_country":["US","CA"],"seasons":[]}"#,
+                Some("us"),
+            ),
+            (r#"{"name":"S","origin_country":[],"seasons":[]}"#, None),
+            (r#"{"name":"S","seasons":[]}"#, None),
+        ] {
+            let stub = stub(vec![("/3/tv/7", 200, body)]).await;
+            let show = within(stub.tmdb().show(id(7)))
+                .await
+                .expect("show")
+                .expect("some");
+            let code = show.summary.origin_country;
+            assert_eq!(code.as_ref().map(CountryCode::as_str), expected, "{body}");
+        }
     }
 
     #[tokio::test]
