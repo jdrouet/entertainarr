@@ -15,9 +15,9 @@ pub(crate) enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
-    // toml's own Display quotes the offending source line, which may hold the token.
-    #[error("invalid configuration: {message}{at}")]
-    Toml { message: String, at: String },
+    // toml's text quotes source lines and rejected values, which may hold the token.
+    #[error("invalid configuration{at}")]
+    Toml { at: String },
     #[error("missing {name} (or {var})")]
     Missing {
         name: &'static str,
@@ -94,10 +94,7 @@ fn toml_error(text: &str, e: &toml::de::Error) -> Error {
             .map_or(1, |head| head.matches('\n').count() + 1);
         format!(" (line {line})")
     });
-    Error::Toml {
-        message: e.message().to_owned(),
-        at,
-    }
+    Error::Toml { at }
 }
 
 fn field(env: &impl Fn(&str) -> Option<String>, var: &str, file: Option<String>) -> Option<String> {
@@ -134,6 +131,18 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
     let raw: Raw = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
     let admin = raw.admin.unwrap_or_default();
     let tmdb = raw.tmdb.unwrap_or_default();
+    let access_token = non_empty(
+        &env,
+        "ENTERTAINARR_TMDB_ACCESS_TOKEN",
+        "tmdb.access_token",
+        tmdb.access_token,
+    )?;
+    if access_token.trim().is_empty() {
+        return Err(Error::Empty {
+            name: "tmdb.access_token",
+            var: "ENTERTAINARR_TMDB_ACCESS_TOKEN",
+        });
+    }
     let listen = required(&env, "ENTERTAINARR_LISTEN", "listen", raw.listen)?;
     let listen = listen.parse().map_err(|source| Error::Listen {
         value: listen,
@@ -159,12 +168,7 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         )?)?,
         tmdb_base_url: field(&env, "ENTERTAINARR_TMDB_BASE_URL", tmdb.base_url)
             .unwrap_or_else(|| "https://api.themoviedb.org".into()),
-        tmdb_access_token: Secret(non_empty(
-            &env,
-            "ENTERTAINARR_TMDB_ACCESS_TOKEN",
-            "tmdb.access_token",
-            tmdb.access_token,
-        )?),
+        tmdb_access_token: Secret(access_token),
     })
 }
 
@@ -314,13 +318,15 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             FULL.replace("10.0.0.1:8080", "nope"),
             FULL.replace("/file.db", ""),
             format!("colour = 1\n{FULL}"),
-            FULL.replace("access_token", "acces_token"),
             FULL.replace("password_hash", "pasword_hash"),
             FULL.replace("$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7+HXVu5ytXOVG67QKDcw3kaN7xlvZ/RysD4", "not-a-hash"),
         ];
         for text in cases {
             assert!(parse(&text, env_of(&[])).is_err(), "{text}");
         }
+        let unknown_tmdb_key = FULL.replace("[tmdb]\n", "[tmdb]\ncolour = 1\n");
+        let err = parse(&unknown_tmdb_key, env_of(&[])).expect_err("unknown tmdb key");
+        assert!(matches!(err, Error::Toml { .. }), "{err:?}");
         // A typo must fail even when the env supplies the real key.
         let typo = FULL.replace("password_hash", "pasword_hash");
         let env = [("ENTERTAINARR_ADMIN_PASSWORD_HASH", ENV_HASH)];
@@ -341,16 +347,29 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             .to_string();
         assert!(err.contains("ENTERTAINARR_TMDB_ACCESS_TOKEN"), "{err}");
         assert!(err.contains("must not be empty"), "{err}");
+        let blank_in_file = FULL.replace("file-token-123", "  \t ");
+        let env_blank = [("ENTERTAINARR_TMDB_ACCESS_TOKEN", "  ")];
+        for (text, env) in [(blank_in_file.as_str(), &[][..]), (FULL, &env_blank[..])] {
+            let err = parse(text, env_of(env))
+                .expect_err("blank token")
+                .to_string();
+            assert!(err.contains("tmdb.access_token"), "{err}");
+            assert!(err.contains("must not be empty"), "{err}");
+        }
     }
 
     #[test]
     fn malformed_config_does_not_echo_the_token() {
-        let text = "listen = \"x\"\ntmdb = { access_token = \"leak-marker-42\" ";
-        let err = parse(text, env_of(&[])).expect_err("malformed");
-        for shown in [err.to_string(), format!("{err:?}")] {
-            assert!(!shown.contains("leak-marker-42"), "{shown}");
+        for text in [
+            "listen = \"x\"\ntmdb = { access_token = \"leak-marker-42\" ",
+            "listen = \"x\"\ntmdb = \"leak-marker-42\"\n",
+        ] {
+            let err = parse(text, env_of(&[])).expect_err("malformed");
+            for shown in [err.to_string(), format!("{err:?}")] {
+                assert!(!shown.contains("leak-marker-42"), "{shown}");
+            }
+            assert!(err.to_string().contains("line 2"), "{err}");
         }
-        assert!(err.to_string().contains("line 2"), "{err}");
     }
 
     #[test]

@@ -42,6 +42,7 @@ start() {
   done
   [ -n "$addr" ] || fail "server did not report a listen address"
   base="http://$addr"
+  if grep -qF 'e2e-dummy-token' "$log"; then fail "startup log echoes the token"; fi
 }
 
 stop() {
@@ -193,5 +194,12 @@ ENTERTAINARR_CONFIG="$dir/malformed.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$
 [ "$status" = 1 ] || fail "malformed config: want exit 1, got $status"
 grep -qF 'invalid configuration' "$dir/malformed.log" || fail "malformed config: unexpected stderr: $(cat "$dir/malformed.log")"
 if grep -qF 'e2e-dummy-token' "$dir/malformed.log"; then fail "malformed config: stderr echoes the token"; fi
+
+sed 's|^tmdb = .*|tmdb = "e2e-dummy-token"|' "$dir/config.toml" >"$dir/wrong-type.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/wrong-type.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/wrong-type.log" || status=$?
+[ "$status" = 1 ] || fail "wrong-type tmdb: want exit 1, got $status"
+grep -qF 'invalid configuration' "$dir/wrong-type.log" || fail "wrong-type tmdb: unexpected stderr: $(cat "$dir/wrong-type.log")"
+if grep -qF 'e2e-dummy-token' "$dir/wrong-type.log"; then fail "wrong-type tmdb: stderr echoes the token"; fi
 
 echo "e2e: ok"
