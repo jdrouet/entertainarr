@@ -341,6 +341,7 @@ dependencies = [
  "entertainarr-core",
  "reqwest",
  "serde",
+ "sha1",
  "thiserror",
  "tokio",
 ]

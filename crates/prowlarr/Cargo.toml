@@ -9,6 +9,7 @@ publish.workspace = true
 entertainarr-core.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+sha1.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
