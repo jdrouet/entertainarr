@@ -4,6 +4,7 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+mod releases;
 mod shows;
 
 use std::fmt;
@@ -15,6 +16,9 @@ use argon2::password_hash::{
 };
 use sha2::{Digest, Sha256};
 
+pub use releases::{
+    AddError, DownloadLink, Indexer, InfoHash, Release, ReleaseRules, Resolution, TorrentClient,
+};
 pub use shows::{
     AirDate, Episode, EpisodeNumber, EpisodeStatus, Metadata, SeasonNumber, Show, ShowStore,
     ShowSummary, Subscriptions, TmdbId,
@@ -65,6 +69,12 @@ pub enum Error {
     /// The metadata source failed.
     #[error("metadata source failed")]
     Metadata,
+    /// The indexer failed.
+    #[error("indexer failed")]
+    Indexer,
+    /// The torrent client failed.
+    #[error("torrent client failed")]
+    TorrentClient,
     /// The system clock is outside the supported date range.
     #[error("system clock out of range")]
     Clock,
