@@ -7,8 +7,9 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    AirDate, Episode, EpisodeNumber, Error as CoreError, PasswordHash, SeasonNumber, Session,
-    SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username,
+    AirDate, Episode, EpisodeNumber, Error as CoreError, InfoHash, LastSearch, PasswordHash,
+    SearchOutcome, SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary, TmdbId, User,
+    UserId, UserStore, Username,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -260,6 +261,110 @@ impl ShowStore for Sqlite {
             .map(|result| result.rows_affected() > 0)
             .map_err(store_err)
     }
+
+    async fn searches(
+        &self,
+        id: TmdbId,
+    ) -> Result<Vec<(SeasonNumber, EpisodeNumber, LastSearch)>, CoreError> {
+        let rows: Vec<(i64, i64, i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT season, number, searched_at, search_failed, torrent_hash FROM episodes \
+             WHERE show_id = ?1 AND searched_at IS NOT NULL ORDER BY season, number",
+        )
+        .bind(i64::from(id.get()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(season, number, at, failed, hash)| {
+                let outcome = match (hash, failed) {
+                    (Some(hash), 0) => {
+                        SearchOutcome::Sent(InfoHash::parse(&hash).ok_or(CoreError::Store)?)
+                    }
+                    (None, 0) => SearchOutcome::NotFound,
+                    (None, 1) => SearchOutcome::Failed,
+                    _ => return Err(CoreError::Store),
+                };
+                Ok((
+                    SeasonNumber::new(narrow(season)?),
+                    EpisodeNumber::new(narrow(number)?),
+                    LastSearch { at, outcome },
+                ))
+            })
+            .collect()
+    }
+
+    async fn record_search(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        search: &LastSearch,
+    ) -> Result<(), CoreError> {
+        let failed = match search.outcome {
+            SearchOutcome::NotFound => 0,
+            SearchOutcome::Failed => 1,
+            SearchOutcome::Sent(_) => return Err(CoreError::Store),
+        };
+        sqlx::query(
+            "UPDATE episodes SET searched_at = ?1, search_failed = ?2 \
+             WHERE show_id = ?3 AND season = ?4 AND number = ?5 AND torrent_hash IS NULL",
+        )
+        .bind(search.at)
+        .bind(failed)
+        .bind(i64::from(id.get()))
+        .bind(i64::from(season.get()))
+        .bind(i64::from(number.get()))
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
+
+    async fn claim_download(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+        at: i64,
+    ) -> Result<bool, CoreError> {
+        sqlx::query(
+            "UPDATE episodes SET torrent_hash = ?1, searched_at = ?2, search_failed = 0 \
+             WHERE show_id = ?3 AND season = ?4 AND number = ?5 AND torrent_hash IS NULL",
+        )
+        .bind(hash.as_str())
+        .bind(at)
+        .bind(i64::from(id.get()))
+        .bind(i64::from(season.get()))
+        .bind(i64::from(number.get()))
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(store_err)
+    }
+
+    async fn release_download(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+        at: i64,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE episodes SET torrent_hash = NULL, search_failed = 1, searched_at = ?1 \
+             WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5",
+        )
+        .bind(at)
+        .bind(i64::from(id.get()))
+        .bind(i64::from(season.get()))
+        .bind(i64::from(number.get()))
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
 }
 
 fn store_err(_: sqlx::Error) -> CoreError {
@@ -347,8 +452,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 2);
-        assert_eq!(succeeded, 2);
+        assert_eq!(applied, 3);
+        assert_eq!(succeeded, 3);
     }
 
     #[tokio::test]
@@ -787,6 +892,268 @@ mod tests {
                 store.list_shows().await.map(drop)
             };
             assert!(matches!(read, Err(CoreError::Store)), "{sql}");
+        }
+    }
+
+    fn infohash(c: char) -> InfoHash {
+        InfoHash::parse(&c.to_string().repeat(40)).expect("hash")
+    }
+
+    fn at(seconds: i64, outcome: SearchOutcome) -> LastSearch {
+        LastSearch {
+            at: seconds,
+            outcome,
+        }
+    }
+
+    async fn store_with_episodes(dir: &tempfile::TempDir) -> Sqlite {
+        let store = open_in(dir).await;
+        let episodes = vec![episode(1, 1, "a", None), episode(1, 2, "b", None)];
+        store
+            .insert_show(&show(1, "Show", episodes))
+            .await
+            .expect("insert");
+        store
+    }
+
+    fn s1() -> SeasonNumber {
+        SeasonNumber::new(1)
+    }
+
+    fn e1() -> EpisodeNumber {
+        EpisodeNumber::new(1)
+    }
+
+    fn e2() -> EpisodeNumber {
+        EpisodeNumber::new(2)
+    }
+
+    async fn searches_of(store: &Sqlite) -> Vec<(SeasonNumber, EpisodeNumber, LastSearch)> {
+        store.searches(tmdb(1)).await.expect("searches")
+    }
+
+    #[tokio::test]
+    async fn last_search_round_trips_each_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        store
+            .insert_show(&show(2, "Other", vec![episode(1, 1, "o", None)]))
+            .await
+            .expect("insert");
+        assert_eq!(searches_of(&store).await, []);
+        let failed = at(10, SearchOutcome::Failed);
+        store
+            .record_search(tmdb(1), s1(), e1(), &failed)
+            .await
+            .expect("record");
+        assert_eq!(searches_of(&store).await, [(s1(), e1(), failed)]);
+        let not_found = at(20, SearchOutcome::NotFound);
+        store
+            .record_search(tmdb(1), s1(), e1(), &not_found)
+            .await
+            .expect("record");
+        let sent = at(30, SearchOutcome::Sent(infohash('a')));
+        assert!(
+            store
+                .claim_download(tmdb(1), s1(), e2(), &infohash('a'), 30)
+                .await
+                .expect("claim")
+        );
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), not_found), (s1(), e2(), sent)]
+        );
+        assert_eq!(store.searches(tmdb(2)).await.expect("other"), []);
+    }
+
+    #[tokio::test]
+    async fn claimed_episode_is_never_overwritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        let first = infohash('a');
+        assert!(
+            store
+                .claim_download(tmdb(1), s1(), e1(), &first, 10)
+                .await
+                .expect("claim")
+        );
+        let claimed = [(s1(), e1(), at(10, SearchOutcome::Sent(first)))];
+        for outcome in [SearchOutcome::NotFound, SearchOutcome::Failed] {
+            store
+                .record_search(tmdb(1), s1(), e1(), &at(20, outcome))
+                .await
+                .expect("record");
+            assert_eq!(searches_of(&store).await, claimed);
+        }
+        assert!(
+            !store
+                .claim_download(tmdb(1), s1(), e1(), &infohash('b'), 30)
+                .await
+                .expect("second claim")
+        );
+        assert_eq!(searches_of(&store).await, claimed);
+    }
+
+    #[tokio::test]
+    async fn released_claim_is_failed_and_claimable_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        let hash = infohash('a');
+        store
+            .claim_download(tmdb(1), s1(), e1(), &hash, 10)
+            .await
+            .expect("claim");
+        store
+            .release_download(tmdb(1), s1(), e1(), &hash, 20)
+            .await
+            .expect("release");
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), at(20, SearchOutcome::Failed))]
+        );
+        assert!(
+            store
+                .claim_download(tmdb(1), s1(), e1(), &infohash('b'), 30)
+                .await
+                .expect("claim again")
+        );
+    }
+
+    #[tokio::test]
+    async fn release_with_another_hash_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        store
+            .claim_download(tmdb(1), s1(), e1(), &infohash('a'), 10)
+            .await
+            .expect("claim");
+        store
+            .release_download(tmdb(1), s1(), e1(), &infohash('b'), 20)
+            .await
+            .expect("release");
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), at(10, SearchOutcome::Sent(infohash('a'))))]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_claims_have_exactly_one_winner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let tasks: Vec<_> = "01234567"
+            .chars()
+            .map(|c| {
+                let store = store.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    let hash = infohash(c);
+                    barrier.wait().await;
+                    store
+                        .claim_download(tmdb(1), s1(), e1(), &hash, 10)
+                        .await
+                        .map(|won| (won, hash))
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for task in tasks {
+            let (won, hash) = task.await.expect("join").expect("claim");
+            if won {
+                winners.push(hash);
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        let stored = searches_of(&store).await;
+        assert_eq!(
+            stored,
+            [(s1(), e1(), at(10, SearchOutcome::Sent(winners.remove(0))))]
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_an_unknown_episode_is_a_no_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        let missing = EpisodeNumber::new(9);
+        store
+            .record_search(tmdb(1), s1(), missing, &at(10, SearchOutcome::NotFound))
+            .await
+            .expect("unknown episode");
+        store
+            .record_search(tmdb(9), s1(), e1(), &at(10, SearchOutcome::NotFound))
+            .await
+            .expect("unknown show");
+        assert!(
+            !store
+                .claim_download(tmdb(1), s1(), missing, &infohash('a'), 10)
+                .await
+                .expect("claim")
+        );
+        store
+            .release_download(tmdb(1), s1(), missing, &infohash('a'), 10)
+            .await
+            .expect("release");
+        assert_eq!(
+            count(
+                &dir.path().join("db.sqlite"),
+                "SELECT COUNT(*) FROM episodes WHERE searched_at IS NOT NULL"
+            )
+            .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_a_sent_search_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        let sent = at(10, SearchOutcome::Sent(infohash('a')));
+        let result = store.record_search(tmdb(1), s1(), e1(), &sent).await;
+        assert!(matches!(result, Err(CoreError::Store)));
+        assert_eq!(searches_of(&store).await, []);
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_removes_the_searches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        store
+            .claim_download(tmdb(1), s1(), e1(), &infohash('a'), 10)
+            .await
+            .expect("claim");
+        assert!(store.delete_show(tmdb(1)).await.expect("delete"));
+        assert_eq!(searches_of(&store).await, []);
+        assert_eq!(
+            count(
+                &dir.path().join("db.sqlite"),
+                "SELECT COUNT(*) FROM episodes"
+            )
+            .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_search_rows_are_store_errors() {
+        let cases = [
+            "torrent_hash = 'not-a-hash'",
+            "search_failed = 2",
+            "torrent_hash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', search_failed = 1",
+            "season = -1",
+            "number = number + 70000",
+        ];
+        for set in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = store_with_episodes(&dir).await;
+            raw_exec(
+                &dir.path().join("db.sqlite"),
+                &format!("PRAGMA ignore_check_constraints = ON; UPDATE episodes SET searched_at = 1, {set}"),
+            )
+            .await;
+            let read = store.searches(tmdb(1)).await;
+            assert!(matches!(read, Err(CoreError::Store)), "{set}");
         }
     }
 }

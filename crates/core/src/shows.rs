@@ -3,7 +3,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use crate::Error;
+use crate::{Error, InfoHash};
 
 /// A Show's TMDB identity; always positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -203,6 +203,22 @@ pub trait Metadata: Send + Sync + 'static {
     fn show(&self, id: TmdbId) -> impl Future<Output = Result<Option<Show>, Error>> + Send;
 }
 
+/// What the last search for an Episode ended in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchOutcome {
+    NotFound,
+    Failed,
+    /// A Release was chosen and its torrent claimed under this hash.
+    Sent(InfoHash),
+}
+
+/// The last search for an Episode: unix seconds and its outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastSearch {
+    pub at: i64,
+    pub outcome: SearchOutcome,
+}
+
 /// Persistence port for Subscriptions: a stored Show is a Subscription.
 pub trait ShowStore: Send + Sync + 'static {
     /// Stores the Show and its Episodes as one Subscription; `false`, with nothing changed,
@@ -231,6 +247,52 @@ pub trait ShowStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be written.
     fn delete_show(&self, id: TmdbId) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Each Episode's last search, in no set order; never-searched Episodes are absent.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn searches(
+        &self,
+        id: TmdbId,
+    ) -> impl Future<Output = Result<Vec<(SeasonNumber, EpisodeNumber, LastSearch)>, Error>> + Send;
+    /// Records a `NotFound` or `Failed` search. A claimed Episode and an unknown one are left
+    /// as they were, with `Ok`.
+    ///
+    /// # Errors
+    /// `Store` for a `Sent` outcome, because only a claim sets a hash, or if the store fails.
+    fn record_search(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        search: &LastSearch,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Atomically claims the Episode under `hash`; `true` only for the one caller that finds it
+    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Episode.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn claim_download(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Gives up a claim after a failed add: if the Episode is claimed under `hash`, clears it and
+    /// records a `Failed` search at `at`. Any other claim is left as it was.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn release_download(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Search for Shows, subscribe to them and read their Episodes.
@@ -404,6 +466,41 @@ mod tests {
                 return Err(Error::Store);
             }
             Ok(self.rows.lock().expect("lock").remove(&id.get()).is_some())
+        }
+        async fn searches(
+            &self,
+            _: TmdbId,
+        ) -> Result<Vec<(SeasonNumber, EpisodeNumber, LastSearch)>, Error> {
+            Ok(vec![])
+        }
+        async fn record_search(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &LastSearch,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn claim_download(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<bool, Error> {
+            Ok(true)
+        }
+        async fn release_download(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<(), Error> {
+            Ok(())
         }
     }
 
