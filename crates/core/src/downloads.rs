@@ -1111,5 +1111,16 @@ mod tests {
             block_on(rig.downloads.episodes(unknown)),
             Err(Error::UnknownShow)
         ));
+        let broken = Downloads::new(
+            rig.store.clone(),
+            rig.indexer.clone(),
+            rig.client.clone(),
+            ReleaseRules::default(),
+            || i64::MAX,
+        );
+        assert!(matches!(
+            block_on(broken.episodes(unknown)),
+            Err(Error::UnknownShow)
+        ));
     }
 }
