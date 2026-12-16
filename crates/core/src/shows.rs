@@ -207,7 +207,7 @@ pub trait Metadata: Send + Sync + 'static {
 pub trait ShowStore: Send + Sync + 'static {
     /// Stores the Show and its Episodes as one Subscription; `false`, with nothing changed,
     /// if its TMDB id is already stored. Atomic: of concurrent calls for one id, one returns `true`.
-    /// On error, nothing is stored.
+    /// On error, nothing is stored. Episodes repeating a (season, number) keep the first.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
