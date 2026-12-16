@@ -144,6 +144,33 @@ test('removing a user someone else already removed still clears the row', async 
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
 
+test('a stale list response does not hide a newly created user', async ({ page }, testInfo) => {
+  const name = uniqueName(testInfo)
+  let release: () => void = () => undefined
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let fulfilled: () => void = () => undefined
+  const done = new Promise<void>((resolve) => {
+    fulfilled = resolve
+  })
+  let first = true
+  await page.route('**/api/users', async (route) => {
+    if (route.request().method() !== 'GET' || !first) return route.continue()
+    first = false
+    const response = await route.fetch()
+    await held
+    await route.fulfill({ response })
+    fulfilled()
+  })
+  await adminCreatesUser(page, name, password)
+  await expect(removeButton(page, name)).toBeVisible()
+  release()
+  await done
+  await page.waitForTimeout(500)
+  await expect(removeButton(page, name)).toBeVisible()
+})
+
 test('long usernames wrap and every control is reachable by keyboard', async ({
   page,
 }, testInfo) => {
@@ -153,7 +180,7 @@ test('long usernames wrap and every control is reachable by keyboard', async ({
   const overflow = await page.evaluate<number>(
     'document.documentElement.scrollWidth - document.documentElement.clientWidth',
   )
-  expect(overflow <= 0).toBe(true)
+  expect(overflow).toBeLessThanOrEqual(0)
 
   await page.getByRole('link', { name: 'Back to home' }).focus()
   await page.keyboard.press('Tab')

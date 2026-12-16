@@ -21,6 +21,7 @@
   let listError = $state('')
   let status = $state('')
   let creating = $state(false)
+  let loads = 0
   let usernameInput = $state<HTMLInputElement>()
   let usersHeading = $state<HTMLHeadingElement>()
 
@@ -35,9 +36,11 @@
   }
 
   async function load() {
+    const n = ++loads
     try {
       const res = await call('GET', '/api/users')
       const body: unknown = res.ok ? await res.json() : null
+      if (n !== loads) return
       if (Array.isArray(body) && body.every(isUser)) users = body
       else if (res.status !== 401) listError = failed
     } catch {
@@ -77,6 +80,7 @@
     try {
       const res = await call('DELETE', `/api/users/${String(user.id)}`)
       if (res.status === 204 || res.status === 404) {
+        loads++
         users = users?.filter((u) => u.id !== user.id) ?? null
         status = `Removed ${user.username}.`
         usersHeading?.focus()
