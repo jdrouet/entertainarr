@@ -427,7 +427,7 @@ test('a Show with no Episodes says so', async ({ page }) => {
 
 test('a Show not in the Subscriptions says so', async ({ page }) => {
   await signInAsAdmin(page)
-  for (const path of ['/shows/999999', '/shows/abc']) {
+  for (const path of ['/shows/999999', '/shows/abc', '/shows/99999999999']) {
     await page.goto(path)
     await expect(
       page.getByRole('heading', { name: 'This Show is not in the Subscriptions.' }),
