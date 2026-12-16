@@ -4,7 +4,7 @@ Storage calls block the tokio worker threads that serve requests, and the TMDB a
 
 SQLite moves to an `sqlx` pool on tokio, with bundled SQLite and runtime-checked queries (no compile-time macros, so the build needs no database). The schema keeps the `PRAGMA user_version` steps of ADR-0008. They run on one dedicated connection with foreign keys off, before the pool opens, so the version 2 table rebuild still does not fire the session cascade. Every pooled connection then turns `foreign_keys` on. This amends ADR-0008, which says only that "the connection" enables it.
 
-The SQLite move lands in a later change of this story; this ADR records the decision.
+sqlx keeps its defaults: no journal mode is set, so existing databases keep theirs; busy timeout 5 s; at most 10 pooled connections.
 
 Considered options:
 
