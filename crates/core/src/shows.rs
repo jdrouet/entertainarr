@@ -215,7 +215,7 @@ pub trait ShowStore: Send + Sync + 'static {
     /// Returns an error if the store cannot be read.
     fn list_shows(&self) -> Result<Vec<ShowSummary>, Error>;
     /// Ordered by season, then number; the store owns the order. The bool is "in the Library".
-    /// `None` if the Show is not stored.
+    /// `None` if the Show is not stored; `Some` of an empty list for a stored Show with no Episodes.
     ///
     /// # Errors
     /// Returns an error if the store cannot be read.
