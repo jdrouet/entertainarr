@@ -16,7 +16,8 @@ use argon2::password_hash::{
 use sha2::{Digest, Sha256};
 
 pub use shows::{
-    AirDate, Episode, EpisodeNumber, EpisodeStatus, SeasonNumber, Show, ShowSummary, TmdbId,
+    AirDate, Episode, EpisodeNumber, EpisodeStatus, Metadata, SeasonNumber, Show, ShowStore,
+    ShowSummary, Subscriptions, TmdbId,
 };
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
@@ -55,6 +56,15 @@ pub enum Error {
     /// The entropy source failed.
     #[error("no entropy available")]
     Entropy,
+    /// A Show search is empty.
+    #[error("search must not be empty")]
+    EmptyQuery,
+    /// The metadata source has no Show with this id.
+    #[error("unknown Show")]
+    UnknownShow,
+    /// The metadata source failed.
+    #[error("metadata source failed")]
+    Metadata,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.

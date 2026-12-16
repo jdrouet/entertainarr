@@ -3,6 +3,8 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
+use crate::Error;
+
 /// A Show's TMDB identity; always positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TmdbId(NonZeroU32);
@@ -184,9 +186,301 @@ impl EpisodeStatus {
     }
 }
 
+/// Port to the source of Show data.
+pub trait Metadata: Send + Sync + 'static {
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, Error>;
+    /// Returns `None` when the source has no Show with this id.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn show(&self, id: TmdbId) -> Result<Option<Show>, Error>;
+}
+
+/// Persistence port for Subscriptions: a stored Show is a Subscription.
+pub trait ShowStore: Send + Sync + 'static {
+    /// Stores the Show and its Episodes as one Subscription; `false`, with nothing changed,
+    /// if its TMDB id is already stored. Atomic: of concurrent calls for one id, one returns `true`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn insert_show(&self, show: &Show) -> Result<bool, Error>;
+    /// Lists Shows ordered by title, then id.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    fn list_shows(&self) -> Result<Vec<ShowSummary>, Error>;
+}
+
+/// Search for Shows and subscribe to them.
+#[derive(Debug)]
+pub struct Subscriptions<M, S> {
+    metadata: M,
+    store: S,
+    #[expect(dead_code, reason = "first read by the Episode status use case")]
+    now: fn() -> i64,
+}
+
+impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
+    /// `now` supplies the unix time in seconds.
+    #[must_use]
+    pub fn new(metadata: M, store: S, now: fn() -> i64) -> Self {
+        Self {
+            metadata,
+            store,
+            now,
+        }
+    }
+
+    /// # Errors
+    /// `EmptyQuery` for a blank query, before the source is asked, or a metadata error.
+    pub fn search(&self, query: &str) -> Result<Vec<ShowSummary>, Error> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(Error::EmptyQuery);
+        }
+        self.metadata.search_shows(query)
+    }
+
+    /// Subscribes to a Show with its regular Episodes; Specials (season 0) are not kept.
+    /// Returns `false` if already subscribed; the stored data is then left as it was.
+    ///
+    /// # Errors
+    /// `UnknownShow`, or a metadata or store error; nothing is stored on error.
+    pub fn subscribe(&self, id: TmdbId) -> Result<bool, Error> {
+        let mut show = self.metadata.show(id)?.ok_or(Error::UnknownShow)?;
+        show.episodes.retain(|e| e.season.get() != 0);
+        self.store.insert_show(&show)
+    }
+
+    /// # Errors
+    /// Returns an error if the store fails.
+    pub fn list(&self) -> Result<Vec<ShowSummary>, Error> {
+        self.store.list_shows()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::collections::btree_map::Entry;
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+
+    const NOW: i64 = 1_718_452_800;
+
+    type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
+
+    #[derive(Clone, Default)]
+    struct FakeMetadata {
+        results: Vec<ShowSummary>,
+        shows: Arc<Mutex<Vec<Show>>>,
+        queries: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    impl Metadata for FakeMetadata {
+        fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, Error> {
+            if self.fail {
+                return Err(Error::Metadata);
+            }
+            self.queries.lock().expect("lock").push(query.to_owned());
+            Ok(self.results.clone())
+        }
+        fn show(&self, id: TmdbId) -> Result<Option<Show>, Error> {
+            if self.fail {
+                return Err(Error::Metadata);
+            }
+            let shows = self.shows.lock().expect("lock");
+            Ok(shows.iter().find(|s| s.summary.id == id).cloned())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeStore {
+        rows: Rows,
+        fail: bool,
+    }
+
+    impl ShowStore for FakeStore {
+        fn insert_show(&self, show: &Show) -> Result<bool, Error> {
+            if self.fail {
+                return Err(Error::Store);
+            }
+            let mut rows = self.rows.lock().expect("lock");
+            let Entry::Vacant(slot) = rows.entry(show.summary.id.get()) else {
+                return Ok(false);
+            };
+            let mut episodes: Vec<_> = show.episodes.iter().cloned().map(|e| (e, false)).collect();
+            episodes.sort_by_key(|(e, _)| (e.season, e.number));
+            slot.insert((show.summary.clone(), episodes));
+            Ok(true)
+        }
+        fn list_shows(&self) -> Result<Vec<ShowSummary>, Error> {
+            if self.fail {
+                return Err(Error::Store);
+            }
+            let rows = self.rows.lock().expect("lock");
+            let mut shows: Vec<_> = rows.values().map(|(s, _)| s.clone()).collect();
+            shows.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id)));
+            Ok(shows)
+        }
+    }
+
+    fn now() -> i64 {
+        NOW
+    }
+
+    fn id(id: u32) -> TmdbId {
+        TmdbId::new(id).expect("id")
+    }
+
+    fn summary(id_: u32, title: &str, poster: Option<&str>) -> ShowSummary {
+        ShowSummary {
+            id: id(id_),
+            title: title.to_owned(),
+            first_air_date: None,
+            poster_url: poster.map(str::to_owned),
+        }
+    }
+
+    fn episode(season: u16, number: u16, air_date: Option<&str>) -> Episode {
+        Episode {
+            season: SeasonNumber::new(season),
+            number: EpisodeNumber::new(number),
+            title: format!("S{season}E{number}"),
+            air_date: air_date.map(date),
+        }
+    }
+
+    fn breaking_bad() -> Show {
+        Show {
+            summary: summary(1396, "Breaking Bad", Some("p1")),
+            episodes: vec![
+                episode(2, 1, None),
+                episode(0, 1, Some("2009-02-17")),
+                episode(1, 1, Some("2008-01-20")),
+                episode(1, 2, Some("2008-01-27")),
+            ],
+        }
+    }
+
+    fn game_of_thrones() -> Show {
+        Show {
+            summary: summary(1399, "Game of Thrones", None),
+            episodes: vec![episode(1, 1, Some("2011-04-17"))],
+        }
+    }
+
+    type Subs = Subscriptions<FakeMetadata, FakeStore>;
+
+    fn subs() -> (Subs, FakeMetadata, FakeStore) {
+        let metadata = FakeMetadata {
+            results: vec![
+                summary(1396, "Breaking Bad", Some("p1")),
+                summary(1399, "Game of Thrones", None),
+            ],
+            shows: Arc::new(Mutex::new(vec![breaking_bad(), game_of_thrones()])),
+            ..FakeMetadata::default()
+        };
+        let store = FakeStore::default();
+        (
+            Subscriptions::new(metadata.clone(), store.clone(), now),
+            metadata,
+            store,
+        )
+    }
+
+    fn stored(store: &FakeStore, id_: u32) -> Option<(ShowSummary, Vec<(Episode, bool)>)> {
+        store.rows.lock().expect("lock").get(&id_).cloned()
+    }
+
+    #[test]
+    fn search_sends_the_trimmed_query_and_returns_matches() {
+        let (subs, metadata, _) = subs();
+        let found = subs.search("  breaking ").expect("search");
+        assert_eq!(found, metadata.results);
+        assert_eq!(*metadata.queries.lock().expect("lock"), ["breaking"]);
+    }
+
+    #[test]
+    fn blank_search_is_refused_without_asking_metadata() {
+        let (subs, metadata, _) = subs();
+        for query in ["", " \t "] {
+            assert!(
+                matches!(subs.search(query), Err(Error::EmptyQuery)),
+                "{query:?}"
+            );
+        }
+        assert!(metadata.queries.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn search_failure_reaches_the_caller() {
+        let (mut subs, _, _) = subs();
+        subs.metadata.fail = true;
+        assert!(matches!(subs.search("x"), Err(Error::Metadata)));
+    }
+
+    #[test]
+    fn subscribing_stores_the_show_with_every_regular_episode() {
+        let (subs, _, store) = subs();
+        assert!(subs.subscribe(id(1396)).expect("subscribe"));
+        assert_eq!(
+            subs.list().expect("list"),
+            [summary(1396, "Breaking Bad", Some("p1"))]
+        );
+        let (_, episodes) = stored(&store, 1396).expect("stored");
+        let expected = [
+            episode(1, 1, Some("2008-01-20")),
+            episode(1, 2, Some("2008-01-27")),
+            episode(2, 1, None),
+        ]
+        .map(|e| (e, false));
+        assert_eq!(episodes, expected);
+    }
+
+    #[test]
+    fn subscribing_again_keeps_the_first_stored_data() {
+        let (subs, metadata, store) = subs();
+        assert!(subs.subscribe(id(1396)).expect("first"));
+        *metadata.shows.lock().expect("lock") = vec![Show {
+            summary: summary(1396, "Breaking Bad (US)", Some("p2")),
+            episodes: vec![episode(1, 1, Some("2008-01-20"))],
+        }];
+        assert!(!subs.subscribe(id(1396)).expect("second"));
+        assert_eq!(
+            subs.list().expect("list"),
+            [summary(1396, "Breaking Bad", Some("p1"))]
+        );
+        let (_, episodes) = stored(&store, 1396).expect("stored");
+        assert_eq!(episodes.len(), 3);
+    }
+
+    #[test]
+    fn subscribing_to_an_unknown_show_stores_nothing() {
+        let (subs, _, _) = subs();
+        assert!(matches!(subs.subscribe(id(42)), Err(Error::UnknownShow)));
+        assert_eq!(subs.list().expect("list").len(), 0);
+    }
+
+    #[test]
+    fn metadata_failure_stores_nothing() {
+        let (mut subs, _, store) = subs();
+        subs.metadata.fail = true;
+        assert!(matches!(subs.subscribe(id(1396)), Err(Error::Metadata)));
+        assert!(store.rows.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn store_failures_reach_the_caller_2a() {
+        let (mut subs, _, _) = subs();
+        subs.store.fail = true;
+        assert!(matches!(subs.subscribe(id(1396)), Err(Error::Store)));
+        assert!(matches!(subs.list(), Err(Error::Store)));
+    }
 
     fn date(text: &str) -> AirDate {
         AirDate::parse(text).expect("date")
