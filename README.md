@@ -49,7 +49,7 @@ In a compose file, write each `$` in the hash as `$$`, because compose interpola
 
 ## Docker
 
-CI publishes `ghcr.io/jdrouet/entertainarr` for `linux/arm64` on every push to `main`, with the tags `latest` and the commit SHA. The image reads `/config/entertainarr.toml`, listens on port 8080 and keeps the SQLite database in `/data`. `/data` must be a local disk, never the rclone mount (ADR-0004).
+CI publishes `ghcr.io/jdrouet/entertainarr` for `linux/amd64` and `linux/arm64` on every push to `main`, with the tags `latest` and the commit SHA. Both tags point to one multi-arch manifest, so `docker pull` takes the native image. The image reads `/config/entertainarr.toml`, listens on port 8080 and keeps the SQLite database in `/data`. `/data` must be a local disk, never the rclone mount (ADR-0004).
 
 While the package is private, the Pi must log in once before it pulls the image. Create a classic personal access token with only the `read:packages` scope, then run:
 
@@ -97,4 +97,4 @@ The server marks the session cookie `Secure` when `X-Forwarded-Proto` is `https`
 
 `just check` runs formatting, clippy, the API docs build with warnings denied, the Rust tests, the web type check and build, and an end-to-end script against the built binary.
 
-`scripts/docker-smoke.sh IMAGE` checks a built arm64 image, and CI runs it before publishing. `scripts/docker-publish.sh` pushes the tested image and checks the pushed tags.
+`scripts/docker-smoke.sh IMAGE PLATFORM` checks a built image, and CI runs it for amd64 and arm64 before publishing. `scripts/docker-publish.sh` pushes the tested OCI archive and checks each pushed tag for the same digest and both platforms.
