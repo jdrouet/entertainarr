@@ -123,8 +123,8 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
             .collect())
     }
 
-    /// Marks one Episode as Watched. Validation reads a snapshot, so a Show unsubscribed before
-    /// the write keeps one orphan mark; marks outlive the Subscription anyway.
+    /// Marks one Episode as Watched. A Show unsubscribed mid-call keeps the mark, as marks outlive
+    /// the Subscription.
     ///
     /// # Errors
     /// `NotAUser` for the Admin, `UnknownShow`, `UnknownEpisode`, `NotMarkable`, `Clock`, or a
@@ -230,7 +230,7 @@ mod tests {
         }
     }
 
-    /// Show 7, see the module's fixture table: S2E1 is in the Library.
+    /// Show 7 on 2024-06-15: S0E1 is a special, S1E5 and S2E3 have not aired, S2E1 is in the Library.
     fn seeded() -> FakeStore {
         let store = FakeStore::default();
         let episodes = vec![
@@ -365,6 +365,7 @@ mod tests {
         assert_eq!(watched(&views(&rig, &alice())), [(1, 1), (1, 2)]);
         unmark(&rig, &alice(), 7, k(1, 2)).expect("unmark");
         assert_eq!(watched(&views(&rig, &alice())), [(1, 1)]);
+        unmark(&rig, &bob(), 7, k(1, 1)).expect("bob unmarks his own");
         unmark(&rig, &alice(), 7, k(1, 2)).expect("unmark again");
         unmark(&rig, &alice(), 7, k(9, 9)).expect("unmark unknown");
         assert_eq!(watched(&views(&rig, &alice())), [(1, 1)]);
@@ -446,6 +447,10 @@ mod tests {
         ));
         assert!(matches!(
             mark(&rig, &alice(), 7, k(1, 1)),
+            Err(Error::Store)
+        ));
+        assert!(matches!(
+            unmark(&rig, &alice(), 7, k(1, 1)),
             Err(Error::Store)
         ));
 

@@ -145,12 +145,13 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         &self,
         id: TmdbId,
     ) -> Result<Vec<(Episode, EpisodeStatus, Option<Download>)>, Error> {
+        let now = (self.now)();
         let episodes = self
             .store
             .show_episodes(id)
             .await?
             .ok_or(Error::UnknownShow)?;
-        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
+        let today = AirDate::from_unix_secs(now).ok_or(Error::Clock)?;
         // Snapshot before reading the store: a run stores each result before unmarking it.
         let running = self
             .searching
@@ -311,7 +312,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::task::{Context, Waker};
 
     use crate::block_on;
@@ -1082,6 +1083,24 @@ mod tests {
             block_on(downloads.episodes(show_id())),
             Err(Error::Clock)
         ));
+    }
+
+    #[test]
+    fn episodes_read_the_clock_before_the_show() {
+        static CLOCK: AtomicI64 = AtomicI64::new(NOW);
+        let rig = rig();
+        let store = FakeStore {
+            on_read: Some(|| CLOCK.store(i64::MAX, Ordering::SeqCst)),
+            ..rig.store.clone()
+        };
+        let downloads = Downloads::new(
+            store,
+            rig.indexer.clone(),
+            rig.client.clone(),
+            ReleaseRules::default(),
+            || CLOCK.load(Ordering::SeqCst),
+        );
+        block_on(downloads.episodes(show_id())).expect("episodes");
     }
 
     #[test]
