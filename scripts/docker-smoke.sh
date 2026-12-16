@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-image=${1:?usage: docker-smoke.sh IMAGE}
+image=${1:?usage: docker-smoke.sh IMAGE PLATFORM}
+want=${2:?usage: docker-smoke.sh IMAGE PLATFORM}
 name=entertainarr-smoke-$$
 dir=$(mktemp -d)
 started=
@@ -20,7 +21,7 @@ fail() {
 docker create --name "$name-fs" "$image" >/dev/null || fail "docker create failed"
 docker export "$name-fs" >"$dir/fs.tar" || fail "docker export failed"
 tar -tf "$dir/fs.tar" >"$dir/files" || fail "tar listing failed"
-tools=$(grep -E '(^|/)(cargo|rustc|rustup|gcc|cc1|cc|ld|node|npm|aarch64-linux-gnu-gcc)$' "$dir/files" || true)
+tools=$(grep -E '(^|/)(cargo|rustc|rustup|gcc|cc1|cc|ld|node|npm|aarch64-linux-gnu-gcc|x86_64-linux-gnu-gcc)$' "$dir/files" || true)
 [ -z "$tools" ] || fail "toolchain in image: $tools"
 grep -qx 'app/entertainarr' "$dir/files" || fail "missing app/entertainarr"
 grep -qx 'app/web/dist/index.html' "$dir/files" || fail "missing app/web/dist/index.html"
@@ -31,7 +32,7 @@ case $user in
 esac
 
 platform=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image") || fail "inspect platform failed"
-[ "$platform" = linux/arm64 ] || fail "want linux/arm64, got $platform"
+[ "$platform" = "$want" ] || fail "want $want, got $platform"
 
 hash=$(printf '%s' 'correct horse' | timeout 120 docker run --rm -i --name "$name-hash" "$image" hash-password) || fail "hash-password failed or timed out"
 case $hash in
