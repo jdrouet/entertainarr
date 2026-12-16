@@ -48,17 +48,21 @@ jobs:
     permissions:
       contents: read
     # Throwaway registry for the publish dry run.
+    # Docker Hub images come through mirror.gcr.io: anonymous Docker Hub pulls hit its rate limit.
     services:
       registry:
-        image: registry:2
+        image: mirror.gcr.io/library/registry:2
         ports:
           - 5000:5000
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
         with:
+          image: mirror.gcr.io/tonistiigi/binfmt:latest
           platforms: arm64
       - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - run: skopeo --version
       - uses: docker/build-push-action@v7
         with:
