@@ -14,7 +14,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use entertainarr_core::{Auth, SESSION_TTL_SECS, SessionStore};
+use entertainarr_core::{Auth, Principal, SESSION_TTL_SECS, SessionStore, UserStore};
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -34,10 +34,8 @@ struct ErrorBody {
 #[derive(Serialize)]
 struct Me {
     username: String,
+    admin: bool,
 }
-
-#[derive(Clone)]
-struct SignedIn(String);
 
 fn error(status: StatusCode, message: &'static str) -> Response {
     (status, Json(ErrorBody { error: message })).into_response()
@@ -47,8 +45,8 @@ fn internal_error() -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-/// Builds the application router; every route except the public paths needs an Admin session.
-pub fn router<S: SessionStore>(auth: Arc<Auth<S>>, web_dir: &Path) -> Router {
+/// Builds the application router; every route except the public paths needs a session.
+pub fn router<S: SessionStore + UserStore>(auth: Arc<Auth<S>>, web_dir: &Path) -> Router {
     let api = Router::new()
         .route("/sign-in", post(sign_in::<S>))
         .route("/sign-out", post(sign_out::<S>))
@@ -114,7 +112,7 @@ async fn no_store(req: Request, next: Next) -> Response {
     res
 }
 
-async fn require_session<S: SessionStore>(
+async fn require_session<S: SessionStore + UserStore>(
     State(auth): State<Arc<Auth<S>>>,
     mut req: Request,
     next: Next,
@@ -124,12 +122,12 @@ async fn require_session<S: SessionStore>(
         return next.run(req).await;
     }
     let is_api = path == "/api" || path.starts_with("/api/");
-    let admin = match session_token(req.headers()).map(|t| auth.signed_in_admin(t)) {
-        Some(Ok(Some(admin))) => Some(admin.username().to_owned()),
+    let principal = match session_token(req.headers()).map(|t| auth.signed_in(t)) {
+        Some(Ok(principal)) => principal,
         Some(Err(_)) => return internal_error(),
-        Some(Ok(None)) | None => None,
+        None => None,
     };
-    let Some(admin) = admin else {
+    let Some(principal) = principal else {
         return if is_api {
             error(StatusCode::UNAUTHORIZED, "not signed in")
         } else {
@@ -146,12 +144,12 @@ async fn require_session<S: SessionStore>(
             "content type must be application/json",
         );
     }
-    req.extensions_mut().insert(SignedIn(admin));
+    req.extensions_mut().insert(principal);
     next.run(req).await
 }
 
 // ponytail: argon2 verify blocks a tokio worker; use spawn_blocking if sign-in load matters.
-async fn sign_in<S: SessionStore>(
+async fn sign_in<S: SessionStore + UserStore>(
     State(auth): State<Arc<Auth<S>>>,
     headers: HeaderMap,
     Json(credentials): Json<Credentials>,
@@ -163,7 +161,7 @@ async fn sign_in<S: SessionStore>(
     }
 }
 
-async fn sign_out<S: SessionStore>(
+async fn sign_out<S: SessionStore + UserStore>(
     State(auth): State<Arc<Auth<S>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -174,8 +172,11 @@ async fn sign_out<S: SessionStore>(
     }
 }
 
-async fn me(Extension(SignedIn(username)): Extension<SignedIn>) -> Json<Me> {
-    Json(Me { username })
+async fn me(Extension(principal): Extension<Principal>) -> Json<Me> {
+    Json(Me {
+        username: principal.username().to_owned(),
+        admin: principal.is_admin(),
+    })
 }
 
 #[cfg(test)]
@@ -187,7 +188,9 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use axum::body::{Body, to_bytes};
-    use entertainarr_core::{Admin, Error, Session, UserId, Username, hash_password};
+    use entertainarr_core::{
+        Admin, Error, PasswordHash, Session, User, UserId, Username, hash_password,
+    };
     use tower::ServiceExt;
 
     use super::*;
@@ -195,42 +198,85 @@ mod tests {
     const SENTINEL: &str = "SENTINEL-7f3a";
     const JSON: &str = "application/json";
 
-    type Rows = Arc<Mutex<HashMap<Vec<u8>, i64>>>;
+    type Rows = Arc<Mutex<HashMap<Vec<u8>, (i64, Option<UserId>)>>>;
+    type Users = Arc<Mutex<Vec<(User, String)>>>;
 
     #[derive(Clone, Default)]
-    struct Fake(Rows);
+    struct Fake {
+        rows: Rows,
+        users: Users,
+    }
 
     impl SessionStore for Fake {
         fn insert(
             &self,
             token_hash: &[u8],
-            _user: Option<UserId>,
+            user: Option<UserId>,
             expires_at: i64,
         ) -> Result<(), Error> {
-            self.0
+            self.rows
                 .lock()
                 .expect("lock")
-                .insert(token_hash.to_vec(), expires_at);
+                .insert(token_hash.to_vec(), (expires_at, user));
             Ok(())
         }
         fn find(&self, token_hash: &[u8]) -> Result<Option<Session>, Error> {
-            Ok(self
-                .0
-                .lock()
-                .expect("lock")
-                .get(token_hash)
-                .map(|&expires_at| Session {
-                    expires_at,
-                    user: None,
-                }))
+            let rows = self.rows.lock().expect("lock");
+            let Some(&(expires_at, user)) = rows.get(token_hash) else {
+                return Ok(None);
+            };
+            let user = match user {
+                None => None,
+                Some(id) => {
+                    let users = self.users.lock().expect("lock");
+                    match users.iter().find(|(u, _)| u.id == id) {
+                        Some((u, _)) => Some(u.clone()),
+                        None => return Ok(None),
+                    }
+                }
+            };
+            Ok(Some(Session { expires_at, user }))
         }
         fn delete(&self, token_hash: &[u8]) -> Result<(), Error> {
-            self.0.lock().expect("lock").remove(token_hash);
+            self.rows.lock().expect("lock").remove(token_hash);
             Ok(())
         }
         fn delete_expired(&self, now: i64) -> Result<(), Error> {
-            self.0.lock().expect("lock").retain(|_, at| *at > now);
+            self.rows
+                .lock()
+                .expect("lock")
+                .retain(|_, (at, _)| *at > now);
             Ok(())
+        }
+    }
+
+    impl UserStore for Fake {
+        fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, Error> {
+            let mut users = self.users.lock().expect("lock");
+            let id = UserId::new(i64::try_from(users.len()).expect("small") + 1);
+            let user = User {
+                id,
+                username: username.clone(),
+            };
+            users.push((user, hash.as_str().to_owned()));
+            Ok(id)
+        }
+        fn find_user(&self, username: &Username) -> Result<Option<(User, PasswordHash)>, Error> {
+            let users = self.users.lock().expect("lock");
+            let Some((user, hash)) = users
+                .iter()
+                .find(|(u, _)| u.username.key() == username.key())
+            else {
+                return Ok(None);
+            };
+            Ok(Some((user.clone(), PasswordHash::new(hash.clone())?)))
+        }
+        // Listing and removal arrive with their use cases; sign-in never calls them.
+        fn list_users(&self) -> Result<Vec<User>, Error> {
+            Ok(Vec::new())
+        }
+        fn delete_user(&self, _id: UserId) -> Result<bool, Error> {
+            Ok(false)
         }
     }
 
@@ -258,7 +304,11 @@ mod tests {
         let hash = hash_password("correct horse", &[7; 16]).expect("hash");
         let admin = Admin::new(Username::new("admin".into()).expect("username"), hash);
         let store = Fake::default();
-        let rows = Arc::clone(&store.0);
+        let alice = hash_password("alice pw", &[8; 16]).expect("hash");
+        store
+            .insert_user(&Username::new("alice".into()).expect("username"), &alice)
+            .expect("seed alice");
+        let rows = Arc::clone(&store.rows);
         let auth = Auth::new(
             admin,
             store,
@@ -368,7 +418,28 @@ mod tests {
         )
         .await;
         assert_eq!(me.status, StatusCode::OK);
-        assert_eq!(me.body, r#"{"username":"admin"}"#);
+        assert_eq!(me.body, r#"{"username":"admin","admin":true}"#);
+    }
+
+    #[tokio::test]
+    async fn me_tells_admin_from_user() {
+        let fx = fixture();
+        let cookie = sign_in(&fx).await;
+        let me = send(&fx.app, "GET", "/api/me", &[("cookie", &cookie)], "").await;
+        assert_eq!(me.body, r#"{"username":"admin","admin":true}"#);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sign-in",
+            &[("content-type", JSON)],
+            r#"{"username":"  ALICE  ","password":"alice pw"}"#,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let cookie = r.headers[SET_COOKIE].to_str().expect("ascii");
+        let (pair, _) = cookie.split_once(';').expect("attributes");
+        let me = send(&fx.app, "GET", "/api/me", &[("cookie", pair)], "").await;
+        assert_eq!(me.body, r#"{"username":"alice","admin":false}"#);
     }
 
     #[tokio::test]
@@ -399,6 +470,9 @@ mod tests {
         for body in [
             r#"{"username":"admin","password":"wrong"}"#,
             r#"{"username":"eve","password":"correct horse"}"#,
+            r#"{"username":"   ","password":"alice pw"}"#,
+            r#"{"username":"alice","password":"correct horse"}"#,
+            r#"{"username":" admin ","password":"correct horse"}"#,
         ] {
             let r = send(
                 &fx.app,
