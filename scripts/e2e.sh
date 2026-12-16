@@ -181,7 +181,7 @@ show='{"tmdb_id":7,"title":"Stub Show","first_air_year":2020,"poster_url":"https
 # Season 0 (Specials) is in the fixtures and must not come back; season 1 ends with two Episodes not aired yet.
 # Subscribing searches the Wanted Episodes: the stub offers S01E01 only, so S02E01 is not found.
 # searched_at is a live time, so waits compare it as 0.
-settled='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":{"state":"downloading","progress":42}},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":{"state":"not_found","searched_at":0}}]'
+settled='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":{"state":"downloading","progress":42},"watched":false,"next":false},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":{"state":"not_found","searched_at":0},"watched":false,"next":false}]'
 sent='["magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]'
 
 wait_episodes() {
@@ -336,5 +336,54 @@ ENTERTAINARR_CONFIG="$dir/ftp-prowlarr.toml" timeout 10 "${app_env[@]}" "$bin" 2
 grep -qF 'prowlarr: ' "$dir/ftp-prowlarr.log" || fail "ftp prowlarr URL: unexpected stderr: $(cat "$dir/ftp-prowlarr.log")"
 
 if grep -rqF -e 'e2e-prowlarr-key' -e 'e2e-torrent-pw' "$dir"/*.log "$dir"/log.*; then fail "a log echoes the Prowlarr key or the torrent password"; fi
+
+# Watched marks belong to one User and survive a restart; the Admin has none.
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "watched admin sign-in request"
+expect_status 204 "$s" "watched admin sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the watched run"
+for u in bob carol; do
+  s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d "{\"username\":\"$u\",\"password\":\"$u pw\"}") || fail "create $u request"
+  expect_status 201 "$s" "create $u"
+  s=$(req POST /api/sign-in -H "$json" -d "{\"username\":\"$u\",\"password\":\"$u pw\"}") || fail "$u sign-in request"
+  expect_status 204 "$s" "$u sign-in"
+  declare "${u}_cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')"
+done
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "watched subscribe request"
+expect_status 201 "$s" "watched subscribe"
+wait_episodes "watched"
+
+# Fails unless the User's rows read as the given "<watched>/<next>" pairs, in order.
+expect_marks() {
+  local seen
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $2") || fail "$1: episodes request"
+  expect_status 200 "$s" "$1: episodes"
+  seen=$(grep -o '"watched":[a-z]*,"next":[a-z]*' "$dir/b" | sed 's/"watched":\([a-z]*\),"next":\([a-z]*\)/\1\/\2/' | tr '\n' ' ') || fail "$1: no marks in the body"
+  [ "${seen% }" = "$3" ] || fail "$1: unexpected marks: $seen"
+}
+write() {
+  s=$(req "$1" "/api/subscriptions/7/$2" -H "cookie: $3" -H "$json") || fail "$4 request"
+  expect_status "$5" "$s" "$4"
+}
+none='false/true false/false false/false false/false'
+first='true/false false/false false/false false/true'
+
+write PUT episodes/1/1/watched "$bob_cookie" "bob marks S1E1" 204
+[ ! -s "$dir/b" ] || fail "bob marks S1E1: unexpected body: $(cat "$dir/b")"
+expect_marks "bob after marking" "$bob_cookie" "$first"
+expect_marks "carol after bob marks" "$carol_cookie" "$none"
+write PUT episodes/1/2/watched "$bob_cookie" "bob marks a not aired Episode" 409
+stop
+start
+expect_marks "bob after restart" "$bob_cookie" "$first"
+write DELETE episodes/1/1/watched "$bob_cookie" "bob unmarks S1E1" 204
+expect_marks "bob after unmarking" "$bob_cookie" "$none"
+write PUT seasons/1/watched "$bob_cookie" "bob marks Season 1" 204
+expect_marks "bob after marking the season" "$bob_cookie" "$first"
+write DELETE seasons/1/watched "$bob_cookie" "bob unmarks Season 1" 204
+expect_marks "bob after unmarking the season" "$bob_cookie" "$none"
+write PUT episodes/1/1/watched "$cookie" "Admin marks S1E1" 403
+stop
 
 echo "e2e: ok"

@@ -12,12 +12,13 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOK
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    AirDate, Auth, Download, Downloads, Episode, EpisodeStatus, Error, Indexer, Metadata,
-    Principal, SESSION_TTL_SECS, SessionStore, ShowStore, ShowSummary, Subscribed, Subscriptions,
-    TmdbId, TorrentClient, User, UserId, UserStore,
+    AirDate, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer,
+    Metadata, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary,
+    Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore, WatchedStore,
+    Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -93,6 +94,8 @@ struct EpisodeBody {
     air_date: Option<String>,
     status: &'static str,
     download: Option<DownloadBody>,
+    watched: bool,
+    next: bool,
 }
 
 #[derive(Serialize)]
@@ -117,8 +120,15 @@ impl From<Download> for DownloadBody {
     }
 }
 
-impl From<&(Episode, EpisodeStatus, Option<Download>)> for EpisodeBody {
-    fn from((episode, status, download): &(Episode, EpisodeStatus, Option<Download>)) -> Self {
+impl From<&EpisodeView> for EpisodeBody {
+    fn from(view: &EpisodeView) -> Self {
+        let EpisodeView {
+            episode,
+            status,
+            download,
+            watched,
+            next,
+        } = view;
         Self {
             season: episode.season.get(),
             number: episode.number.get(),
@@ -130,6 +140,8 @@ impl From<&(Episode, EpisodeStatus, Option<Download>)> for EpisodeBody {
                 EpisodeStatus::NotAired => "not_aired",
             },
             download: download.clone().map(DownloadBody::from),
+            watched: *watched,
+            next: *next,
         }
     }
 }
@@ -144,13 +156,15 @@ fn internal_error() -> Response {
 
 fn user_error(e: &Error) -> Response {
     match e {
-        Error::Forbidden => error(StatusCode::FORBIDDEN, &e.to_string()),
+        Error::Forbidden | Error::NotAUser => error(StatusCode::FORBIDDEN, &e.to_string()),
         Error::EmptyUsername | Error::EmptyPassword => {
             error(StatusCode::BAD_REQUEST, &e.to_string())
         }
-        Error::UsernameTaken => error(StatusCode::CONFLICT, &e.to_string()),
+        Error::UsernameTaken | Error::NotMarkable => error(StatusCode::CONFLICT, &e.to_string()),
         Error::EmptyQuery => error(StatusCode::BAD_REQUEST, &e.to_string()),
-        Error::UnknownUser | Error::UnknownShow => error(StatusCode::NOT_FOUND, &e.to_string()),
+        Error::UnknownUser | Error::UnknownShow | Error::UnknownEpisode => {
+            error(StatusCode::NOT_FOUND, &e.to_string())
+        }
         Error::Metadata => error(StatusCode::BAD_GATEWAY, &e.to_string()),
         _ => internal_error(),
     }
@@ -161,12 +175,14 @@ pub fn router<
     S: SessionStore + UserStore,
     M: Metadata,
     T: ShowStore,
+    W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
 >(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
     downloads: Arc<Downloads<T, I, C>>,
+    watching: Arc<Watching<T, W, I, C>>,
     web_dir: &Path,
 ) -> Router {
     let api = Router::new()
@@ -186,7 +202,15 @@ pub fn router<
         )
         .route(
             "/subscriptions/{tmdb_id}/episodes",
-            get(list_episodes::<T, I, C>),
+            get(list_episodes::<T, W, I, C>),
+        )
+        .route(
+            "/subscriptions/{tmdb_id}/episodes/{season}/{number}/watched",
+            put(mark_episode::<T, W, I, C>).delete(unmark_episode::<T, W, I, C>),
+        )
+        .route(
+            "/subscriptions/{tmdb_id}/seasons/{season}/watched",
+            put(mark_season::<T, W, I, C>).delete(unmark_season::<T, W, I, C>),
         )
         .route(
             "/subscriptions/{tmdb_id}/search",
@@ -194,7 +218,8 @@ pub fn router<
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
-        .layer(Extension(downloads));
+        .layer(Extension(downloads))
+        .layer(Extension(watching));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
@@ -430,20 +455,86 @@ async fn unsubscribe<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
     }
 }
 
-async fn list_episodes<T: ShowStore, I: Indexer, C: TorrentClient>(
-    Extension(downloads): Extension<Arc<Downloads<T, I, C>>>,
+async fn list_episodes<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
     UrlPath(tmdb_id): UrlPath<u32>,
 ) -> Response {
     let id = match show_id(tmdb_id) {
         Ok(id) => id,
         Err(res) => return res,
     };
-    match downloads.episodes(id).await {
+    match watching.episodes(&principal, id).await {
         Ok(episodes) => {
             Json(episodes.iter().map(EpisodeBody::from).collect::<Vec<_>>()).into_response()
         }
         Err(e) => user_error(&e),
     }
+}
+
+fn no_content(result: Result<(), Error>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn mark_episode<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath((tmdb_id, season, number)): UrlPath<(u32, u16, u16)>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let (season, number) = (SeasonNumber::new(season), EpisodeNumber::new(number));
+    no_content(watching.mark(&principal, id, season, number).await)
+}
+
+async fn unmark_episode<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath((tmdb_id, season, number)): UrlPath<(u32, u16, u16)>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let (season, number) = (SeasonNumber::new(season), EpisodeNumber::new(number));
+    no_content(watching.unmark(&principal, id, season, number).await)
+}
+
+async fn mark_season<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath((tmdb_id, season)): UrlPath<(u32, u16)>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    no_content(
+        watching
+            .mark_season(&principal, id, SeasonNumber::new(season))
+            .await,
+    )
+}
+
+async fn unmark_season<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath((tmdb_id, season)): UrlPath<(u32, u16)>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    no_content(
+        watching
+            .unmark_season(&principal, id, SeasonNumber::new(season))
+            .await,
+    )
 }
 
 #[expect(
@@ -479,7 +570,7 @@ async fn search_now<T: ShowStore, I: Indexer, C: TorrentClient>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::Mutex;
@@ -487,9 +578,9 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        AddError, Admin, DownloadLink, DownloadedFile, EpisodeNumber, EpisodeQuery, InfoHash,
-        LastSearch, PasswordHash, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session,
-        Show, Torrent, User, UserId, Username, hash_password,
+        AddError, Admin, DownloadLink, DownloadedFile, Episode, EpisodeQuery, InfoHash, LastSearch,
+        PasswordHash, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, Torrent,
+        User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -727,6 +818,56 @@ mod tests {
         }
     }
 
+    type Marks = Arc<Mutex<BTreeSet<(i64, u32, SeasonNumber, EpisodeNumber)>>>;
+
+    #[derive(Clone, Default)]
+    struct FakeWatched {
+        marks: Marks,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl WatchedStore for FakeWatched {
+        async fn watched(
+            &self,
+            user: UserId,
+            show: TmdbId,
+        ) -> Result<Vec<(SeasonNumber, EpisodeNumber)>, Error> {
+            let marks = self.marks.lock().expect("lock");
+            Ok(marks
+                .iter()
+                .filter(|(u, s, ..)| (*u, *s) == (user.get(), show.get()))
+                .map(|(_, _, season, number)| (*season, *number))
+                .collect())
+        }
+        async fn mark_watched(
+            &self,
+            user: UserId,
+            show: TmdbId,
+            episodes: &[(SeasonNumber, EpisodeNumber)],
+        ) -> Result<(), Error> {
+            let mut marks = self.marks.lock().expect("lock");
+            for (season, number) in episodes {
+                marks.insert((user.get(), show.get(), *season, *number));
+            }
+            Ok(())
+        }
+        async fn unmark_watched(
+            &self,
+            user: UserId,
+            show: TmdbId,
+            episodes: &[(SeasonNumber, EpisodeNumber)],
+        ) -> Result<(), Error> {
+            let mut marks = self.marks.lock().expect("lock");
+            for (season, number) in episodes {
+                marks.remove(&(user.get(), show.get(), *season, *number));
+            }
+            Ok(())
+        }
+    }
+
     struct FakeMetadata {
         shows: Vec<Show>,
         down: Arc<AtomicBool>,
@@ -915,8 +1056,20 @@ mod tests {
             || 1_000_000,
         ));
         let subscriptions = Subscriptions::new(metadata, shows.clone(), Arc::clone(&downloads));
+        let watching = Watching::new(
+            shows.clone(),
+            FakeWatched::default(),
+            Arc::clone(&downloads),
+            || 1_000_000,
+        );
         Fixture {
-            app: router(Arc::new(auth), Arc::new(subscriptions), downloads, &web_dir),
+            app: router(
+                Arc::new(auth),
+                Arc::new(subscriptions),
+                downloads,
+                Arc::new(watching),
+                &web_dir,
+            ),
             rows,
             shows,
             metadata_down,
@@ -1110,6 +1263,8 @@ mod tests {
             "/api/subscriptions/1",
             "/api/subscriptions/1/episodes",
             "/api/subscriptions/1/search",
+            "/api/subscriptions/1/episodes/1/1/watched",
+            "/api/subscriptions/1/seasons/1/watched",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -1583,10 +1738,10 @@ mod tests {
         assert_eq!(
             r.body,
             concat!(
-                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"library","download":null},"#,
-                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"}},"#,
-                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null},"#,
-                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null}]"#,
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"library","download":null,"watched":false,"next":true},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"},"watched":false,"next":false},"#,
+                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null,"watched":false,"next":false},"#,
+                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false}]"#,
             )
         );
 
@@ -1665,10 +1820,10 @@ mod tests {
         assert_eq!(
             episodes_body(&fx, &headers, 1).await,
             concat!(
-                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"wanted","download":{"state":"searching"}},"#,
-                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"}},"#,
-                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null},"#,
-                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null}]"#,
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"wanted","download":{"state":"searching"},"watched":false,"next":true},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"},"watched":false,"next":false},"#,
+                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null,"watched":false,"next":false},"#,
+                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false}]"#,
             )
         );
     }
@@ -1701,10 +1856,10 @@ mod tests {
         assert_eq!(
             episodes_body(&fx, &headers, 1).await,
             concat!(
-                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"wanted","download":{"state":"searching"}},"#,
-                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"}},"#,
-                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null},"#,
-                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null}]"#,
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"wanted","download":{"state":"searching"},"watched":false,"next":true},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"},"watched":false,"next":false},"#,
+                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null,"watched":false,"next":false},"#,
+                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false}]"#,
             )
         );
     }
@@ -1751,11 +1906,11 @@ mod tests {
         assert_eq!(
             episodes_body(&fx, &headers, 4).await,
             concat!(
-                r#"[{"season":1,"number":1,"title":"One","air_date":"1970-01-01","status":"wanted","download":{"state":"downloading","progress":42}},"#,
-                r#"{"season":1,"number":2,"title":"Two","air_date":"1970-01-01","status":"wanted","download":{"state":"downloading","progress":null}},"#,
-                r#"{"season":1,"number":3,"title":"Three","air_date":"1970-01-01","status":"wanted","download":{"state":"not_found","searched_at":5}},"#,
-                r#"{"season":1,"number":4,"title":"Four","air_date":"1970-01-01","status":"wanted","download":{"state":"failed","searched_at":5}},"#,
-                r#"{"season":1,"number":5,"title":"Five","air_date":"1970-02-01","status":"not_aired","download":null}]"#,
+                r#"[{"season":1,"number":1,"title":"One","air_date":"1970-01-01","status":"wanted","download":{"state":"downloading","progress":42},"watched":false,"next":true},"#,
+                r#"{"season":1,"number":2,"title":"Two","air_date":"1970-01-01","status":"wanted","download":{"state":"downloading","progress":null},"watched":false,"next":false},"#,
+                r#"{"season":1,"number":3,"title":"Three","air_date":"1970-01-01","status":"wanted","download":{"state":"not_found","searched_at":5},"watched":false,"next":false},"#,
+                r#"{"season":1,"number":4,"title":"Four","air_date":"1970-01-01","status":"wanted","download":{"state":"failed","searched_at":5},"watched":false,"next":false},"#,
+                r#"{"season":1,"number":5,"title":"Five","air_date":"1970-02-01","status":"not_aired","download":null,"watched":false,"next":false}]"#,
             )
         );
     }
@@ -1782,8 +1937,265 @@ mod tests {
         assert_eq!(
             first,
             format!(
-                r#"[{{"season":1,"number":1,"title":"One","air_date":"1970-01-01","status":"wanted","download":{{"state":"import_failed","error":"{error}"}}"#
+                r#"[{{"season":1,"number":1,"title":"One","air_date":"1970-01-01","status":"wanted","download":{{"state":"import_failed","error":"{error}"}},"watched":false,"next":true"#
             )
+        );
+    }
+
+    /// `"<watched>/<next>"` of each row of an Episode list body.
+    fn marks(body: &str) -> Vec<String> {
+        body.split(r#""watched":"#)
+            .skip(1)
+            .map(|row| {
+                let (watched, rest) = row.split_once(r#","next":"#).expect("next");
+                let (next, _) = rest.split_once('}').expect("end");
+                format!("{watched}/{next}")
+            })
+            .collect()
+    }
+
+    async fn marks_of(fx: &Fixture, headers: &[(&str, &str)], id: u32) -> Vec<String> {
+        marks(&episodes_body(fx, headers, id).await)
+    }
+
+    async fn put_or_delete(
+        fx: &Fixture,
+        method: &str,
+        headers: &[(&str, &str)],
+        path: &str,
+    ) -> Reply {
+        send(
+            &fx.app,
+            method,
+            &format!("/api/subscriptions/{path}"),
+            headers,
+            "",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_user_marks_and_undoes_an_episode() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_show(&fx, 3);
+        let r = put_or_delete(&fx, "PUT", &headers, "4/episodes/1/2/watched").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(
+            marks_of(&fx, &headers, 4).await,
+            [
+                "false/false",
+                "true/false",
+                "false/true",
+                "false/false",
+                "false/false"
+            ]
+        );
+        let r = put_or_delete(&fx, "DELETE", &headers, "4/episodes/1/2/watched").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(
+            marks_of(&fx, &headers, 4).await,
+            [
+                "false/true",
+                "false/false",
+                "false/false",
+                "false/false",
+                "false/false"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn another_user_does_not_see_the_marks() {
+        let fx = fixture().await;
+        let admin = sign_in(&fx).await;
+        let body = r#"{"username":"bob","password":"bob pw"}"#;
+        let r = send(&fx.app, "POST", "/api/users", &json_headers(&admin), body).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let alice = sign_in_with(&fx, ALICE).await;
+        let alice = json_headers(&alice);
+        let bob = sign_in_with(&fx, body).await;
+        let bob = json_headers(&bob);
+        seed_show(&fx, 3);
+        let r = put_or_delete(&fx, "PUT", &alice, "4/episodes/1/2/watched").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            marks_of(&fx, &bob, 4).await,
+            [
+                "false/true",
+                "false/false",
+                "false/false",
+                "false/false",
+                "false/false"
+            ]
+        );
+        let r = put_or_delete(&fx, "PUT", &bob, "4/episodes/1/3/watched").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            marks_of(&fx, &bob, 4).await,
+            [
+                "false/false",
+                "false/false",
+                "true/false",
+                "false/true",
+                "false/false"
+            ]
+        );
+        assert_eq!(
+            marks_of(&fx, &alice, 4).await,
+            [
+                "false/false",
+                "true/false",
+                "false/true",
+                "false/false",
+                "false/false"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_marks_and_unmarks_a_season() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_show(&fx, 0);
+        fx.shows.mark_in_library(1, 2, 1);
+        let r = put_or_delete(&fx, "PUT", &headers, "1/seasons/1/watched").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(
+            marks_of(&fx, &headers, 1).await,
+            ["true/false", "true/false", "false/false", "false/true"]
+        );
+        let r = put_or_delete(&fx, "DELETE", &headers, "1/seasons/1/watched").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(
+            marks_of(&fx, &headers, 1).await,
+            ["false/true", "false/false", "false/false", "false/false"]
+        );
+        let r = put_or_delete(&fx, "PUT", &headers, "1/seasons/2/watched").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            marks_of(&fx, &headers, 1).await,
+            ["false/false", "false/false", "false/false", "true/false"]
+        );
+        let r = put_or_delete(&fx, "DELETE", &headers, "1/seasons/2/watched").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            marks_of(&fx, &headers, 1).await,
+            ["false/true", "false/false", "false/false", "false/false"]
+        );
+    }
+
+    #[tokio::test]
+    async fn watched_writes_map_errors_to_statuses() {
+        use StatusCode as S;
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_show(&fx, 3);
+        let not_aired = r#"{"error":"Episode has not aired"}"#;
+        let no_episode = r#"{"error":"unknown Episode"}"#;
+        let no_show = r#"{"error":"unknown Show"}"#;
+        for (method, path, status, body) in [
+            (
+                "PUT",
+                "4/episodes/1/5/watched",
+                S::CONFLICT,
+                Some(not_aired),
+            ),
+            (
+                "PUT",
+                "4/episodes/9/9/watched",
+                S::NOT_FOUND,
+                Some(no_episode),
+            ),
+            (
+                "PUT",
+                "99/episodes/1/1/watched",
+                S::NOT_FOUND,
+                Some(no_show),
+            ),
+            ("PUT", "0/episodes/1/1/watched", S::NOT_FOUND, Some(no_show)),
+            (
+                "DELETE",
+                "99/episodes/1/1/watched",
+                S::NOT_FOUND,
+                Some(no_show),
+            ),
+            ("PUT", "99/seasons/1/watched", S::NOT_FOUND, Some(no_show)),
+            (
+                "DELETE",
+                "99/seasons/1/watched",
+                S::NOT_FOUND,
+                Some(no_show),
+            ),
+            ("DELETE", "0/seasons/1/watched", S::NOT_FOUND, Some(no_show)),
+            ("PUT", "4/episodes/x/1/watched", S::BAD_REQUEST, None),
+            ("PUT", "4/seasons/x/watched", S::BAD_REQUEST, None),
+            ("DELETE", "4/episodes/9/9/watched", S::NO_CONTENT, Some("")),
+            ("DELETE", "4/seasons/9/watched", S::NO_CONTENT, Some("")),
+            ("PUT", "4/seasons/9/watched", S::NO_CONTENT, Some("")),
+        ] {
+            let r = put_or_delete(&fx, method, &headers, path).await;
+            assert_eq!(r.status, status, "{method} {path}");
+            if let Some(body) = body {
+                assert_eq!(r.body, body, "{method} {path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_admin_cannot_write_watched_marks_and_writes_need_json() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let admin = sign_in(&fx).await;
+        let admin = json_headers(&admin);
+        seed_show(&fx, 3);
+        let not_a_user = r#"{"error":"only a User has Watched marks"}"#;
+        for (method, path) in [
+            ("PUT", "4/episodes/1/1/watched"),
+            ("DELETE", "4/episodes/1/1/watched"),
+            ("PUT", "4/seasons/1/watched"),
+            ("DELETE", "4/seasons/1/watched"),
+        ] {
+            let r = put_or_delete(&fx, method, &admin, path).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "admin {method} {path}");
+            assert_eq!(r.body, not_a_user, "admin {method} {path}");
+            let plain = [("cookie", cookie.as_str())];
+            let r = put_or_delete(&fx, method, &plain, path).await;
+            assert_eq!(
+                r.status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(marks_of(&fx, &admin, 4).await, ["false/false"; 5]);
+        assert_eq!(
+            marks_of(&fx, &headers, 4).await,
+            [
+                "false/true",
+                "false/false",
+                "false/false",
+                "false/false",
+                "false/false"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_library_episode_without_an_air_date_is_markable() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_show(&fx, 0);
+        fx.shows.mark_in_library(1, 2, 1);
+        let r = put_or_delete(&fx, "PUT", &headers, "1/episodes/2/1/watched").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(
+            marks_of(&fx, &headers, 1).await,
+            ["false/false", "false/false", "false/false", "true/false"]
         );
     }
 
