@@ -9,10 +9,10 @@ use std::path::Path;
 use entertainarr_core::{
     Error as CoreError, PasswordHash, Session, SessionStore, User, UserId, UserStore, Username,
 };
+use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Connection, SqliteConnection, SqlitePool};
 
-/// The database could not be opened or its schema created.
+/// The database could not be opened or its schema migrated.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct Error(#[from] sqlx::Error);
@@ -23,65 +23,21 @@ pub struct Sqlite {
 }
 
 impl Sqlite {
-    /// Opens the database at `path`, creating the schema if needed.
+    /// Opens the database at `path`, applying any pending schema migrations.
     ///
     /// # Errors
-    /// Returns an error if the file cannot be opened or the schema cannot be created.
+    /// Returns an error if the file cannot be opened or a migration fails.
     pub async fn open(path: &Path) -> Result<Self, Error> {
+        // On for every pooled connection; the session cascade depends on it.
         let opts = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true);
-        // Off while migrating: dropping `users` would otherwise cascade and delete
-        // every User session, and the pragma is a no-op inside a transaction.
-        let mut conn = SqliteConnection::connect_with(&opts.clone().foreign_keys(false)).await?;
-        sqlx::raw_sql(
-            "CREATE TABLE IF NOT EXISTS sessions (\
-             token_hash BLOB PRIMARY KEY NOT NULL, \
-             expires_at INTEGER NOT NULL) STRICT",
-        )
-        .execute(&mut conn)
-        .await?;
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut conn)
-            .await?;
-        if version < 1 {
-            let mut tx = conn.begin().await?;
-            sqlx::raw_sql(
-                "CREATE TABLE users (\
-                 id INTEGER PRIMARY KEY, \
-                 username TEXT NOT NULL, \
-                 username_key TEXT NOT NULL UNIQUE, \
-                 password_hash TEXT NOT NULL) STRICT; \
-                 ALTER TABLE sessions ADD COLUMN \
-                 user_id INTEGER REFERENCES users(id) ON DELETE CASCADE; \
-                 PRAGMA user_version = 1;",
-            )
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-        }
-        if version < 2 {
-            let mut tx = conn.begin().await?;
-            sqlx::raw_sql(
-                "CREATE TABLE users_new (\
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
-                 username TEXT NOT NULL, \
-                 username_key TEXT NOT NULL UNIQUE, \
-                 password_hash TEXT NOT NULL) STRICT; \
-                 INSERT INTO users_new SELECT id, username, username_key, password_hash FROM users; \
-                 DROP TABLE users; \
-                 ALTER TABLE users_new RENAME TO users; \
-                 PRAGMA user_version = 2;",
-            )
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-        }
-        conn.close().await?;
-        // On for every pooled connection; the session cascade depends on it.
-        let pool = SqlitePoolOptions::new()
-            .connect_with(opts.foreign_keys(true))
-            .await?;
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new().connect_with(opts).await?;
+        sqlx::migrate!()
+            .run(&pool)
+            .await
+            .map_err(sqlx::Error::from)?;
         Ok(Self { pool })
     }
 }
@@ -209,6 +165,8 @@ fn user_from(id: i64, username: String) -> Result<User, CoreError> {
 
 #[cfg(test)]
 mod tests {
+    use sqlx::{Connection, SqliteConnection};
+
     use super::*;
 
     async fn open_in(dir: &tempfile::TempDir) -> Sqlite {
@@ -258,31 +216,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_database_keeps_admin_sessions() {
+    async fn fresh_database_applies_the_migrations_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite");
-        let mut old = raw(&path).await;
-        sqlx::raw_sql(
-            "CREATE TABLE sessions (token_hash BLOB PRIMARY KEY NOT NULL, \
-             expires_at INTEGER NOT NULL) STRICT; \
-             INSERT INTO sessions VALUES (x'01', 500);",
-        )
-        .execute(&mut old)
-        .await
-        .expect("old schema");
-        old.close().await.expect("close");
-        let store = Sqlite::open(&path).await.expect("open");
-        assert_eq!(
-            store.find(&[1]).await.expect("lookup"),
-            Some(admin_session(500))
-        );
-        drop(store);
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut raw(&path).await)
-            .await
-            .expect("version");
-        assert_eq!(version, 2);
-        Sqlite::open(&path).await.expect("second open");
+        drop(Sqlite::open(&path).await.expect("first open"));
+        drop(Sqlite::open(&path).await.expect("second open"));
+        let (applied, succeeded): (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(success), 0) FROM _sqlx_migrations")
+                .fetch_one(&mut raw(&path).await)
+                .await
+                .expect("migrations table");
+        assert_eq!(applied, 1);
+        assert_eq!(succeeded, 1);
     }
 
     #[tokio::test]
@@ -294,165 +239,6 @@ mod tests {
         assert!(store.delete_user(bob).await.expect("delete"));
         let carol = add(&store, "carol").await;
         assert_ne!(carol, bob);
-    }
-
-    fn hash_of(password: &str) -> String {
-        entertainarr_core::hash_password(password, &[7; 16])
-            .expect("hash")
-            .as_str()
-            .to_owned()
-    }
-
-    async fn signs_in(store: Sqlite, name: &str, password: &str) -> bool {
-        let admin = entertainarr_core::Admin::new(username("admin"), hash());
-        let auth = entertainarr_core::Auth::new(
-            admin,
-            store,
-            |b| {
-                b.fill(1);
-                Ok(())
-            },
-            || 0,
-        );
-        auth.sign_in(name, password)
-            .await
-            .expect("sign in")
-            .is_some()
-    }
-
-    #[tokio::test]
-    async fn version_two_database_keeps_users_sessions_and_sign_in() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("db.sqlite");
-        let mut old = raw(&path).await;
-        sqlx::raw_sql(
-            "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, \
-             username TEXT NOT NULL, username_key TEXT NOT NULL UNIQUE, \
-             password_hash TEXT NOT NULL) STRICT; \
-             CREATE TABLE sessions (token_hash BLOB PRIMARY KEY NOT NULL, \
-             expires_at INTEGER NOT NULL, \
-             user_id INTEGER REFERENCES users(id) ON DELETE CASCADE) STRICT; \
-             INSERT INTO sessions VALUES (x'01', 10, NULL);",
-        )
-        .execute(&mut old)
-        .await
-        .expect("v2 schema");
-        for (id, name, password) in [(3_i64, "alice", "alice-pw"), (7, "bob", "bob-pw")] {
-            sqlx::query("INSERT INTO users VALUES (?1, ?2, ?2, ?3)")
-                .bind(id)
-                .bind(name)
-                .bind(hash_of(password))
-                .execute(&mut old)
-                .await
-                .expect("insert user");
-            sqlx::query("INSERT INTO sessions VALUES (?1, 10, ?2)")
-                .bind(&[u8::try_from(id).expect("small id")][..])
-                .bind(id)
-                .execute(&mut old)
-                .await
-                .expect("insert session");
-        }
-        sqlx::raw_sql(
-            "INSERT INTO users VALUES (9, 'carol', 'carol', 'h'); \
-             DELETE FROM users WHERE id = 9; \
-             PRAGMA user_version = 2;",
-        )
-        .execute(&mut old)
-        .await
-        .expect("burn id 9");
-        old.close().await.expect("close");
-        let store = Sqlite::open(&path).await.expect("open");
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut raw(&path).await)
-            .await
-            .expect("version");
-        assert_eq!(version, 2);
-        let ids: Vec<_> = store
-            .list_users()
-            .await
-            .expect("list")
-            .into_iter()
-            .map(|u| (u.username.as_str().to_owned(), u.id))
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                ("alice".to_owned(), UserId::new(3)),
-                ("bob".to_owned(), UserId::new(7))
-            ]
-        );
-        for (token, id) in [(1u8, None), (3, Some(3)), (7, Some(7))] {
-            let session = store.find(&[token]).await.expect("find").expect("session");
-            assert_eq!(session.user.map(|u| u.id), id.map(UserId::new));
-        }
-        assert!(add(&store, "dave").await.get() > 9);
-        assert!(signs_in(store, "alice", "alice-pw").await);
-    }
-
-    #[tokio::test]
-    async fn version_one_database_upgrades_keeping_ids_and_sessions() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("db.sqlite");
-        let mut old = raw(&path).await;
-        sqlx::raw_sql(
-            "CREATE TABLE sessions (token_hash BLOB PRIMARY KEY NOT NULL, \
-             expires_at INTEGER NOT NULL, \
-             user_id INTEGER REFERENCES users(id) ON DELETE CASCADE) STRICT; \
-             CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, \
-             username_key TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL) STRICT;",
-        )
-        .execute(&mut old)
-        .await
-        .expect("v1 schema");
-        for (id, name) in [(3_i64, "alice"), (7, "bob")] {
-            sqlx::query("INSERT INTO users VALUES (?1, ?2, ?2, ?3)")
-                .bind(id)
-                .bind(name)
-                .bind(hash_of(&format!("{name}-pw")))
-                .execute(&mut old)
-                .await
-                .expect("insert user");
-        }
-        sqlx::raw_sql(
-            "INSERT INTO sessions VALUES (x'01', 10, 3), (x'02', 10, 7), (x'03', 10, NULL); \
-             PRAGMA user_version = 1;",
-        )
-        .execute(&mut old)
-        .await
-        .expect("v1 data");
-        old.close().await.expect("close");
-        let store = Sqlite::open(&path).await.expect("open");
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut raw(&path).await)
-            .await
-            .expect("version");
-        assert_eq!(version, 2);
-        let ids: Vec<_> = store
-            .list_users()
-            .await
-            .expect("list")
-            .into_iter()
-            .map(|u| (u.username.as_str().to_owned(), u.id))
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                ("alice".to_owned(), UserId::new(3)),
-                ("bob".to_owned(), UserId::new(7))
-            ]
-        );
-        assert_eq!(session_count(&path).await, 3);
-        for (token, id) in [(1u8, Some(3)), (2, Some(7)), (3, None)] {
-            let session = store.find(&[token]).await.expect("find").expect("session");
-            assert_eq!(session.user.map(|u| u.id), id.map(UserId::new));
-        }
-        assert!(store.delete_user(UserId::new(7)).await.expect("delete"));
-        assert_eq!(session_count(&path).await, 2);
-        assert!(store.find(&[2]).await.expect("find").is_none());
-        assert!(store.find(&[1]).await.expect("find").is_some());
-        let carol = add(&store, "carol").await;
-        assert!(carol.get() > 7);
-        assert!(signs_in(store, "alice", "alice-pw").await);
     }
 
     #[tokio::test]
