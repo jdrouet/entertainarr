@@ -37,6 +37,9 @@ pub enum Error {
     /// Another User or the Admin already has this username, ignoring case.
     #[error("username already taken")]
     UsernameTaken,
+    /// No User has this id.
+    #[error("unknown user")]
+    UnknownUser,
     /// The caller is not the Admin.
     #[error("only the Admin may manage Users")]
     Forbidden,
@@ -383,6 +386,19 @@ impl<S: SessionStore + UserStore> Auth<S> {
         self.store.list_users()
     }
 
+    /// Removes a User; their sessions stop working at once.
+    ///
+    /// # Errors
+    /// `Forbidden` unless `by` is the Admin, `UnknownUser`, or a store error.
+    pub fn remove_user(&self, by: &Principal, id: UserId) -> Result<(), Error> {
+        by.authorize_user_management()?;
+        if self.store.delete_user(id)? {
+            Ok(())
+        } else {
+            Err(Error::UnknownUser)
+        }
+    }
+
     /// # Errors
     /// Returns an error if the session store fails.
     pub fn sign_out(&self, token: &str) -> Result<(), Error> {
@@ -481,7 +497,7 @@ mod tests {
     impl UserStore for Fake {
         fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, Error> {
             let mut users = self.users.lock().expect("lock");
-            let id = UserId::new(i64::try_from(users.len()).expect("small") + 1);
+            let id = UserId::new(users.last().map_or(1, |(u, _)| u.id.get() + 1));
             let user = User {
                 id,
                 username: username.clone(),
@@ -504,9 +520,11 @@ mod tests {
             let users = self.users.lock().expect("lock");
             Ok(users.iter().map(|(u, _)| u.clone()).collect())
         }
-        // Removal arrives with its use case.
-        fn delete_user(&self, _id: UserId) -> Result<bool, Error> {
-            Ok(false)
+        fn delete_user(&self, id: UserId) -> Result<bool, Error> {
+            let mut users = self.users.lock().expect("lock");
+            let before = users.len();
+            users.retain(|(u, _)| u.id != id);
+            Ok(users.len() < before)
         }
     }
 
@@ -849,6 +867,39 @@ mod tests {
         ));
         assert!(matches!(auth.list_users(&by), Err(Error::Forbidden)));
         assert_eq!(store.users.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn removing_user_ends_sessions_and_sign_in() {
+        let (auth, store) = auth();
+        let (alice, _) = add_alice(&store);
+        let token = auth
+            .sign_in("alice", "alice pw")
+            .expect("sign in")
+            .expect("a session");
+        auth.remove_user(&by_admin(), alice.id).expect("remove");
+        assert_eq!(auth.signed_in(&token).expect("lookup"), None);
+        assert_eq!(auth.sign_in("alice", "alice pw").expect("sign in"), None);
+    }
+
+    #[test]
+    fn user_cannot_remove_users() {
+        let (auth, store) = auth();
+        let (alice, _) = add_alice(&store);
+        let err = auth.remove_user(&Principal::User(alice.clone()), alice.id);
+        assert!(matches!(err, Err(Error::Forbidden)));
+        assert!(
+            auth.sign_in("alice", "alice pw")
+                .expect("sign in")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn removing_unknown_user_is_error() {
+        let (auth, _) = auth();
+        let err = auth.remove_user(&by_admin(), UserId::new(42));
+        assert!(matches!(err, Err(Error::UnknownUser)));
     }
 
     #[test]

@@ -7,14 +7,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
-use entertainarr_core::{Auth, Error, Principal, SESSION_TTL_SECS, SessionStore, User, UserStore};
+use entertainarr_core::{
+    Auth, Error, Principal, SESSION_TTL_SECS, SessionStore, User, UserId, UserStore,
+};
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -67,6 +69,7 @@ fn user_error(e: &Error) -> Response {
             error(StatusCode::BAD_REQUEST, &e.to_string())
         }
         Error::UsernameTaken => error(StatusCode::CONFLICT, &e.to_string()),
+        Error::UnknownUser => error(StatusCode::NOT_FOUND, &e.to_string()),
         _ => internal_error(),
     }
 }
@@ -78,6 +81,7 @@ pub fn router<S: SessionStore + UserStore>(auth: Arc<Auth<S>>, web_dir: &Path) -
         .route("/sign-out", post(sign_out::<S>))
         .route("/me", get(me))
         .route("/users", get(list_users::<S>).post(create_user::<S>))
+        .route("/users/{id}", delete(remove_user::<S>))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") });
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
@@ -231,6 +235,17 @@ async fn create_user<S: SessionStore + UserStore>(
     }
 }
 
+async fn remove_user<S: SessionStore + UserStore>(
+    State(auth): State<Arc<Auth<S>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(id): UrlPath<i64>,
+) -> Response {
+    match auth.remove_user(&principal, UserId::new(id)) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -305,7 +320,7 @@ mod tests {
     impl UserStore for Fake {
         fn insert_user(&self, username: &Username, hash: &PasswordHash) -> Result<UserId, Error> {
             let mut users = self.users.lock().expect("lock");
-            let id = UserId::new(i64::try_from(users.len()).expect("small") + 1);
+            let id = UserId::new(users.last().map_or(1, |(u, _)| u.id.get() + 1));
             let user = User {
                 id,
                 username: username.clone(),
@@ -327,9 +342,11 @@ mod tests {
             let users = self.users.lock().expect("lock");
             Ok(users.iter().map(|(u, _)| u.clone()).collect())
         }
-        // Removal arrives with its use case.
-        fn delete_user(&self, _id: UserId) -> Result<bool, Error> {
-            Ok(false)
+        fn delete_user(&self, id: UserId) -> Result<bool, Error> {
+            let mut users = self.users.lock().expect("lock");
+            let before = users.len();
+            users.retain(|(u, _)| u.id != id);
+            Ok(users.len() < before)
         }
     }
 
@@ -841,6 +858,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removed_user_is_signed_out_immediately() {
+        let fx = fixture();
+        let admin = sign_in(&fx).await;
+        let alice = sign_in_with(&fx, ALICE).await;
+        let me = |cookie: &str| {
+            let app = fx.app.clone();
+            let cookie = cookie.to_owned();
+            async move { send(&app, "GET", "/api/me", &[("cookie", &cookie)], "").await }
+        };
+        assert_eq!(me(&alice).await.status, StatusCode::OK);
+        let headers = [("cookie", admin.as_str()), ("content-type", JSON)];
+        let r = send(&fx.app, "DELETE", "/api/users/1", &headers, "").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(me(&alice).await.status, StatusCode::UNAUTHORIZED);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sign-in",
+            &[("content-type", JSON)],
+            ALICE,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn delete_unknown_user_is_404() {
+        let fx = fixture();
+        let cookie = sign_in(&fx).await;
+        let headers = [("cookie", cookie.as_str()), ("content-type", JSON)];
+        let r = send(&fx.app, "DELETE", "/api/users/42", &headers, "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.body, r#"{"error":"unknown user"}"#);
+    }
+
+    #[tokio::test]
     async fn user_gets_403_on_users_api() {
         let fx = fixture();
         let cookie = sign_in_with(&fx, ALICE).await;
@@ -857,6 +910,7 @@ mod tests {
             ),
             ("POST", "/api/users", vec![], "x=1"),
             ("GET", "/api/users/1", vec![], ""),
+            ("DELETE", "/api/users/1", vec![("content-type", JSON)], ""),
         ];
         for (method, path, extra, body) in cases {
             let mut headers = vec![("cookie", cookie)];

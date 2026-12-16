@@ -140,6 +140,17 @@ s=$(req GET /api/users -H "cookie: $cookie") || fail "Admin list users after res
 expect_status 200 "$s" "Admin lists users after restart"
 grep -qF "{\"id\":$alice_id,\"username\":\"alice\"}" "$dir/b" || fail "Admin list after restart lacks alice: $(cat "$dir/b")"
 
+s=$(req DELETE "/api/users/$alice_id" -H "cookie: $alice_cookie" -H "$json") || fail "alice removes herself request"
+expect_status 403 "$s" "alice removes a user"
+s=$(req DELETE "/api/users/$alice_id" -H "cookie: $cookie" -H "$json") || fail "Admin removes alice request"
+expect_status 204 "$s" "Admin removes alice"
+s=$(req DELETE "/api/users/$alice_id" -H "cookie: $cookie" -H "$json") || fail "Admin removes alice again request"
+expect_status 404 "$s" "Admin removes alice again"
+s=$(req GET /api/me -H "cookie: $alice_cookie") || fail "alice /api/me after removal request"
+expect_status 401 "$s" "alice /api/me after removal"
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"alice","password":"alice pw"}') || fail "alice sign-in after removal request"
+expect_status 401 "$s" "alice sign-in after removal"
+
 s=$(req POST /api/sign-out -H "cookie: $cookie" -H "$json" -d '{}') || fail "sign-out request"
 expect_status 204 "$s" "sign-out"
 s=$(req GET /api/me -H "cookie: $cookie") || fail "/api/me after sign-out request"
