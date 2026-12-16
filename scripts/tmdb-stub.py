@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Test-only TMDB stand-in: serves fixtures to the one bearer token the e2e config uses."""
+import http.server
+import re
+import sys
+from pathlib import Path
+
+TOKEN = "e2e-token"
+FIXTURES = Path(__file__).resolve().parent / "tmdb-fixtures"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body, status = b"{}", 404
+        name = self.path.split("?")[0].lstrip("/").replace("/", "_")
+        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            status = 401
+        elif re.fullmatch(r"[0-9a-z_]+", name) and (FIXTURES / f"{name}.json").is_file():
+            body, status = (FIXTURES / f"{name}.json").read_bytes(), 200
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(fmt % args + "\n")
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+host, port = server.server_address
+print(f"listening on {host}:{port}", flush=True)
+server.serve_forever()
