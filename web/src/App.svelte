@@ -1,8 +1,10 @@
 <script lang="ts">
+  import Shows from './Shows.svelte'
   import Users from './Users.svelte'
 
   const signIn = location.pathname === '/sign-in'
   const users = location.pathname === '/users'
+  const shows = location.pathname === '/shows'
 
   let username = $state('')
   let password = $state('')
@@ -84,9 +86,12 @@
       <h1>Only the Admin can manage Users.</h1>
       <a href="/">Back to home</a>
     {/if}
+  {:else if me !== null && shows}
+    <Shows />
   {:else if me !== null}
     <h1>Entertainarr</h1>
     <p>Signed in as {me.username}</p>
+    <a href="/shows">Shows</a>
     {#if me.admin}<a href="/users">Manage Users</a>{/if}
     <button type="button" onclick={signOut}>Sign out</button>
   {/if}
