@@ -4,6 +4,8 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+mod bencode;
+
 use std::fmt;
 use std::time::Duration;
 
@@ -11,11 +13,14 @@ use entertainarr_core::{
     DownloadLink, EpisodeQuery, Error as CoreError, Indexer, InfoHash, Release, Torrent,
     TorrentSource,
 };
-use reqwest::header::HeaderValue;
+use reqwest::Url;
+use reqwest::header::{HeaderValue, LOCATION};
 use serde::Deserialize;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const TV_CATEGORY: &str = "5000";
+const MAX_REDIRECTS: usize = 5;
+const MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The HTTP client could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +91,75 @@ impl Prowlarr {
             .filter_map(SearchResult::into_release)
             .collect())
     }
+
+    /// Follows redirects by hand so the API key only goes to Prowlarr itself.
+    async fn fetch(&self, link: &str) -> Result<Torrent, CoreError> {
+        let base = Url::parse(&self.base_url).map_err(|_| CoreError::Indexer)?;
+        let mut url = Url::parse(link).map_err(|_| CoreError::Indexer)?;
+        for _ in 0..=MAX_REDIRECTS {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(CoreError::Indexer);
+            }
+            let mut request = self.client.get(url.clone());
+            if same_origin(&url, &base) {
+                request = request.header("x-api-key", self.key.clone());
+            }
+            let response = request.send().await.map_err(|_| CoreError::Indexer)?;
+            let status = response.status();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or(CoreError::Indexer)?;
+                if location.starts_with("magnet:") {
+                    return magnet_torrent(&DownloadLink::new(location));
+                }
+                url = url.join(location).map_err(|_| CoreError::Indexer)?;
+            } else if status.is_success() {
+                return read_torrent(response).await;
+            } else {
+                return Err(CoreError::Indexer);
+            }
+        }
+        Err(CoreError::Indexer)
+    }
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+async fn read_torrent(mut response: reqwest::Response) -> Result<Torrent, CoreError> {
+    let too_big = |len: usize| len > MAX_TORRENT_BYTES;
+    if response
+        .content_length()
+        .is_some_and(|len| usize::try_from(len).map_or(true, too_big))
+    {
+        return Err(CoreError::Indexer);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| CoreError::Indexer)? {
+        if too_big(body.len() + chunk.len()) {
+            return Err(CoreError::Indexer);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let hash = bencode::info_hash(&body).ok_or(CoreError::Indexer)?;
+    Ok(Torrent {
+        hash,
+        source: TorrentSource::File(body),
+    })
+}
+
+fn magnet_torrent(link: &DownloadLink) -> Result<Torrent, CoreError> {
+    let hash = magnet_hash(link.as_str()).ok_or(CoreError::Indexer)?;
+    Ok(Torrent {
+        hash,
+        source: TorrentSource::Magnet(link.clone()),
+    })
 }
 
 fn magnet_hash(link: &str) -> Option<InfoHash> {
@@ -109,18 +183,12 @@ impl Indexer for Prowlarr {
         Ok(found)
     }
 
-    fn torrent(
-        &self,
-        link: &DownloadLink,
-    ) -> impl Future<Output = Result<Torrent, CoreError>> + Send {
-        std::future::ready(
-            magnet_hash(link.as_str())
-                .ok_or(CoreError::Indexer)
-                .map(|hash| Torrent {
-                    hash,
-                    source: TorrentSource::Magnet(link.clone()),
-                }),
-        )
+    async fn torrent(&self, link: &DownloadLink) -> Result<Torrent, CoreError> {
+        if link.as_str().starts_with("magnet:") {
+            magnet_torrent(link)
+        } else {
+            self.fetch(link.as_str()).await
+        }
     }
 }
 
@@ -243,6 +311,68 @@ mod tests {
         }
     }
 
+    /// Writes each raw reply and keeps the connection open, so a body that never comes can hang.
+    async fn serve_raw(
+        listener: TcpListener,
+        replies: Vec<Vec<u8>>,
+        heads: Arc<Mutex<Vec<String>>>,
+    ) {
+        let mut open = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = within(listener.accept()).await.expect("accept");
+            let head = read_head(&mut stream).await;
+            heads.lock().expect("lock").push(head);
+            let _ = stream.write_all(&reply).await;
+            open.push(stream);
+        }
+        std::future::pending::<()>().await;
+    }
+
+    async fn raw_stub(replies: Vec<Vec<u8>>) -> Stub {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn(serve_raw(listener, replies, Arc::clone(&heads)));
+        Stub {
+            base_url,
+            heads,
+            task,
+        }
+    }
+
+    fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n");
+        [head.as_bytes(), body].concat()
+    }
+
+    fn file_reply(body: &[u8]) -> Vec<u8> {
+        response(
+            "200 OK",
+            &format!("Content-Length: {}\r\n", body.len()),
+            body,
+        )
+    }
+
+    fn redirect(location: &str) -> Vec<u8> {
+        response(
+            "302 Found",
+            &format!("Location: {location}\r\nContent-Length: 0\r\n"),
+            b"",
+        )
+    }
+
+    fn torrent_of_size(total: usize) -> Vec<u8> {
+        let (head, tail) = (b"d8:announce".as_slice(), b"4:infod6:lengthi1e4:name1:aee");
+        let pad = total - head.len() - tail.len() - 8;
+        let data = [head, format!("{pad}:").as_bytes(), &b"a".repeat(pad), tail].concat();
+        assert_eq!(data.len(), total);
+        data
+    }
+
+    async fn fetch(prowlarr: &Prowlarr, link: &str) -> Result<Torrent, CoreError> {
+        within(prowlarr.torrent(&DownloadLink::new(link))).await
+    }
+
     async fn closed_url() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         format!("http://{}", listener.local_addr().expect("addr"))
@@ -272,6 +402,19 @@ mod tests {
                 name.eq_ignore_ascii_case("x-api-key") && value.trim() == KEY
             })
         })
+    }
+
+    #[test]
+    fn origin_is_scheme_host_and_effective_port() {
+        for (a, b, same) in [
+            ("HTTP://Host:80/x", "http://host", true),
+            ("https://h:9696", "http://h:9696", false),
+            ("http://a:9696", "http://b:9696", false),
+            ("http://h", "http://h:8080", false),
+        ] {
+            let (a, b) = (Url::parse(a).expect("a"), Url::parse(b).expect("b"));
+            assert_eq!(same_origin(&a, &b), same, "{a} {b}");
+        }
     }
 
     async fn search(prowlarr: &Prowlarr) -> Result<Vec<Release>, CoreError> {
@@ -384,10 +527,9 @@ mod tests {
         let torrent = within(prowlarr.torrent(&link)).await.expect("torrent");
         assert_eq!(torrent.hash.as_str(), HEX);
         assert_eq!(torrent.source, TorrentSource::Magnet(link));
-        for other in ["http://p/file.torrent", "magnet:?xt=urn:btih:ABCDEFGH"] {
-            let result = within(prowlarr.torrent(&DownloadLink::new(other))).await;
-            assert!(matches!(result, Err(CoreError::Indexer)), "{other}");
-        }
+        let other = DownloadLink::new("magnet:?xt=urn:btih:ABCDEFGH");
+        let result = within(prowlarr.torrent(&other)).await;
+        assert!(matches!(result, Err(CoreError::Indexer)));
     }
 
     #[tokio::test]
@@ -434,5 +576,118 @@ mod tests {
             Prowlarr::with_timeout(&base_url, KEY, Duration::from_millis(200)).expect("client");
         assert!(matches!(search(&prowlarr).await, Err(CoreError::Indexer)));
         hold.abort();
+    }
+
+    #[tokio::test]
+    async fn torrent_file_is_fetched_and_hashed() {
+        let body: &[u8] = b"d8:announce10:http://t/a4:infod6:lengthi1e4:name1:aee";
+        let stub = raw_stub(vec![file_reply(body)]).await;
+        let link = format!("{}/dl/a.torrent", stub.base_url);
+        let torrent = fetch(&stub.prowlarr(), &link).await.expect("torrent");
+        assert_eq!(
+            torrent.hash.as_str(),
+            "8aa9d3c65b0164d222d9b2527a70f125668575ef"
+        );
+        assert_eq!(torrent.source, TorrentSource::File(body.to_vec()));
+        let heads = stub.heads.lock().expect("lock").clone();
+        assert!(
+            target(&heads[0]) == "/dl/a.torrent" && has_key(&heads[0]),
+            "{heads:?}"
+        );
+        stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_torrents_are_indexer_errors() {
+        for body in [&b"d8:announce1:x4:infoi1ee"[..], b"not bencode", b""] {
+            let stub = raw_stub(vec![file_reply(body)]).await;
+            let result = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url)).await;
+            assert!(matches!(result, Err(CoreError::Indexer)), "{body:?}");
+            stub.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_torrent_is_refused() {
+        const CAP: usize = 4 * 1024 * 1024;
+        let declared = response("200 OK", &format!("Content-Length: {}\r\n", CAP + 1), b"");
+        let streamed = response("200 OK", "", &torrent_of_size(CAP + 1));
+        for (name, reply) in [("declared", declared), ("streamed", streamed)] {
+            let stub = raw_stub(vec![reply]).await;
+            let result = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url)).await;
+            assert!(matches!(result, Err(CoreError::Indexer)), "{name}");
+            stub.task.abort();
+        }
+        let stub = raw_stub(vec![file_reply(&torrent_of_size(CAP))]).await;
+        let torrent = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url)).await;
+        assert!(
+            matches!(torrent, Ok(t) if matches!(&t.source, TorrentSource::File(b) if b.len() == CAP))
+        );
+        stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn redirect_to_a_magnet_becomes_a_magnet_torrent() {
+        let magnet = format!("magnet:?xt=urn:btih:{HEX}&dn=x");
+        let stub = raw_stub(vec![redirect(&magnet)]).await;
+        let torrent = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url)).await;
+        let torrent = torrent.expect("torrent");
+        assert_eq!(torrent.hash.as_str(), HEX);
+        assert_eq!(
+            torrent.source,
+            TorrentSource::Magnet(DownloadLink::new(magnet))
+        );
+        stub.task.abort();
+        let stub = raw_stub(vec![redirect("magnet:?xt=urn:btih:ABCDEFGH")]).await;
+        let result = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url)).await;
+        assert!(matches!(result, Err(CoreError::Indexer)));
+        stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn api_key_header_goes_only_to_prowlarr() {
+        let other = raw_stub(vec![file_reply(b"d4:infodee")]).await;
+        let stub = raw_stub(vec![redirect(&format!("{}/other.torrent", other.base_url))]).await;
+        let torrent = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url)).await;
+        assert!(matches!(
+            torrent.map(|t| t.source),
+            Ok(TorrentSource::File(_))
+        ));
+        assert!(has_key(&stub.heads.lock().expect("lock")[0]));
+        assert!(!has_key(&other.heads.lock().expect("lock")[0]));
+        stub.task.abort();
+        other.task.abort();
+    }
+
+    #[tokio::test]
+    async fn redirect_failures_do_not_echo_the_url_or_key() {
+        let secret = "http://127.0.0.1:1/secret-path?apikey=hunter2";
+        let ftp = "ftp://127.0.0.1/secret-path?apikey=hunter2";
+        for location in [ftp, secret, "/loop"] {
+            let hops = if location == "/loop" { 6 } else { 1 };
+            let stub = raw_stub(vec![redirect(location); hops]).await;
+            let error = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url))
+                .await
+                .expect_err("refused");
+            for text in [format!("{error}"), format!("{error:?}")] {
+                assert!(
+                    !text.contains("secret-path") && !text.contains(KEY),
+                    "{text}"
+                );
+            }
+            stub.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn at_most_five_redirects_are_followed() {
+        for (hops, accepted) in [(5, true), (6, false)] {
+            let mut replies = vec![redirect("/next"); hops];
+            replies.push(file_reply(b"d4:infodee"));
+            let stub = raw_stub(replies).await;
+            let result = fetch(&stub.prowlarr(), &format!("{}/f", stub.base_url)).await;
+            assert_eq!(result.is_ok(), accepted, "{hops} redirects");
+            stub.task.abort();
+        }
     }
 }
