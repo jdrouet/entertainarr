@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= log= addr= base=
+n=0 pid= spid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
+  [ -z "${spid:-}" ] || kill "$spid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -42,7 +43,7 @@ start() {
   done
   [ -n "$addr" ] || fail "server did not report a listen address"
   base="http://$addr"
-  if grep -qF 'e2e-dummy-token' "$log"; then fail "startup log echoes the token"; fi
+  if grep -qF 'e2e-token' "$log"; then fail "startup log echoes the token"; fi
 }
 
 stop() {
@@ -51,12 +52,22 @@ stop() {
 }
 
 bin=target/debug/entertainarr
+python3 scripts/tmdb-stub.py 2>"$dir/stub.log" >"$dir/stub.out" &
+spid=$!
+stub=
+for _ in $(seq 50); do
+  stub=$(sed -n 's/^listening on //p' "$dir/stub.out")
+  [ -z "$stub" ] || break
+  kill -0 "$spid" 2>/dev/null || fail "TMDB stub exited before listening: $(cat "$dir/stub.log")"
+  sleep 0.1
+done
+[ -n "$stub" ] || fail "TMDB stub did not report a listen address"
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
 cat >"$dir/config.toml" <<EOF
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
-tmdb = { access_token = "e2e-dummy-token" }
+tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
 
 [admin]
 username = "admin"
@@ -146,6 +157,39 @@ s=$(req GET /api/subscriptions/1/episodes -H "cookie: $cookie") || fail "Admin e
 expect_status 404 "$s" "Admin episodes of an unknown Show"
 [ "$(cat "$dir/b")" = '{"error":"unknown Show"}' ] || fail "Admin episodes: unexpected body: $(cat "$dir/b")"
 
+s=$(req GET "/api/shows?query=stub" -H "cookie: $cookie") || fail "search request"
+expect_status 200 "$s" "search"
+[ "$(cat "$dir/b")" = '[{"tmdb_id":7,"title":"Stub Show","first_air_year":2020,"poster_url":"https://image.tmdb.org/t/p/w342/stub.jpg"}]' ] || fail "search: unexpected body: $(cat "$dir/b")"
+
+show='{"tmdb_id":7,"title":"Stub Show","first_air_year":2020,"poster_url":"https://image.tmdb.org/t/p/w342/stub.jpg"}'
+# Season 0 (Specials) is in the fixtures and must not come back; season 1 ends with two Episodes not aired yet.
+episodes='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted"},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired"},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired"},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted"}]'
+
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "subscribe request"
+expect_status 201 "$s" "subscribe"
+s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "list subscriptions request"
+expect_status 200 "$s" "list subscriptions"
+[ "$(cat "$dir/b")" = "[$show]" ] || fail "list subscriptions: unexpected body: $(cat "$dir/b")"
+s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "list episodes request"
+expect_status 200 "$s" "list episodes"
+[ "$(cat "$dir/b")" = "$episodes" ] || fail "list episodes: unexpected body: $(cat "$dir/b")"
+
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "second subscribe request"
+expect_status 200 "$s" "second subscribe"
+s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "list subscriptions after second subscribe request"
+[ "$(cat "$dir/b")" = "[$show]" ] || fail "second subscribe duplicated the Show: $(cat "$dir/b")"
+s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "list episodes after second subscribe request"
+[ "$(cat "$dir/b")" = "$episodes" ] || fail "second subscribe changed the Episodes: $(cat "$dir/b")"
+
+s=$(req DELETE /api/subscriptions/7 -H "cookie: $cookie" -H "$json") || fail "unsubscribe request"
+expect_status 204 "$s" "unsubscribe"
+s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "list subscriptions after unsubscribe request"
+[ "$(cat "$dir/b")" = '[]' ] || fail "unsubscribe left a Show: $(cat "$dir/b")"
+s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "episodes after unsubscribe request"
+expect_status 404 "$s" "episodes after unsubscribe"
+[ -s "$dir/db.sqlite" ] || fail "unsubscribe removed the database"
+if grep -qF 'e2e-token' "$log"; then fail "server log echoes the token"; fi
+
 stop
 start
 s=$(req GET /api/me -H "cookie: $cookie") || fail "/api/me after restart request"
@@ -179,27 +223,27 @@ status=0
 ENTERTAINARR_CONFIG="$dir/bad.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/bad.log" || status=$?
 [ "$status" = 1 ] || fail "invalid password hash: want exit 1, got $status"
 grep -qF 'Error: "invalid admin password hash: ' "$dir/bad.log" || fail "invalid password hash: unexpected stderr: $(cat "$dir/bad.log")"
-if grep -qF 'e2e-dummy-token' "$dir/bad.log"; then fail "invalid password hash: stderr echoes the token"; fi
+if grep -qF 'e2e-token' "$dir/bad.log"; then fail "invalid password hash: stderr echoes the token"; fi
 
 sed '/^tmdb = /d' "$dir/config.toml" >"$dir/no-token.toml"
 status=0
 ENTERTAINARR_CONFIG="$dir/no-token.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/no-token.log" || status=$?
 [ "$status" = 1 ] || fail "missing TMDB token: want exit 1, got $status"
 grep -qF 'missing tmdb.access_token' "$dir/no-token.log" || fail "missing TMDB token: unexpected stderr: $(cat "$dir/no-token.log")"
-if grep -qF 'e2e-dummy-token' "$dir/no-token.log"; then fail "missing TMDB token: stderr echoes the token"; fi
+if grep -qF 'e2e-token' "$dir/no-token.log"; then fail "missing TMDB token: stderr echoes the token"; fi
 
-sed 's|^tmdb = .*|tmdb = { access_token = "e2e-dummy-token" |' "$dir/config.toml" >"$dir/malformed.toml"
+sed 's|^tmdb = .*|tmdb = { access_token = "e2e-token" |' "$dir/config.toml" >"$dir/malformed.toml"
 status=0
 ENTERTAINARR_CONFIG="$dir/malformed.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/malformed.log" || status=$?
 [ "$status" = 1 ] || fail "malformed config: want exit 1, got $status"
 grep -qF 'invalid configuration' "$dir/malformed.log" || fail "malformed config: unexpected stderr: $(cat "$dir/malformed.log")"
-if grep -qF 'e2e-dummy-token' "$dir/malformed.log"; then fail "malformed config: stderr echoes the token"; fi
+if grep -qF 'e2e-token' "$dir/malformed.log"; then fail "malformed config: stderr echoes the token"; fi
 
-sed 's|^tmdb = .*|tmdb = "e2e-dummy-token"|' "$dir/config.toml" >"$dir/wrong-type.toml"
+sed 's|^tmdb = .*|tmdb = "e2e-token"|' "$dir/config.toml" >"$dir/wrong-type.toml"
 status=0
 ENTERTAINARR_CONFIG="$dir/wrong-type.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/wrong-type.log" || status=$?
 [ "$status" = 1 ] || fail "wrong-type tmdb: want exit 1, got $status"
 grep -qF 'invalid configuration' "$dir/wrong-type.log" || fail "wrong-type tmdb: unexpected stderr: $(cat "$dir/wrong-type.log")"
-if grep -qF 'e2e-dummy-token' "$dir/wrong-type.log"; then fail "wrong-type tmdb: stderr echoes the token"; fi
+if grep -qF 'e2e-token' "$dir/wrong-type.log"; then fail "wrong-type tmdb: stderr echoes the token"; fi
 
 echo "e2e: ok"

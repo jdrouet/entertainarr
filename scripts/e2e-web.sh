@@ -2,10 +2,14 @@
 # Browser e2e in the pinned Playwright image, with host networking because the server binds 127.0.0.1.
 set -euo pipefail
 
-pid=
+pid= spid=
 dir=$(mktemp -d)
 cleanup() {
   status=$?
+  if [ -n "$spid" ]; then
+    kill "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+  fi
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -16,12 +20,29 @@ cleanup() {
 trap cleanup EXIT
 
 bin=target/debug/entertainarr
+python3 scripts/tmdb-stub.py 2>"$dir/stub.log" >"$dir/stub.out" &
+spid=$!
+stub=
+for _ in $(seq 50); do
+  stub=$(sed -n 's/^listening on //p' "$dir/stub.out")
+  [ -z "$stub" ] || break
+  if ! kill -0 "$spid" 2>/dev/null; then
+    echo "e2e-web: TMDB stub exited before listening" >&2
+    cat "$dir/stub.log" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ -z "$stub" ]; then
+  echo "e2e-web: TMDB stub did not report a listen address" >&2
+  exit 1
+fi
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
 cat >"$dir/config.toml" <<CONFIG
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
-tmdb = { access_token = "e2e-dummy-token" }
+tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
 
 [admin]
 username = "admin"
@@ -29,7 +50,7 @@ password_hash = "$hash"
 CONFIG
 
 log="$dir/log"
-ENTERTAINARR_CONFIG="$dir/config.toml" "$bin" 2>"$log" &
+ENTERTAINARR_CONFIG="$dir/config.toml" env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL "$bin" 2>"$log" &
 pid=$!
 addr=
 for _ in $(seq 50); do
