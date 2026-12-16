@@ -1,10 +1,13 @@
 <script lang="ts">
+  import Users from './Users.svelte'
+
   const signIn = location.pathname === '/sign-in'
+  const users = location.pathname === '/users'
 
   let username = $state('')
   let password = $state('')
   let error = $state('')
-  let me = $state<string | null>(null)
+  let me = $state<{ username: string; admin: boolean } | null>(null)
 
   async function submit(event: SubmitEvent) {
     event.preventDefault()
@@ -32,9 +35,11 @@
         typeof body === 'object' &&
         body !== null &&
         'username' in body &&
-        typeof body.username === 'string'
+        typeof body.username === 'string' &&
+        'admin' in body &&
+        typeof body.admin === 'boolean'
       ) {
-        me = body.username
+        me = { username: body.username, admin: body.admin }
       }
     }
   }
@@ -72,9 +77,17 @@
       {#if error}<p role="alert">{error}</p>{/if}
       <button type="submit">Sign in</button>
     </form>
+  {:else if me !== null && users}
+    {#if me.admin}
+      <Users />
+    {:else}
+      <h1>Only the Admin can manage Users.</h1>
+      <a href="/">Back to home</a>
+    {/if}
   {:else if me !== null}
     <h1>Entertainarr</h1>
-    <p>Signed in as {me}</p>
+    <p>Signed in as {me.username}</p>
+    {#if me.admin}<a href="/users">Manage Users</a>{/if}
     <button type="button" onclick={signOut}>Sign out</button>
   {/if}
 </main>

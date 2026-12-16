@@ -1,29 +1,18 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test } from '@playwright/test'
+import { signIn, signInAsAdmin } from './helpers.ts'
 
 const home = /\/$/
 const signInUrl = /\/sign-in$/
 
-async function signIn(page: Page, password: string) {
-  await page.goto('/sign-in')
-  await page.getByLabel('Username').fill('admin')
-  await page.getByLabel('Password').fill(password)
-  await page.getByRole('button', { name: 'Sign in' }).click()
-}
-
-async function signInAsAdmin(page: Page) {
-  await signIn(page, 'correct horse')
-  await expect(page.getByText('Signed in as admin')).toBeVisible()
-}
-
 test('wrong password shows an error and stays signed out', async ({ page }) => {
-  await signIn(page, 'wrong')
+  await signIn(page, 'admin', 'wrong')
   await expect(page.getByRole('alert')).toHaveText('Wrong username or password.')
   await expect(page).toHaveURL(signInUrl)
   expect(await page.context().cookies()).toEqual([])
 })
 
 test('right password reaches the home page', async ({ page }) => {
-  await signIn(page, 'correct horse')
+  await signIn(page, 'admin', 'correct horse')
   await expect(page).toHaveURL(home)
   await expect(page.getByRole('heading', { name: 'Entertainarr' })).toBeVisible()
   await expect(page.getByText('Signed in as admin')).toBeVisible()
