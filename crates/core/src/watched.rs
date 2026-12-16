@@ -177,6 +177,62 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
             .unmark_watched(user, id, &[(season, number)])
             .await
     }
+
+    /// Marks every markable Episode of the season as Watched; a season with none is `Ok`.
+    ///
+    /// # Errors
+    /// `NotAUser` for the Admin, `UnknownShow`, `Clock`, or a store error.
+    pub async fn mark_season(
+        &self,
+        by: &Principal,
+        id: TmdbId,
+        season: SeasonNumber,
+    ) -> Result<(), Error> {
+        let user = user_of(by)?;
+        let now = (self.now)();
+        let episodes = self
+            .store
+            .show_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)?;
+        let today = AirDate::from_unix_secs(now).ok_or(Error::Clock)?;
+        let keys: Vec<Key> = episodes
+            .iter()
+            .filter(|(e, in_library)| {
+                e.season == season
+                    && markable(e.season, EpisodeStatus::of(*in_library, e.air_date, today))
+            })
+            .map(|(e, _)| (e.season, e.number))
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.marks.mark_watched(user, id, &keys).await
+    }
+
+    /// Removes the User's marks on every stored Episode of the season.
+    ///
+    /// # Errors
+    /// `NotAUser` for the Admin, `UnknownShow`, or a store error.
+    pub async fn unmark_season(
+        &self,
+        by: &Principal,
+        id: TmdbId,
+        season: SeasonNumber,
+    ) -> Result<(), Error> {
+        let user = user_of(by)?;
+        let episodes = self
+            .store
+            .show_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)?;
+        let keys: Vec<Key> = episodes
+            .iter()
+            .filter(|(e, _)| e.season == season)
+            .map(|(e, _)| (e.season, e.number))
+            .collect();
+        self.marks.unmark_watched(user, id, &keys).await
+    }
 }
 
 #[cfg(test)]
@@ -186,7 +242,7 @@ mod tests {
     use super::*;
     use crate::block_on;
     use crate::fakes::{FakeClient, FakeIndexer, FakeStore, FakeWatched, hash};
-    use crate::{ReleaseRules, Show, ShowSummary, User, Username};
+    use crate::{LastSearch, ReleaseRules, SearchOutcome, Show, ShowSummary, User, Username};
 
     const NOW: i64 = 1_718_452_800;
 
@@ -230,7 +286,8 @@ mod tests {
         }
     }
 
-    /// Show 7 on 2024-06-15: S0E1 is a special, S1E5 and S2E3 have not aired, S2E1 is in the Library.
+    /// Shows 7 and 8 on 2024-06-15: S0E1 is a special, S1E5 and S2E3 have not aired, and S2E1 is in
+    /// the Library on show 7, and S1E2 on show 7 was searched for in vain.
     fn seeded() -> FakeStore {
         let store = FakeStore::default();
         let episodes = vec![
@@ -244,23 +301,37 @@ mod tests {
             ep(2, 2, Some("2024-02-01")),
             ep(2, 3, None),
         ];
-        let summary = ShowSummary {
-            id: id(7),
-            title: "Show".to_owned(),
-            first_air_date: None,
-            poster_url: None,
-            origin_country: None,
-        };
-        assert!(block_on(store.insert_show(&Show { summary, episodes })).expect("insert"));
+        for show in [7, 8] {
+            let summary = ShowSummary {
+                id: id(show),
+                title: "Show".to_owned(),
+                first_air_date: None,
+                poster_url: None,
+                origin_country: None,
+            };
+            let show = Show {
+                summary,
+                episodes: episodes.clone(),
+            };
+            assert!(block_on(store.insert_show(&show)).expect("insert"));
+        }
         let (season, number) = k(2, 1);
         assert!(block_on(store.claim_download(id(7), season, number, &hash(1), 0)).expect("claim"));
         assert!(block_on(store.mark_imported(id(7), season, number, &hash(1))).expect("import"));
+        let (season, number) = k(1, 2);
+        let search = LastSearch {
+            at: 0,
+            outcome: SearchOutcome::NotFound,
+            import_error: None,
+        };
+        block_on(store.record_search(id(7), season, number, &search)).expect("search");
         store
     }
 
     struct Rig {
         watching: Watching<FakeStore, FakeWatched, FakeIndexer, FakeClient>,
         marks: FakeWatched,
+        downloads: Arc<Downloads<FakeStore, FakeIndexer, FakeClient>>,
     }
 
     fn rig_with(store: FakeStore, marks: FakeWatched, now: fn() -> i64) -> Rig {
@@ -272,8 +343,9 @@ mod tests {
             now,
         ));
         Rig {
-            watching: Watching::new(store, marks.clone(), downloads, now),
+            watching: Watching::new(store, marks.clone(), Arc::clone(&downloads), now),
             marks,
+            downloads,
         }
     }
 
@@ -291,6 +363,20 @@ mod tests {
 
     fn unmark(rig: &Rig, by: &Principal, show: u32, key: Key) -> Result<(), Error> {
         block_on(rig.watching.unmark(by, id(show), key.0, key.1))
+    }
+
+    fn mark_season(rig: &Rig, by: &Principal, show: u32, season: u16) -> Result<(), Error> {
+        block_on(
+            rig.watching
+                .mark_season(by, id(show), SeasonNumber::new(season)),
+        )
+    }
+
+    fn unmark_season(rig: &Rig, by: &Principal, show: u32, season: u16) -> Result<(), Error> {
+        block_on(
+            rig.watching
+                .unmark_season(by, id(show), SeasonNumber::new(season)),
+        )
     }
 
     fn nexts(views: &[EpisodeView]) -> Vec<(u16, u16)> {
@@ -415,6 +501,14 @@ mod tests {
             unmark(&rig, &admin(), 7, k(1, 1)),
             Err(Error::NotAUser)
         ));
+        assert!(matches!(
+            mark_season(&rig, &admin(), 7, 1),
+            Err(Error::NotAUser)
+        ));
+        assert!(matches!(
+            unmark_season(&rig, &admin(), 7, 1),
+            Err(Error::NotAUser)
+        ));
         assert!(rig.marks.marks.lock().expect("lock").is_empty());
     }
 
@@ -432,6 +526,12 @@ mod tests {
         let (season, number) = k(1, 4);
         let stored = rig.marks.marks.lock().expect("lock").clone();
         assert_eq!(stored, [(1, 7, season, number)].into());
+
+        CLOCK.store(NOW, Ordering::SeqCst);
+        mark_season(&rig, &alice(), 7, 1).expect("mark season");
+        let stored = rig.marks.marks.lock().expect("lock").clone();
+        let season_one = (1..=4).map(|n| (1, 7, SeasonNumber::new(1), EpisodeNumber::new(n)));
+        assert_eq!(stored, season_one.chain([(1, 7, season, number)]).collect());
     }
 
     #[test]
@@ -461,6 +561,84 @@ mod tests {
         ));
         assert!(matches!(
             mark(&rig, &alice(), 99, k(1, 1)),
+            Err(Error::UnknownShow)
+        ));
+        assert!(matches!(
+            mark_season(&rig, &alice(), 7, 1),
+            Err(Error::Clock)
+        ));
+        assert!(matches!(
+            mark_season(&rig, &alice(), 99, 1),
+            Err(Error::UnknownShow)
+        ));
+    }
+
+    #[test]
+    fn marking_a_season_marks_every_markable_episode_in_it() {
+        let rig = rig();
+        mark_season(&rig, &alice(), 7, 1).expect("mark season");
+        let rows = views(&rig, &alice());
+        assert_eq!(watched(&rows), [(1, 1), (1, 2), (1, 3), (1, 4)]);
+        let downloads = block_on(rig.downloads.episodes(id(7))).expect("rows");
+        assert_eq!(rows.len(), downloads.len());
+        assert!(downloads.iter().any(|(.., download)| download.is_some()));
+        for (view, (episode, status, download)) in rows.into_iter().zip(downloads) {
+            assert_eq!(
+                (view.episode, view.status, view.download),
+                (episode, status, download)
+            );
+        }
+    }
+
+    #[test]
+    fn marking_a_season_marks_its_library_episode_but_not_one_unaired() {
+        let rig = rig();
+        mark_season(&rig, &alice(), 7, 2).expect("mark season");
+        assert_eq!(watched(&views(&rig, &alice())), [(2, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn marking_a_season_again_keeps_existing_marks() {
+        let rig = rig();
+        mark(&rig, &alice(), 7, k(1, 2)).expect("mark");
+        mark_season(&rig, &alice(), 7, 1).expect("mark season");
+        mark_season(&rig, &alice(), 7, 1).expect("mark season again");
+        assert_eq!(
+            watched(&views(&rig, &alice())),
+            [(1, 1), (1, 2), (1, 3), (1, 4)]
+        );
+    }
+
+    #[test]
+    fn unmarking_a_season_removes_only_this_users_marks_in_it() {
+        let rig = rig();
+        mark(&rig, &alice(), 7, k(1, 1)).expect("mark");
+        mark(&rig, &alice(), 7, k(1, 3)).expect("mark");
+        mark(&rig, &alice(), 7, k(2, 2)).expect("mark");
+        mark(&rig, &alice(), 8, k(1, 1)).expect("mark");
+        mark(&rig, &bob(), 7, k(1, 1)).expect("mark");
+        unmark_season(&rig, &alice(), 7, 1).expect("unmark season");
+        assert_eq!(watched(&views(&rig, &alice())), [(2, 2)]);
+        let other = block_on(rig.watching.episodes(&alice(), id(8))).expect("episodes");
+        assert_eq!(watched(&other), [(1, 1)]);
+        assert_eq!(watched(&views(&rig, &bob())), [(1, 1)]);
+    }
+
+    #[test]
+    fn a_season_with_no_markable_episode_marks_nothing() {
+        let failing = FakeWatched {
+            fail: true,
+            ..FakeWatched::default()
+        };
+        let rig = rig_with(seeded(), failing, now);
+        mark_season(&rig, &alice(), 7, 3).expect("no such season");
+        mark_season(&rig, &alice(), 7, 0).expect("specials");
+        assert!(matches!(
+            mark_season(&rig, &alice(), 99, 1),
+            Err(Error::UnknownShow)
+        ));
+        assert!(matches!(
+            unmark_season(&rig, &alice(), 99, 1),
             Err(Error::UnknownShow)
         ));
     }
