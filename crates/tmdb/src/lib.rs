@@ -59,8 +59,32 @@ impl Tmdb {
             .get(format!("{}{path}", self.base_url))
             .bearer_auth(&self.token)
     }
+}
 
-    async fn fetch_search(&self, query: &str) -> Result<Vec<ShowSummary>, CoreError> {
+/// Only a 2xx answer counts: a 3xx that was not followed is not a result.
+async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, CoreError> {
+    if !response.status().is_success() {
+        return Err(CoreError::Metadata);
+    }
+    response.json().await.map_err(|_| CoreError::Metadata)
+}
+
+fn summary(
+    id: TmdbId,
+    title: String,
+    first_air_date: Option<&str>,
+    poster_path: Option<String>,
+) -> ShowSummary {
+    ShowSummary {
+        id,
+        title,
+        first_air_date: first_air_date.and_then(AirDate::parse),
+        poster_url: poster_path.map(|path| format!("{POSTER_BASE}{path}")),
+    }
+}
+
+impl Metadata for Tmdb {
+    async fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, CoreError> {
         let response = self
             .get("/3/search/tv")
             .query(&[("query", query)])
@@ -82,7 +106,7 @@ impl Tmdb {
             .collect())
     }
 
-    async fn fetch_show(&self, id: TmdbId) -> Result<Option<Show>, CoreError> {
+    async fn show(&self, id: TmdbId) -> Result<Option<Show>, CoreError> {
         let response = self
             .get(&format!("/3/tv/{}", id.get()))
             .send()
@@ -120,38 +144,6 @@ impl Tmdb {
             ),
             episodes,
         }))
-    }
-}
-
-/// Only a 2xx answer counts: a 3xx that was not followed is not a result.
-async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, CoreError> {
-    if !response.status().is_success() {
-        return Err(CoreError::Metadata);
-    }
-    response.json().await.map_err(|_| CoreError::Metadata)
-}
-
-fn summary(
-    id: TmdbId,
-    title: String,
-    first_air_date: Option<&str>,
-    poster_path: Option<String>,
-) -> ShowSummary {
-    ShowSummary {
-        id,
-        title,
-        first_air_date: first_air_date.and_then(AirDate::parse),
-        poster_url: poster_path.map(|path| format!("{POSTER_BASE}{path}")),
-    }
-}
-
-impl Metadata for Tmdb {
-    async fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, CoreError> {
-        self.fetch_search(query).await
-    }
-
-    async fn show(&self, id: TmdbId) -> Result<Option<Show>, CoreError> {
-        self.fetch_show(id).await
     }
 }
 
