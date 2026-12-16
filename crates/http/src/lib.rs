@@ -1,4 +1,4 @@
-//! HTTP adapter: JSON sign-in API, the session gate and the static web UI.
+//! HTTP adapter: JSON sign-in and Users API, the session gate and the static web UI.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -14,7 +14,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use entertainarr_core::{Auth, Principal, SESSION_TTL_SECS, SessionStore, UserStore};
+use entertainarr_core::{Auth, Error, Principal, SESSION_TTL_SECS, SessionStore, User, UserStore};
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -27,8 +27,23 @@ struct Credentials {
 }
 
 #[derive(Serialize)]
-struct ErrorBody {
-    error: &'static str,
+struct ErrorBody<'a> {
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct UserBody {
+    id: i64,
+    username: String,
+}
+
+impl From<&User> for UserBody {
+    fn from(user: &User) -> Self {
+        Self {
+            id: user.id.get(),
+            username: user.username.as_str().to_owned(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -37,12 +52,23 @@ struct Me {
     admin: bool,
 }
 
-fn error(status: StatusCode, message: &'static str) -> Response {
+fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(ErrorBody { error: message })).into_response()
 }
 
 fn internal_error() -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
+fn user_error(e: &Error) -> Response {
+    match e {
+        Error::Forbidden => error(StatusCode::FORBIDDEN, &e.to_string()),
+        Error::EmptyUsername | Error::EmptyPassword => {
+            error(StatusCode::BAD_REQUEST, &e.to_string())
+        }
+        Error::UsernameTaken => error(StatusCode::CONFLICT, &e.to_string()),
+        _ => internal_error(),
+    }
 }
 
 /// Builds the application router; every route except the public paths needs a session.
@@ -51,6 +77,7 @@ pub fn router<S: SessionStore + UserStore>(auth: Arc<Auth<S>>, web_dir: &Path) -
         .route("/sign-in", post(sign_in::<S>))
         .route("/sign-out", post(sign_out::<S>))
         .route("/me", get(me))
+        .route("/users", get(list_users::<S>).post(create_user::<S>))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") });
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
@@ -122,6 +149,7 @@ async fn require_session<S: SessionStore + UserStore>(
         return next.run(req).await;
     }
     let is_api = path == "/api" || path.starts_with("/api/");
+    let users_api = path == "/api/users" || path.starts_with("/api/users/");
     let principal = match session_token(req.headers()).map(|t| auth.signed_in(t)) {
         Some(Ok(principal)) => principal,
         Some(Err(_)) => return internal_error(),
@@ -134,6 +162,9 @@ async fn require_session<S: SessionStore + UserStore>(
             (StatusCode::SEE_OTHER, [(LOCATION, "/sign-in")]).into_response()
         };
     };
+    if users_api && let Err(e) = principal.authorize_user_management() {
+        return user_error(&e);
+    }
     // Forms cannot send JSON and cross-origin JSON needs a CORS preflight, which is never granted.
     if is_api
         && !matches!(*req.method(), Method::GET | Method::HEAD)
@@ -177,6 +208,27 @@ async fn me(Extension(principal): Extension<Principal>) -> Json<Me> {
         username: principal.username().to_owned(),
         admin: principal.is_admin(),
     })
+}
+
+async fn list_users<S: SessionStore + UserStore>(
+    State(auth): State<Arc<Auth<S>>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    match auth.list_users(&principal) {
+        Ok(users) => Json(users.iter().map(UserBody::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn create_user<S: SessionStore + UserStore>(
+    State(auth): State<Arc<Auth<S>>>,
+    Extension(principal): Extension<Principal>,
+    Json(credentials): Json<Credentials>,
+) -> Response {
+    match auth.create_user(&principal, &credentials.username, &credentials.password) {
+        Ok(user) => (StatusCode::CREATED, Json(UserBody::from(&user))).into_response(),
+        Err(e) => user_error(&e),
+    }
 }
 
 #[cfg(test)]
@@ -271,10 +323,11 @@ mod tests {
             };
             Ok(Some((user.clone(), PasswordHash::new(hash.clone())?)))
         }
-        // Listing and removal arrive with their use cases; sign-in never calls them.
         fn list_users(&self) -> Result<Vec<User>, Error> {
-            Ok(Vec::new())
+            let users = self.users.lock().expect("lock");
+            Ok(users.iter().map(|(u, _)| u.clone()).collect())
         }
+        // Removal arrives with its use case.
         fn delete_user(&self, _id: UserId) -> Result<bool, Error> {
             Ok(false)
         }
@@ -349,14 +402,19 @@ mod tests {
     }
 
     const GOOD: &str = r#"{"username":"admin","password":"correct horse"}"#;
+    const ALICE: &str = r#"{"username":"alice","password":"alice pw"}"#;
 
     async fn sign_in(fx: &Fixture) -> String {
+        sign_in_with(fx, GOOD).await
+    }
+
+    async fn sign_in_with(fx: &Fixture, body: &str) -> String {
         let r = send(
             &fx.app,
             "POST",
             "/api/sign-in",
             &[("content-type", JSON)],
-            GOOD,
+            body,
         )
         .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT);
@@ -500,6 +558,7 @@ mod tests {
             "/api/",
             "/api/sign-in/extra",
             "/api/sign-out",
+            "/api/users",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -611,7 +670,7 @@ mod tests {
         let fx = fixture();
         let cookie = sign_in(&fx).await;
         let unsafe_methods = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-        for path in ["/api/nope", "/api/sign-out"] {
+        for path in ["/api/nope", "/api/sign-out", "/api/users"] {
             for method in unsafe_methods {
                 for content_type in [
                     Some("application/x-www-form-urlencoded"),
@@ -730,6 +789,84 @@ mod tests {
         assert_eq!(results.len(), 6);
         for (path, response) in results {
             assert!(!leaks(&response), "{path}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_creates_and_lists_users() {
+        let fx = fixture();
+        let cookie = sign_in(&fx).await;
+        let headers = [("cookie", cookie.as_str()), ("content-type", JSON)];
+        let body = r#"{"username":"  Bob  ","password":"bob pw"}"#;
+        let r = send(&fx.app, "POST", "/api/users", &headers, body).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        assert_eq!(r.body, r#"{"id":2,"username":"Bob"}"#);
+        let r = send(&fx.app, "GET", "/api/users", &headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.body,
+            r#"[{"id":1,"username":"alice"},{"id":2,"username":"Bob"}]"#
+        );
+        sign_in_with(&fx, r#"{"username":"bob","password":"bob pw"}"#).await;
+    }
+
+    #[tokio::test]
+    async fn refused_creations_get_a_status_and_message() {
+        let fx = fixture();
+        let cookie = sign_in(&fx).await;
+        let headers = [("cookie", cookie.as_str()), ("content-type", JSON)];
+        for (body, status, message) in [
+            (
+                r#"{"username":" ADMIN ","password":"x"}"#,
+                StatusCode::CONFLICT,
+                "username already taken",
+            ),
+            (
+                r#"{"username":"   ","password":"x"}"#,
+                StatusCode::BAD_REQUEST,
+                "username must not be empty",
+            ),
+            (
+                r#"{"username":"carol","password":""}"#,
+                StatusCode::BAD_REQUEST,
+                "password must not be empty",
+            ),
+        ] {
+            let r = send(&fx.app, "POST", "/api/users", &headers, body).await;
+            assert_eq!(r.status, status, "{body}");
+            assert_eq!(r.body, format!(r#"{{"error":"{message}"}}"#), "{body}");
+        }
+        let r = send(&fx.app, "GET", "/api/users", &headers, "").await;
+        assert_eq!(r.body, r#"[{"id":1,"username":"alice"}]"#);
+    }
+
+    #[tokio::test]
+    async fn user_gets_403_on_users_api() {
+        let fx = fixture();
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let cookie = cookie.as_str();
+        let new = r#"{"username":"carol","password":"x"}"#;
+        let cases = [
+            ("GET", "/api/users", vec![], ""),
+            ("POST", "/api/users", vec![("content-type", JSON)], new),
+            (
+                "POST",
+                "/api/users",
+                vec![("content-type", JSON)],
+                "not json",
+            ),
+            ("POST", "/api/users", vec![], "x=1"),
+            ("GET", "/api/users/1", vec![], ""),
+        ];
+        for (method, path, extra, body) in cases {
+            let mut headers = vec![("cookie", cookie)];
+            headers.extend(extra);
+            let r = send(&fx.app, method, path, &headers, body).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path} {body}");
+            assert_eq!(
+                r.body, r#"{"error":"only the Admin may manage Users"}"#,
+                "{method} {path} {body}"
+            );
         }
     }
 }

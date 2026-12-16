@@ -1,4 +1,4 @@
-//! Sign-in use cases for the Admin and Users. No I/O: entropy and the clock are injected.
+//! Sign-in and User management use cases. No I/O: entropy and the clock are injected.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -19,9 +19,12 @@ pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 /// Why a core use case failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The admin username is empty.
-    #[error("admin username must not be empty")]
+    /// A username is empty.
+    #[error("username must not be empty")]
     EmptyUsername,
+    /// A new User's password is empty.
+    #[error("password must not be empty")]
+    EmptyPassword,
     /// The configured admin password hash is not a PHC string.
     #[error("invalid admin password hash: {0}")]
     InvalidPasswordHash(phc::Error),
@@ -34,6 +37,9 @@ pub enum Error {
     /// Another User or the Admin already has this username, ignoring case.
     #[error("username already taken")]
     UsernameTaken,
+    /// The caller is not the Admin.
+    #[error("only the Admin may manage Users")]
+    Forbidden,
     /// The session or user store failed.
     #[error("session store failed")]
     Store,
@@ -138,6 +144,18 @@ impl Principal {
     #[must_use]
     pub fn is_admin(&self) -> bool {
         matches!(self, Self::Admin(_))
+    }
+
+    /// Only the Admin manages Users.
+    ///
+    /// # Errors
+    /// Returns [`Error::Forbidden`] for a User.
+    pub fn authorize_user_management(&self) -> Result<(), Error> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(Error::Forbidden)
+        }
     }
 }
 
@@ -332,6 +350,39 @@ impl<S: SessionStore + UserStore> Auth<S> {
         }
     }
 
+    /// Creates a User with a trimmed username; the Admin's name is reserved ignoring case.
+    ///
+    /// # Errors
+    /// `Forbidden` unless `by` is the Admin, `EmptyUsername`, `EmptyPassword`, `UsernameTaken`,
+    /// or an entropy, hashing or store error; no User is created on error.
+    pub fn create_user(
+        &self,
+        by: &Principal,
+        username: &str,
+        password: &str,
+    ) -> Result<User, Error> {
+        by.authorize_user_management()?;
+        let name = Username::trimmed(username)?;
+        if password.is_empty() {
+            return Err(Error::EmptyPassword);
+        }
+        if name.key() == self.admin.username.key() {
+            return Err(Error::UsernameTaken);
+        }
+        let mut salt = [0u8; 16];
+        (self.fill_random)(&mut salt)?;
+        let hash = hash_password(password, &salt)?;
+        let id = self.store.insert_user(&name, &hash)?;
+        Ok(User { id, username: name })
+    }
+
+    /// # Errors
+    /// `Forbidden` unless `by` is the Admin, or a store error.
+    pub fn list_users(&self, by: &Principal) -> Result<Vec<User>, Error> {
+        by.authorize_user_management()?;
+        self.store.list_users()
+    }
+
     /// # Errors
     /// Returns an error if the session store fails.
     pub fn sign_out(&self, token: &str) -> Result<(), Error> {
@@ -449,10 +500,11 @@ mod tests {
             };
             Ok(Some((user.clone(), PasswordHash::new(hash.clone())?)))
         }
-        // Listing and removal arrive with their use cases; sign-in never calls them.
         fn list_users(&self) -> Result<Vec<User>, Error> {
-            Ok(Vec::new())
+            let users = self.users.lock().expect("lock");
+            Ok(users.iter().map(|(u, _)| u.clone()).collect())
         }
+        // Removal arrives with its use case.
         fn delete_user(&self, _id: UserId) -> Result<bool, Error> {
             Ok(false)
         }
@@ -463,6 +515,10 @@ mod tests {
         let hash = hash_password("alice pw", &[9; 16]).expect("hash");
         let id = store.insert_user(&username, &hash).expect("insert");
         (User { id, username }, hash.as_str().to_owned())
+    }
+
+    fn by_admin() -> Principal {
+        Principal::Admin(Username::new("admin".into()).expect("username"))
     }
 
     fn now() -> i64 {
@@ -736,5 +792,71 @@ mod tests {
         let debug = format!("{admin:?}");
         assert!(!debug.contains(&raw), "{debug}");
         assert!(debug.contains("admin"), "{debug}");
+    }
+
+    #[test]
+    fn admin_creates_a_user_who_can_sign_in() {
+        let (auth, store) = auth();
+        let bob = auth
+            .create_user(&by_admin(), "  Bob  ", "bob pw")
+            .expect("create");
+        assert_eq!(bob.username.as_str(), "Bob");
+        let listed = auth.list_users(&by_admin()).expect("list");
+        assert_eq!(listed, std::slice::from_ref(&bob));
+        let token = auth.sign_in("bob", "bob pw").expect("sign in");
+        let token = token.expect("a session");
+        assert_eq!(
+            auth.signed_in(&token).expect("lookup"),
+            Some(Principal::User(bob))
+        );
+        assert_eq!(store.users.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn admin_username_is_reserved_ignoring_case() {
+        for name in ["admin", "ADMIN", " Admin "] {
+            let (auth, store) = auth();
+            let err = auth.create_user(&by_admin(), name, "pw");
+            assert!(matches!(err, Err(Error::UsernameTaken)), "{name:?}");
+            assert!(store.users.lock().expect("lock").is_empty(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn blank_username_or_empty_password_is_refused() {
+        let (auth, store) = auth();
+        for name in ["", " \t "] {
+            let err = auth.create_user(&by_admin(), name, "pw");
+            assert!(matches!(err, Err(Error::EmptyUsername)), "{name:?}");
+        }
+        let err = auth.create_user(&by_admin(), "carol", "");
+        assert!(matches!(err, Err(Error::EmptyPassword)));
+        assert!(store.users.lock().expect("lock").is_empty());
+        assert_eq!(
+            Error::EmptyUsername.to_string(),
+            "username must not be empty"
+        );
+    }
+
+    #[test]
+    fn user_cannot_create_or_list_users() {
+        let (auth, store) = auth();
+        let (alice, _) = add_alice(&store);
+        let by = Principal::User(alice);
+        assert!(matches!(
+            auth.create_user(&by, "", ""),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(auth.list_users(&by), Err(Error::Forbidden)));
+        assert_eq!(store.users.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn entropy_failure_creates_no_user() {
+        let store = Fake::default();
+        let auth = auth_with(store.clone(), failing);
+        let err = auth.create_user(&by_admin(), "carol", "pw");
+        assert!(matches!(err, Err(Error::Entropy)));
+        assert!(store.users.lock().expect("lock").is_empty());
     }
 }

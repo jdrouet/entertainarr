@@ -96,10 +96,49 @@ expect_status 200 "$s" "signed-in /"
 grep -q 'id="app"' "$dir/b" || fail "/ body lacks id=\"app\""
 grep -qi '^cache-control: no-store' "$dir/h" || fail "signed-in / is cacheable"
 
+s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d '{"username":"  alice  ","password":"alice pw"}') || fail "create alice request"
+expect_status 201 "$s" "create alice"
+alice_id=$(sed -n 's/^{"id":\([0-9][0-9]*\),"username":"alice"}$/\1/p' "$dir/b")
+[ -n "$alice_id" ] || fail "create alice: unexpected body: $(cat "$dir/b")"
+
+s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d '{"username":"ALICE","password":"x"}') || fail "duplicate alice request"
+expect_status 409 "$s" "duplicate alice"
+grep -qF '"username already taken"' "$dir/b" || fail "duplicate alice: unexpected body: $(cat "$dir/b")"
+
+s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d '{"username":"Admin","password":"x"}') || fail "reserved Admin name request"
+expect_status 409 "$s" "reserved Admin name"
+
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"alice","password":"alice pw"}') || fail "alice sign-in request"
+expect_status 204 "$s" "alice sign-in"
+alice_cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$alice_cookie" ] || fail "no session cookie for alice"
+
+s=$(req GET /api/me -H "cookie: $alice_cookie") || fail "alice /api/me request"
+expect_status 200 "$s" "alice /api/me"
+grep -qF '"username":"alice"' "$dir/b" || fail "alice /api/me lacks the username"
+grep -qF '"admin":false' "$dir/b" || fail "alice /api/me flags the Admin"
+
+s=$(req GET /api/users -H "cookie: $alice_cookie") || fail "alice list users request"
+expect_status 403 "$s" "alice lists users"
+s=$(req POST /api/users -H "cookie: $alice_cookie" -H "$json" -d '{"username":"bob","password":"x"}') || fail "alice create user request"
+expect_status 403 "$s" "alice creates a user"
+grep -qF '"error":' "$dir/b" || fail "alice create user: unexpected body: $(cat "$dir/b")"
+
+s=$(req GET /api/users -H "cookie: $cookie") || fail "Admin list users request"
+expect_status 200 "$s" "Admin lists users"
+grep -qF "{\"id\":$alice_id,\"username\":\"alice\"}" "$dir/b" || fail "Admin list lacks alice: $(cat "$dir/b")"
+
 stop
 start
 s=$(req GET /api/me -H "cookie: $cookie") || fail "/api/me after restart request"
 expect_status 200 "$s" "/api/me after restart"
+
+s=$(req GET /api/me -H "cookie: $alice_cookie") || fail "alice /api/me after restart request"
+expect_status 200 "$s" "alice /api/me after restart"
+grep -qF '"username":"alice"' "$dir/b" || fail "alice /api/me after restart lacks the username"
+s=$(req GET /api/users -H "cookie: $cookie") || fail "Admin list users after restart request"
+expect_status 200 "$s" "Admin lists users after restart"
+grep -qF "{\"id\":$alice_id,\"username\":\"alice\"}" "$dir/b" || fail "Admin list after restart lacks alice: $(cat "$dir/b")"
 
 s=$(req POST /api/sign-out -H "cookie: $cookie" -H "$json" -d '{}') || fail "sign-out request"
 expect_status 204 "$s" "sign-out"
