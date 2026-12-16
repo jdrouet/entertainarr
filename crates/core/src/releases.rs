@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::Error;
-use crate::shows::{EpisodeNumber, SeasonNumber, ShowSummary};
+use crate::shows::{EpisodeNumber, SeasonNumber, ShowSummary, TmdbId};
 
 /// A video resolution such as 1080p, stored as its height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +169,39 @@ pub struct Release {
     pub size: u64,
     pub seeders: u32,
     pub link: DownloadLink,
+}
+
+/// A torrent the client can add: its info hash and where its metadata comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Torrent {
     pub hash: InfoHash,
+    pub source: TorrentSource,
+}
+
+/// A magnet link, or the bytes of a `.torrent` file. Both can embed a key-bearing announce
+/// URL, so `Debug` hides them.
+#[derive(Clone, PartialEq, Eq)]
+pub enum TorrentSource {
+    Magnet(DownloadLink),
+    File(Vec<u8>),
+}
+
+impl fmt::Debug for TorrentSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Magnet(_) => f.write_str("Magnet(<redacted>)"),
+            Self::File(bytes) => write!(f, "File({} bytes)", bytes.len()),
+        }
+    }
+}
+
+/// The Episode to look for; the indexer adapter builds its own query strings from it.
+#[derive(Debug, Clone, Copy)]
+pub struct EpisodeQuery<'a> {
+    pub show: TmdbId,
+    pub title: &'a str,
+    pub season: SeasonNumber,
+    pub number: EpisodeNumber,
 }
 
 /// Which Release to download: sizes up to `max_size` bytes, preferred resolution, then fallback.
@@ -230,7 +262,13 @@ pub enum AddError {
 pub trait Indexer: Send + Sync + 'static {
     /// # Errors
     /// Returns [`Error::Indexer`] if the indexer cannot be searched.
-    fn search(&self, query: &str) -> impl Future<Output = Result<Vec<Release>, Error>> + Send;
+    fn search(
+        &self,
+        query: &EpisodeQuery<'_>,
+    ) -> impl Future<Output = Result<Vec<Release>, Error>> + Send;
+    /// # Errors
+    /// Returns [`Error::Indexer`] if the torrent cannot be fetched or its hash read.
+    fn torrent(&self, link: &DownloadLink) -> impl Future<Output = Result<Torrent, Error>> + Send;
 }
 
 /// Port to a torrent client.
@@ -238,7 +276,7 @@ pub trait TorrentClient: Send + Sync + 'static {
     /// # Errors
     /// Returns [`AddError::Rejected`] if the client refused the torrent, and
     /// [`AddError::Unknown`] if the outcome is unknown, so the torrent may be added.
-    fn add(&self, release: &Release) -> impl Future<Output = Result<(), AddError>> + Send;
+    fn add(&self, torrent: &Torrent) -> impl Future<Output = Result<(), AddError>> + Send;
     /// Percent done (0 to 100) for each of the given torrents the client knows.
     ///
     /// # Errors
@@ -261,13 +299,12 @@ mod tests {
             size,
             seeders,
             link: DownloadLink::new("magnet:?xt=urn:btih:x"),
-            hash: InfoHash::parse(HASH).expect("hash"),
         }
     }
 
     fn name(title: &str, first_air: Option<&str>, country: Option<&str>) -> ShowName {
         ShowName::new(&ShowSummary {
-            id: crate::TmdbId::new(1).expect("id"),
+            id: TmdbId::new(1).expect("id"),
             title: title.to_owned(),
             first_air_date: first_air.map(|d| crate::AirDate::parse(d).expect("date")),
             poster_url: None,
@@ -475,6 +512,21 @@ mod tests {
             ..r
         };
         assert!(!format!("{r:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn torrent_source_debug_hides_the_link_and_the_bytes() {
+        let magnet = TorrentSource::Magnet(DownloadLink::new("magnet:?tr=http://t/?key=SECRET"));
+        let file = TorrentSource::File(b"xxSECRETx".to_vec());
+        assert_eq!(format!("{file:?}"), "File(9 bytes)");
+        for source in [magnet, file] {
+            let torrent = Torrent {
+                hash: InfoHash::parse(HASH).expect("hash"),
+                source: source.clone(),
+            };
+            assert!(!format!("{source:?}").contains("SECRET"));
+            assert!(!format!("{torrent:?}").contains("SECRET"));
+        }
     }
 
     #[test]
