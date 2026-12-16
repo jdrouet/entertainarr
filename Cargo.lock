@@ -337,6 +337,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "entertainarr-library"
+version = "0.1.0"
+dependencies = [
+ "entertainarr-core",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "entertainarr-prowlarr"
 version = "0.1.0"
 dependencies = [

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::Error;
 use crate::shows::{Episode, ShowSummary};
 
 /// A file of a completed download: `name` is relative to the download's save path, `path` is where
@@ -59,6 +60,20 @@ impl LibraryPath {
     pub fn components(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(String::as_str)
     }
+}
+
+/// Port to the Library on disk.
+pub trait Library: Send + Sync + 'static {
+    /// Copies `source` to `destination`, creating folders. An existing file there is replaced
+    /// whole, and a failed copy leaves no partial file.
+    ///
+    /// # Errors
+    /// Returns [`Error::Library`] with a message that names no path.
+    fn copy(
+        &self,
+        source: &Path,
+        destination: &LibraryPath,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "avi", "m4v", "mov", "ts", "wmv"];
