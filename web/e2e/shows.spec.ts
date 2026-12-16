@@ -233,6 +233,23 @@ test('a stale search response does not replace newer results', async ({ page }) 
   await expect(subscribeButton(page, 'New Show (2001)')).toBeVisible()
 })
 
+test('the no-match message names the submitted search, not later typing', async ({ page }) => {
+  const pending = hold()
+  await fakeSubscriptions(page, [])
+  await fakeSearch(page, async () => {
+    pending.hit()
+    await pending.released
+    return []
+  })
+  await openShows(page)
+
+  await search(page, 'old')
+  await pending.heldHit
+  await page.getByLabel('Show name').fill('new')
+  await releaseAndSettle(page, '/api/shows', pending.release)
+  await expect(page.getByText('No Shows match "old".')).toBeVisible()
+})
+
 test('a stale list response does not hide a newer Subscription', async ({ page }) => {
   const alpha = fake(101, 'Alpha', 2001)
   const bravo = fake(102, 'Bravo', 2002)

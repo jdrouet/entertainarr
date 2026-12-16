@@ -23,16 +23,17 @@
   async function search(event: SubmitEvent) {
     event.preventDefault()
     const n = ++searches
+    const submitted = query
     searching = true
     searchError = ''
     try {
-      const res = await call('GET', `/api/shows?query=${encodeURIComponent(query)}`)
+      const res = await call('GET', `/api/shows?query=${encodeURIComponent(submitted)}`)
       const body: unknown = res.ok ? await res.json() : null
       if (n !== searches) return
       searching = false
       if (Array.isArray(body) && body.every(isShow)) {
         results = body
-        searched = query
+        searched = submitted
       } else {
         results = null
         if (res.status === 400) searchError = 'Enter a show name.'
