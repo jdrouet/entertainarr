@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use entertainarr_core::{PasswordHash, Username};
+use entertainarr_core::{PasswordHash, ReleaseRules, Resolution, Username};
 use serde::Deserialize;
 
 /// Why the configuration could not be loaded.
@@ -20,6 +20,11 @@ pub(crate) enum Error {
     Toml { at: String },
     #[error("missing {name} (or {var})")]
     Missing {
+        name: &'static str,
+        var: &'static str,
+    },
+    #[error("invalid {name} (or {var})")]
+    Invalid {
         name: &'static str,
         var: &'static str,
     },
@@ -69,6 +74,7 @@ pub(crate) struct Config {
     pub prowlarr_api_key: Secret,
     pub torrent_url: String,
     pub torrent_credentials: Option<(String, Secret)>,
+    pub release_rules: ReleaseRules,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +87,7 @@ struct Raw {
     tmdb: Option<RawTmdb>,
     prowlarr: Option<RawProwlarr>,
     torrent: Option<RawTorrent>,
+    releases: Option<RawReleases>,
 }
 
 #[derive(Default, Deserialize)]
@@ -110,6 +117,15 @@ struct RawTorrent {
     url: Option<String>,
     username: Option<String>,
     password: Option<String>,
+}
+
+// Any TOML value, so a wrong type or a negative size reaches our check instead of failing the decode.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReleases {
+    preferred_resolution: Option<String>,
+    fallback_resolution: Option<String>,
+    max_size_mib: Option<toml::Value>,
 }
 
 fn toml_error(text: &str, e: &toml::de::Error) -> Error {
@@ -187,6 +203,64 @@ fn torrent_credentials(
     }
 }
 
+fn resolution(
+    env: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+    name: &'static str,
+    file: Option<String>,
+    default: Resolution,
+) -> Result<Resolution, Error> {
+    field(env, var, file).map_or(Ok(default), |value| {
+        Resolution::parse(&value).ok_or(Error::Invalid { name, var })
+    })
+}
+
+fn max_size(
+    env: &impl Fn(&str) -> Option<String>,
+    file: Option<&toml::Value>,
+    default: u64,
+) -> Result<u64, Error> {
+    const VAR: &str = "ENTERTAINARR_RELEASES_MAX_SIZE_MIB";
+    let mib = match env(VAR) {
+        Some(value) => value.parse::<u64>().ok(),
+        None => match file {
+            Some(toml::Value::Integer(mib)) => u64::try_from(*mib).ok(),
+            Some(_) => None,
+            None => return Ok(default),
+        },
+    };
+    mib.filter(|mib| *mib > 0)
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+        .ok_or(Error::Invalid {
+            name: "releases.max_size_mib",
+            var: VAR,
+        })
+}
+
+fn release_rules(
+    env: &impl Fn(&str) -> Option<String>,
+    raw: RawReleases,
+) -> Result<ReleaseRules, Error> {
+    let default = ReleaseRules::default();
+    Ok(ReleaseRules {
+        preferred: resolution(
+            env,
+            "ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION",
+            "releases.preferred_resolution",
+            raw.preferred_resolution,
+            default.preferred,
+        )?,
+        fallback: resolution(
+            env,
+            "ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION",
+            "releases.fallback_resolution",
+            raw.fallback_resolution,
+            default.fallback,
+        )?,
+        max_size: max_size(env, raw.max_size_mib.as_ref(), default.max_size)?,
+    })
+}
+
 /// Parses the TOML `text`; each field is the env value, else the file value, else the default.
 ///
 /// # Errors
@@ -197,6 +271,7 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
     let tmdb = raw.tmdb.unwrap_or_default();
     let prowlarr = raw.prowlarr.unwrap_or_default();
     let torrent = raw.torrent.unwrap_or_default();
+    let release_rules = release_rules(&env, raw.releases.unwrap_or_default())?;
     let access_token = secret(
         &env,
         "ENTERTAINARR_TMDB_ACCESS_TOKEN",
@@ -246,6 +321,7 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         prowlarr_api_key,
         torrent_url,
         torrent_credentials: torrent_credentials(&env, torrent.username, torrent.password)?,
+        release_rules,
     })
 }
 
@@ -422,6 +498,115 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         assert_eq!(c.tmdb_base_url, "https://api.themoviedb.org");
     }
 
+    const RELEASES: &str = "\n[releases]\npreferred_resolution = \"2160p\"\nfallback_resolution = \"1080p\"\nmax_size_mib = 4096\n";
+
+    fn rules(c: &Config) -> (String, String, u64) {
+        let r = &c.release_rules;
+        (r.preferred.to_string(), r.fallback.to_string(), r.max_size)
+    }
+
+    #[test]
+    fn releases_default_to_1080p_720p_2048_mib() {
+        let c = parse(FULL, env_of(&[])).expect("parse");
+        assert_eq!(rules(&c), ("1080p".into(), "720p".into(), 2_147_483_648));
+    }
+
+    #[test]
+    fn release_rules_from_file_and_env() {
+        let text = format!("{FULL}{RELEASES}");
+        let c = parse(&text, env_of(&[])).expect("parse");
+        let file = ("2160p".to_owned(), "1080p".to_owned(), 4_294_967_296);
+        assert_eq!(rules(&c), file);
+        let rows = [
+            ("ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION", "720p"),
+            ("ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION", "480p"),
+            ("ENTERTAINARR_RELEASES_MAX_SIZE_MIB", "1"),
+        ];
+        let wants = [
+            ("720p".to_owned(), file.1.clone(), file.2),
+            (file.0.clone(), "480p".to_owned(), file.2),
+            (file.0.clone(), file.1.clone(), 1_048_576),
+        ];
+        for (row, want) in rows.iter().zip(wants) {
+            let c = parse(&text, env_of(&[*row])).expect("parse");
+            assert_eq!(rules(&c), want, "{}", row.0);
+        }
+    }
+
+    #[test]
+    fn invalid_release_rules_name_the_key() {
+        let file_rows = [
+            (
+                "releases.preferred_resolution",
+                "preferred_resolution = \"1080\"",
+            ),
+            (
+                "releases.fallback_resolution",
+                "fallback_resolution = \"720\"",
+            ),
+            ("releases.max_size_mib", "max_size_mib = 0"),
+            ("releases.max_size_mib", "max_size_mib = -1"),
+            ("releases.max_size_mib", "max_size_mib = 1.5"),
+            ("releases.max_size_mib", "max_size_mib = \"2048\""),
+            (
+                "releases.max_size_mib",
+                "max_size_mib = 9223372036854775807",
+            ),
+        ];
+        let env_rows = [
+            (
+                "releases.max_size_mib",
+                "ENTERTAINARR_RELEASES_MAX_SIZE_MIB",
+                "abc",
+            ),
+            (
+                "releases.max_size_mib",
+                "ENTERTAINARR_RELEASES_MAX_SIZE_MIB",
+                "0",
+            ),
+            (
+                "releases.max_size_mib",
+                "ENTERTAINARR_RELEASES_MAX_SIZE_MIB",
+                "18446744073709551615",
+            ),
+            (
+                "releases.preferred_resolution",
+                "ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION",
+                "1080",
+            ),
+            (
+                "releases.fallback_resolution",
+                "ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION",
+                "1080",
+            ),
+        ];
+        let mut cases = Vec::new();
+        for (name, line) in file_rows {
+            let text = format!("{FULL}\n[releases]\n{line}\n");
+            let value = line
+                .split(" = ")
+                .nth(1)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_owned();
+            cases.push((name, text, vec![], value));
+        }
+        for (name, var, value) in env_rows {
+            cases.push((name, FULL.to_owned(), vec![(var, value)], value.to_owned()));
+        }
+        for (name, text, env, value) in cases {
+            let err = parse(&text, env_of(&env)).expect_err(name);
+            assert!(
+                matches!(err, Error::Invalid { .. }),
+                "{name} {value}: {err:?}"
+            );
+            assert!(err.to_string().contains(name), "{err}");
+            for shown in [err.to_string(), format!("{err:?}")] {
+                assert!(!shown.contains(&value), "{shown}");
+            }
+        }
+    }
+
     #[test]
     fn malformed_and_unknown() {
         let cases = [
@@ -434,6 +619,9 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         for text in cases {
             assert!(parse(&text, env_of(&[])).is_err(), "{text}");
         }
+        let unknown_releases_key = format!("{FULL}\n[releases]\ncolour = 1\n");
+        let err = parse(&unknown_releases_key, env_of(&[])).expect_err("unknown releases key");
+        assert!(matches!(err, Error::Toml { .. }), "{err:?}");
         let unknown_tmdb_key = FULL.replace("[tmdb]\n", "[tmdb]\ncolour = 1\n");
         let err = parse(&unknown_tmdb_key, env_of(&[])).expect_err("unknown tmdb key");
         assert!(matches!(err, Error::Toml { .. }), "{err:?}");

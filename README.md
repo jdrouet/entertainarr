@@ -49,24 +49,29 @@ password = "..."
 
 Each key can be overridden by an environment variable, which takes precedence over the file.
 
-| Key                   | Environment variable               | Default                      |
-| --------------------- | ---------------------------------- | ---------------------------- |
-| `listen`              | `ENTERTAINARR_LISTEN`              | required                     |
-| `database`            | `ENTERTAINARR_DATABASE`            | required                     |
-| `web_dir`             | `ENTERTAINARR_WEB_DIR`             | `web/dist`                   |
-| `admin.username`      | `ENTERTAINARR_ADMIN_USERNAME`      | required                     |
-| `admin.password_hash` | `ENTERTAINARR_ADMIN_PASSWORD_HASH` | required                     |
-| `tmdb.base_url`       | `ENTERTAINARR_TMDB_BASE_URL`       | `https://api.themoviedb.org` |
-| `tmdb.access_token`   | `ENTERTAINARR_TMDB_ACCESS_TOKEN`   | required                     |
-| `prowlarr.url`        | `ENTERTAINARR_PROWLARR_URL`        | required                     |
-| `prowlarr.api_key`    | `ENTERTAINARR_PROWLARR_API_KEY`    | required                     |
-| `torrent.url`         | `ENTERTAINARR_TORRENT_URL`         | required                     |
-| `torrent.username`    | `ENTERTAINARR_TORRENT_USERNAME`    | none                         |
-| `torrent.password`    | `ENTERTAINARR_TORRENT_PASSWORD`    | none                         |
+| Key                             | Environment variable                         | Default                      |
+| ------------------------------- | -------------------------------------------- | ---------------------------- |
+| `listen`                        | `ENTERTAINARR_LISTEN`                        | required                     |
+| `database`                      | `ENTERTAINARR_DATABASE`                      | required                     |
+| `web_dir`                       | `ENTERTAINARR_WEB_DIR`                       | `web/dist`                   |
+| `admin.username`                | `ENTERTAINARR_ADMIN_USERNAME`                | required                     |
+| `admin.password_hash`           | `ENTERTAINARR_ADMIN_PASSWORD_HASH`           | required                     |
+| `tmdb.base_url`                 | `ENTERTAINARR_TMDB_BASE_URL`                 | `https://api.themoviedb.org` |
+| `tmdb.access_token`             | `ENTERTAINARR_TMDB_ACCESS_TOKEN`             | required                     |
+| `prowlarr.url`                  | `ENTERTAINARR_PROWLARR_URL`                  | required                     |
+| `prowlarr.api_key`              | `ENTERTAINARR_PROWLARR_API_KEY`              | required                     |
+| `torrent.url`                   | `ENTERTAINARR_TORRENT_URL`                   | required                     |
+| `torrent.username`              | `ENTERTAINARR_TORRENT_USERNAME`              | none                         |
+| `torrent.password`              | `ENTERTAINARR_TORRENT_PASSWORD`              | none                         |
+| `releases.preferred_resolution` | `ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION` | `1080p`                      |
+| `releases.fallback_resolution`  | `ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION`  | `720p`                       |
+| `releases.max_size_mib`         | `ENTERTAINARR_RELEASES_MAX_SIZE_MIB`         | `2048`                       |
 
 `tmdb.access_token` is a TMDB API Read Access Token. The app refuses to start without it.
 
 The `[prowlarr]` and `[torrent]` sections are both required, and the app refuses to start without them. The torrent username and password are optional, but set both or neither. The Prowlarr and torrent base URLs must be exact, because the app follows no redirects. Both URLs must be `http` or `https`.
+
+The optional `[releases]` section sets the Release rules: resolutions like `720p`, and the maximum size in MiB. A bad value stops the boot.
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 

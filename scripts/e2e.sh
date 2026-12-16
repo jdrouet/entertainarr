@@ -30,11 +30,13 @@ expect_status() {
 
 # An env override from the caller must not mask what the config file says.
 app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
-  -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD)
+  -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD
+  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB)
 
+# Extra arguments are env assignments for this start; $config picks the file.
 start() {
   log="$dir/log.$((++n))"
-  ENTERTAINARR_CONFIG="$dir/config.toml" "${app_env[@]}" "$bin" 2>"$log" &
+  ENTERTAINARR_CONFIG="${config:-$dir/config.toml}" "${app_env[@]}" "$@" "$bin" 2>"$log" &
   pid=$!
   addr=
   for _ in $(seq 50); do
@@ -263,6 +265,23 @@ s=$(req POST /api/sign-out -H "cookie: $cookie" -H "$json" -d '{}') || fail "sig
 expect_status 204 "$s" "sign-out"
 s=$(req GET /api/me -H "cookie: $cookie") || fail "/api/me after sign-out request"
 expect_status 401 "$s" "/api/me after sign-out"
+
+# An env var overrides the file's Release rules: 720p is preferred, so the 720p torrent file is sent.
+stop
+sed "s|^database = .*|database = \"$dir/rules.sqlite\"|" "$dir/config.toml" >"$dir/rules.toml"
+config="$dir/rules.toml"
+start ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION=720p
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "rules sign-in request"
+expect_status 204 "$s" "rules sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the rules run"
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "rules subscribe request"
+expect_status 201 "$s" "rules subscribe"
+wait_episodes "rules"
+seen=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "rules: adds request"
+[ "$seen" = '["magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "file:8aa9d3c65b0164d222d9b2527a70f125668575ef"]' ] || fail "rules: unexpected adds: $seen"
+stop
+config=
 
 sed 's|^password_hash = .*|password_hash = "not-a-hash"|' "$dir/config.toml" >"$dir/bad.toml"
 status=0
