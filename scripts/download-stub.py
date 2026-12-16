@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test-only Prowlarr and qBittorrent stand-in; --auth makes qBittorrent require the e2e login."""
+import hashlib
 import http.server
 import json
 import re
@@ -10,6 +11,8 @@ API_KEY = "e2e-prowlarr-key"
 COOKIE = "SID=e2e"
 LOGIN = {"username": ["e2e"], "password": ["e2e-torrent-pw"]}
 GIB = 1 << 30
+TORRENT = b"d8:announce10:http://t/a4:infod6:lengthi1e4:name1:aee"
+FILE_HASH = hashlib.sha1(TORRENT[TORRENT.index(b"4:info") + 6 : -1]).hexdigest()
 auth = "--auth" in sys.argv[1:]
 adds = []
 
@@ -20,7 +23,7 @@ def magnet(char):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body, headers=()):
-        data = body.encode()
+        data = body if isinstance(body, bytes) else body.encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         for name, value in headers:
@@ -50,18 +53,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.reply(401, "{}")
             found = "S01E01" in query.get("query", [""])[0]
             return self.reply(200, json.dumps(self.releases() if found else []))
+        if url.path == "/stub/release.torrent":
+            if query.get("apikey") != [API_KEY]:
+                return self.reply(401, "{}")
+            return self.reply(200, TORRENT)
         if url.path == "/stub/adds":
             return self.reply(200, json.dumps(adds))
         if url.path == "/api/v2/torrents/info":
             if not self.authorised():
                 return self.reply(403, "Forbidden")
             wanted = query.get("hashes", [""])[0].split("|")
-            added = [m.group(1).lower() for m in map(re.compile(r"btih:(\w{40})").search, adds) if m]
+            added = [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds) if m]
             return self.reply(200, json.dumps([{"hash": h, "progress": 0.42} for h in wanted if h in added]))
         self.reply(404, "{}")
 
     def do_POST(self):
-        form = parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        multipart = self.headers.get("Content-Type", "").startswith("multipart/")
+        form = {} if multipart else parse_qs(raw.decode())
         path = urlsplit(self.path).path
         if path == "/api/v2/auth/login":
             if form != LOGIN:
@@ -71,6 +80,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not self.authorised():
                 return self.reply(403, "Forbidden")
             adds.extend(form.get("urls", []))
+            if TORRENT in raw:
+                adds.append("file:" + FILE_HASH)
             return self.reply(200, "Ok.")
         self.reply(404, "{}")
 

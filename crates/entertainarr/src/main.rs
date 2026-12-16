@@ -10,9 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use entertainarr_core::{
-    Admin, Auth, Downloads, Error, ReleaseRules, Subscriptions, hash_password,
-};
+use entertainarr_core::{Admin, Auth, Downloads, Error, Subscriptions, hash_password};
 use entertainarr_http::router;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
@@ -78,7 +76,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
         prowlarr,
         qbittorrent,
-        ReleaseRules::default(),
+        config.release_rules,
         now,
     ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
