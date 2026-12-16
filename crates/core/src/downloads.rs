@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Error;
-use crate::releases::{AddError, EpisodeQuery, Indexer, ReleaseRules, ShowName, TorrentClient};
+use crate::releases::{
+    AddError, EpisodeQuery, Indexer, InfoHash, ReleaseRules, ShowName, TorrentClient,
+};
 use crate::shows::{
-    AirDate, EpisodeNumber, EpisodeStatus, LastSearch, SearchOutcome, SeasonNumber, ShowStore,
-    ShowSummary, TmdbId,
+    AirDate, Episode, EpisodeNumber, EpisodeStatus, LastSearch, SearchOutcome, SeasonNumber,
+    ShowStore, ShowSummary, TmdbId,
 };
 
 type Key = (SeasonNumber, EpisodeNumber);
@@ -21,6 +23,22 @@ pub struct Downloads<S, I, C> {
     rules: ReleaseRules,
     now: fn() -> i64,
     searching: Mutex<BTreeMap<TmdbId, BTreeSet<Key>>>,
+}
+
+/// Where a Wanted Episode stands in its download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Download {
+    Searching,
+    /// `progress` is a percentage, `None` while the client does not report it.
+    Downloading {
+        progress: Option<u8>,
+    },
+    NotFound {
+        searched_at: i64,
+    },
+    Failed {
+        searched_at: i64,
+    },
 }
 
 /// Clears a Show's running mark when dropped, even before its task is polled.
@@ -108,6 +126,79 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         Ok(Some(async move {
             running.downloads.run(&summary, &todo).await;
         }))
+    }
+
+    /// Each Episode with its status and, if Wanted, its download state. Progress comes live
+    /// from the torrent client, and reads `None` when the client does not answer.
+    ///
+    /// # Errors
+    /// `UnknownShow` if not subscribed, `Clock` if the clock is out of range, or a store error.
+    pub async fn episodes(
+        &self,
+        id: TmdbId,
+    ) -> Result<Vec<(Episode, EpisodeStatus, Option<Download>)>, Error> {
+        let episodes = self
+            .store
+            .show_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)?;
+        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
+        // Snapshot before reading the store: a run stores each result before unmarking it.
+        let running = self
+            .searching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let searches = self.store.searches(id).await?;
+        let mut rows = Vec::new();
+        for (e, in_library) in episodes {
+            let status = EpisodeStatus::of(in_library, e.air_date, today);
+            let last = searches
+                .iter()
+                .find(|(season, number, _)| (*season, *number) == (e.season, e.number))
+                .map(|(.., last)| last);
+            let (download, hash) = match (status, last) {
+                (EpisodeStatus::Wanted, _) if running.contains(&(e.season, e.number)) => {
+                    (Some(Download::Searching), None)
+                }
+                (EpisodeStatus::Wanted, Some(last)) => match &last.outcome {
+                    SearchOutcome::Sent(hash) => (None, Some(hash)),
+                    SearchOutcome::Failed => (
+                        Some(Download::Failed {
+                            searched_at: last.at,
+                        }),
+                        None,
+                    ),
+                    SearchOutcome::NotFound => (
+                        Some(Download::NotFound {
+                            searched_at: last.at,
+                        }),
+                        None,
+                    ),
+                },
+                _ => (None, None),
+            };
+            rows.push((e, status, download, hash));
+        }
+        let sent: Vec<InfoHash> = rows.iter().filter_map(|r| r.3.cloned()).collect();
+        let progress = if sent.is_empty() {
+            Vec::new()
+        } else {
+            self.client.progress(&sent).await.unwrap_or_default()
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(e, status, download, hash)| {
+                let download = hash.map_or(download, |hash| {
+                    Some(Download::Downloading {
+                        progress: progress.iter().find(|(h, _)| h == hash).map(|(_, p)| *p),
+                    })
+                });
+                (e, status, download)
+            })
+            .collect())
     }
 
     /// Stops at a store error. After an indexer or client failure, the remaining Episodes
@@ -203,6 +294,9 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
+
     use crate::block_on;
     use crate::fakes::{FakeClient, FakeIndexer, FakeStore, hash};
     use crate::{CountryCode, DownloadLink, Episode, Release};
@@ -339,7 +433,7 @@ mod tests {
         LastSearch { at: NOW, outcome }
     }
 
-    fn added(rig: &Rig) -> Vec<crate::InfoHash> {
+    fn added(rig: &Rig) -> Vec<InfoHash> {
         let adds = rig.client.adds.lock().expect("lock");
         adds.iter().map(|t| t.hash.clone()).collect()
     }
@@ -660,5 +754,185 @@ mod tests {
             Some(at_now(SearchOutcome::NotFound))
         );
         assert!(rig.indexer.fetched.lock().expect("lock").is_empty());
+    }
+
+    fn store_search(rig: &Rig, number: u16, outcome: SearchOutcome) {
+        let (season, number) = key(1, number);
+        let search = LastSearch { at: 10, outcome };
+        let mut searches = rig.store.searches.lock().expect("lock");
+        searches.insert((7, season, number), search);
+    }
+
+    fn states(rig: &Rig) -> Vec<Option<Download>> {
+        let episodes = block_on(rig.downloads.episodes(show_id())).expect("episodes");
+        episodes
+            .into_iter()
+            .map(|(.., download)| download)
+            .collect()
+    }
+
+    fn progress_calls(rig: &Rig) -> Vec<Vec<InfoHash>> {
+        rig.client.progress_calls.lock().expect("lock").clone()
+    }
+
+    fn downloading(progress: Option<u8>) -> Download {
+        Download::Downloading { progress }
+    }
+
+    #[test]
+    fn wanted_episodes_show_their_last_search() {
+        let episodes = vec![
+            episode(1, Some("2024-06-01")),
+            episode(2, Some("2024-06-01")),
+            episode(3, Some("2024-06-01")),
+        ];
+        let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+        store_search(&rig, 1, SearchOutcome::NotFound);
+        store_search(&rig, 2, SearchOutcome::Failed);
+        assert_eq!(
+            states(&rig),
+            [
+                Some(Download::NotFound { searched_at: 10 }),
+                Some(Download::Failed { searched_at: 10 }),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn running_search_shows_searching_until_each_result_is_stored() {
+        let rig = rig();
+        offer_both(&rig);
+        rig.client.held.lock().expect("lock").push(hash(2));
+        let task = block_on(rig.downloads.search(show_id()))
+            .expect("search")
+            .expect("started");
+        let mut task = Box::pin(task);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            states(&rig),
+            [Some(downloading(None)), Some(Download::Searching)]
+        );
+        rig.client.held.lock().expect("lock").clear();
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(
+            states(&rig),
+            [Some(downloading(None)), Some(downloading(None))]
+        );
+    }
+
+    #[test]
+    fn sent_episode_shows_client_progress() {
+        let rig = rig();
+        store_search(&rig, 1, SearchOutcome::Sent(hash(1)));
+        *rig.client.listed.lock().expect("lock") = vec![(hash(1), 42)];
+        assert_eq!(states(&rig), [Some(downloading(Some(42))), None]);
+        assert_eq!(progress_calls(&rig), [[hash(1)]]);
+    }
+
+    #[test]
+    fn client_down_or_unknown_hash_shows_downloading_without_progress() {
+        let rig = rig();
+        store_search(&rig, 1, SearchOutcome::Sent(hash(1)));
+        store_search(&rig, 2, SearchOutcome::Sent(hash(2)));
+        *rig.client.listed.lock().expect("lock") = vec![(hash(1), 10)];
+        *rig.client.progress_down.lock().expect("lock") = true;
+        assert_eq!(
+            states(&rig),
+            [Some(downloading(None)), Some(downloading(None))]
+        );
+        *rig.client.progress_down.lock().expect("lock") = false;
+        assert_eq!(
+            states(&rig),
+            [Some(downloading(Some(10))), Some(downloading(None))]
+        );
+    }
+
+    #[test]
+    fn no_download_means_no_client_call() {
+        let rig = rig();
+        store_search(&rig, 1, SearchOutcome::NotFound);
+        assert_eq!(states(&rig).len(), 2);
+        assert_eq!(progress_calls(&rig), Vec::<Vec<InfoHash>>::new());
+    }
+
+    #[test]
+    fn download_state_is_only_on_wanted_episodes() {
+        let mut in_library = episode(1, Some("2024-06-01"));
+        in_library.1 = true;
+        let episodes = vec![
+            in_library,
+            episode(2, Some("2030-01-01")),
+            episode(3, Some("2024-06-01")),
+        ];
+        let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+        store_search(&rig, 1, SearchOutcome::Sent(hash(1)));
+        store_search(&rig, 2, SearchOutcome::NotFound);
+        store_search(&rig, 3, SearchOutcome::Sent(hash(3)));
+        let rows = block_on(rig.downloads.episodes(show_id())).expect("episodes");
+        let statuses: Vec<_> = rows.iter().map(|r| r.1).collect();
+        assert_eq!(
+            statuses,
+            [
+                EpisodeStatus::Library,
+                EpisodeStatus::NotAired,
+                EpisodeStatus::Wanted
+            ]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            [None, None, Some(downloading(None))]
+        );
+        assert_eq!(progress_calls(&rig), [[hash(3)]]);
+    }
+
+    #[test]
+    fn one_episode_list_reads_the_clock_once() {
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn counted() -> i64 {
+            READS.fetch_add(1, Ordering::SeqCst);
+            NOW
+        }
+        let rig = rig();
+        store_search(&rig, 1, SearchOutcome::Sent(hash(1)));
+        let downloads = Downloads::new(
+            rig.store.clone(),
+            rig.indexer.clone(),
+            rig.client.clone(),
+            ReleaseRules::default(),
+            counted,
+        );
+        block_on(downloads.episodes(show_id())).expect("episodes");
+        assert_eq!(READS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn clock_out_of_range_is_an_error() {
+        fn broken() -> i64 {
+            i64::MAX
+        }
+        let rig = rig();
+        let downloads = Downloads::new(
+            rig.store.clone(),
+            rig.indexer.clone(),
+            rig.client.clone(),
+            ReleaseRules::default(),
+            broken,
+        );
+        assert!(matches!(
+            block_on(downloads.episodes(show_id())),
+            Err(Error::Clock)
+        ));
+    }
+
+    #[test]
+    fn episodes_of_an_unknown_show_is_an_error() {
+        let rig = rig();
+        let unknown = TmdbId::new(9).expect("id");
+        assert!(matches!(
+            block_on(rig.downloads.episodes(unknown)),
+            Err(Error::UnknownShow)
+        ));
     }
 }

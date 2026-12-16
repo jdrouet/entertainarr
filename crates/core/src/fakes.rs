@@ -1,4 +1,4 @@
-//! In-memory fakes of the ports. They never return `Pending`, so `block_on` drives them.
+//! In-memory fakes of the ports. Only a held `add` returns `Pending`, so `block_on` drives the rest.
 #![expect(
     clippy::unused_async_trait_impl,
     reason = "fakes keep the async signature of the port"
@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use crate::{
     AddError, DownloadLink, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer, InfoHash,
@@ -183,21 +184,41 @@ impl Indexer for FakeIndexer {
     }
 }
 
-/// Records every `add` and answers with `result`: `None` is success.
+/// Records every `add` and answers with `result`: `None` is success. `add` stays pending while
+/// its hash is in `held`. `progress` answers `listed`, or fails if `progress_down`.
 #[derive(Clone, Default)]
 pub(crate) struct FakeClient {
     pub(crate) adds: Arc<Mutex<Vec<Torrent>>>,
     pub(crate) result: Arc<Mutex<Option<AddError>>>,
     pub(crate) log: Log,
+    pub(crate) held: Arc<Mutex<Vec<InfoHash>>>,
+    pub(crate) listed: Arc<Mutex<Vec<(InfoHash, u8)>>>,
+    pub(crate) progress_down: Arc<Mutex<bool>>,
+    pub(crate) progress_calls: Arc<Mutex<Vec<Vec<InfoHash>>>>,
 }
 
 impl TorrentClient for FakeClient {
     async fn add(&self, torrent: &Torrent) -> Result<(), AddError> {
         self.log.lock().expect("lock").push("add");
+        std::future::poll_fn(|_| {
+            if self.held.lock().expect("lock").contains(&torrent.hash) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
         self.adds.lock().expect("lock").push(torrent.clone());
         self.result.lock().expect("lock").map_or(Ok(()), Err)
     }
-    async fn progress(&self, _: &[InfoHash]) -> Result<Vec<(InfoHash, u8)>, Error> {
-        Ok(vec![])
+    async fn progress(&self, hashes: &[InfoHash]) -> Result<Vec<(InfoHash, u8)>, Error> {
+        self.progress_calls
+            .lock()
+            .expect("lock")
+            .push(hashes.to_vec());
+        if *self.progress_down.lock().expect("lock") {
+            return Err(Error::TorrentClient);
+        }
+        Ok(self.listed.lock().expect("lock").clone())
     }
 }
