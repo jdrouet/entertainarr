@@ -188,6 +188,8 @@ impl EpisodeStatus {
 
 /// Port to the source of Show data.
 pub trait Metadata: Send + Sync + 'static {
+    /// The query arrives trimmed and non-empty. No match is `Ok` with an empty list.
+    ///
     /// # Errors
     /// Returns [`Error::Metadata`] if the source fails.
     fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, Error>;
@@ -202,6 +204,7 @@ pub trait Metadata: Send + Sync + 'static {
 pub trait ShowStore: Send + Sync + 'static {
     /// Stores the Show and its Episodes as one Subscription; `false`, with nothing changed,
     /// if its TMDB id is already stored. Atomic: of concurrent calls for one id, one returns `true`.
+    /// On error, nothing is stored.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -233,6 +236,8 @@ impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
         }
     }
 
+    /// Searches the metadata source for Shows matching the trimmed query.
+    ///
     /// # Errors
     /// `EmptyQuery` for a blank query, before the source is asked, or a metadata error.
     pub fn search(&self, query: &str) -> Result<Vec<ShowSummary>, Error> {
@@ -254,6 +259,8 @@ impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
         self.store.insert_show(&show)
     }
 
+    /// Lists the subscribed Shows ordered by title, then id.
+    ///
     /// # Errors
     /// Returns an error if the store fails.
     pub fn list(&self) -> Result<Vec<ShowSummary>, Error> {
@@ -397,6 +404,14 @@ mod tests {
         store.rows.lock().expect("lock").get(&id_).cloned()
     }
 
+    fn regular_breaking_bad_episodes() -> Vec<(Episode, bool)> {
+        vec![
+            (episode(1, 1, Some("2008-01-20")), false),
+            (episode(1, 2, Some("2008-01-27")), false),
+            (episode(2, 1, None), false),
+        ]
+    }
+
     #[test]
     fn search_sends_the_trimmed_query_and_returns_matches() {
         let (subs, metadata, _) = subs();
@@ -433,13 +448,7 @@ mod tests {
             [summary(1396, "Breaking Bad", Some("p1"))]
         );
         let (_, episodes) = stored(&store, 1396).expect("stored");
-        let expected = [
-            episode(1, 1, Some("2008-01-20")),
-            episode(1, 2, Some("2008-01-27")),
-            episode(2, 1, None),
-        ]
-        .map(|e| (e, false));
-        assert_eq!(episodes, expected);
+        assert_eq!(episodes, regular_breaking_bad_episodes());
     }
 
     #[test]
@@ -456,7 +465,7 @@ mod tests {
             [summary(1396, "Breaking Bad", Some("p1"))]
         );
         let (_, episodes) = stored(&store, 1396).expect("stored");
-        assert_eq!(episodes.len(), 3);
+        assert_eq!(episodes, regular_breaking_bad_episodes());
     }
 
     #[test]
