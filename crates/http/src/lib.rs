@@ -485,9 +485,9 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        AddError, Admin, DownloadLink, EpisodeNumber, EpisodeQuery, InfoHash, LastSearch,
-        PasswordHash, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, Torrent,
-        User, UserId, Username, hash_password,
+        AddError, Admin, DownloadLink, DownloadedFile, EpisodeNumber, EpisodeQuery, InfoHash,
+        LastSearch, PasswordHash, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session,
+        Show, Torrent, User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -769,6 +769,9 @@ mod tests {
                 .filter(|h| **h == self.known)
                 .map(|h| (h.clone(), 42))
                 .collect())
+        }
+        async fn files(&self, _: &InfoHash) -> Result<Vec<DownloadedFile>, Error> {
+            Ok(Vec::new())
         }
     }
 

@@ -5,15 +5,17 @@
 )]
 
 use std::fmt;
+use std::path::{Component, PathBuf};
 use std::time::Duration;
 
 use entertainarr_core::{
-    AddError, Error as CoreError, InfoHash, Torrent, TorrentClient, TorrentSource,
+    AddError, DownloadedFile, Error as CoreError, InfoHash, Torrent, TorrentClient, TorrentSource,
 };
 use reqwest::header::{COOKIE, HeaderValue, SET_COOKIE};
 use reqwest::multipart::{Form, Part};
 use reqwest::{RequestBuilder, Url};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -105,6 +107,27 @@ impl QBittorrent {
             _ => Err(()),
         }
     }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        key: &str,
+        hash: &InfoHash,
+        cookie: Option<HeaderValue>,
+    ) -> Result<T, CoreError> {
+        let request = self
+            .client
+            .get(self.url(path))
+            .query(&[(key, hash.as_str())]);
+        let response = with_cookie(request, cookie)
+            .send()
+            .await
+            .map_err(|_| CoreError::TorrentClient)?;
+        if !response.status().is_success() {
+            return Err(CoreError::TorrentClient);
+        }
+        response.json().await.map_err(|_| CoreError::TorrentClient)
+    }
 }
 
 fn with_cookie(request: RequestBuilder, cookie: Option<HeaderValue>) -> RequestBuilder {
@@ -176,6 +199,52 @@ impl TorrentClient for QBittorrent {
             .filter(|(hash, _)| hashes.contains(hash))
             .collect())
     }
+
+    async fn files(&self, hash: &InfoHash) -> Result<Vec<DownloadedFile>, CoreError> {
+        let cookie = self.login().await.map_err(|()| CoreError::TorrentClient)?;
+        let torrents: Vec<InfoEntry> = self
+            .get_json("api/v2/torrents/info", "hashes", hash, cookie.clone())
+            .await?;
+        let save_path = torrents
+            .into_iter()
+            .find(|torrent| InfoHash::parse(&torrent.hash).as_ref() == Some(hash))
+            .map(|torrent| PathBuf::from(torrent.save_path))
+            .filter(|path| path.is_absolute())
+            .ok_or(CoreError::TorrentClient)?;
+        let listed: Vec<ListedFile> = self
+            .get_json("api/v2/torrents/files", "hash", hash, cookie)
+            .await?;
+        listed
+            .into_iter()
+            .filter(|file| file.progress >= 1.0)
+            .map(|file| {
+                let name = PathBuf::from(file.name);
+                let safe = !name.as_os_str().is_empty()
+                    && name
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)));
+                safe.then(|| DownloadedFile {
+                    path: save_path.join(&name),
+                    name,
+                    size: file.size,
+                })
+                .ok_or(CoreError::TorrentClient)
+            })
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct InfoEntry {
+    hash: String,
+    save_path: String,
+}
+
+#[derive(Deserialize)]
+struct ListedFile {
+    name: String,
+    size: u64,
+    progress: f64,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +268,7 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use entertainarr_core::DownloadLink;
@@ -565,5 +635,110 @@ mod tests {
             }
         }
         stub.finish();
+    }
+
+    fn info(save_path: &str) -> Reply {
+        ok(&format!(r#"[{{"hash":"{A}","save_path":"{save_path}"}}]"#))
+    }
+
+    fn listing(files: &[(&str, u64, f64)]) -> Reply {
+        let rows: Vec<_> = files
+            .iter()
+            .map(|(name, size, progress)| {
+                format!(r#"{{"name":"{name}","size":{size},"progress":{progress}}}"#)
+            })
+            .collect();
+        ok(&format!("[{}]", rows.join(",")))
+    }
+
+    async fn files_of(
+        stub: &Stub,
+        credentials: Option<(&str, &str)>,
+    ) -> Result<Vec<DownloadedFile>, CoreError> {
+        let hash = InfoHash::parse(A).expect("hash");
+        within(stub.client(credentials).files(&hash)).await
+    }
+
+    #[tokio::test]
+    async fn files_are_listed_under_the_save_path_with_one_login() {
+        let stub = stub(vec![
+            login_ok(),
+            info("/data/dl"),
+            listing(&[("show/ep.mkv", 7, 1.0), ("ep.srt", 3, 1.0)]),
+        ])
+        .await;
+        let found = files_of(&stub, CREDS).await.expect("files");
+        let seen = stub.finish();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].target(), LOGIN);
+        assert_eq!(
+            seen[1].target(),
+            format!("/api/v2/torrents/info?hashes={A}")
+        );
+        assert_eq!(seen[2].target(), format!("/api/v2/torrents/files?hash={A}"));
+        for request in &seen[1..] {
+            assert_eq!(request.header("cookie"), Some("QBT_SID_8080=abc"));
+        }
+        let file = |name: &str, size| DownloadedFile {
+            name: PathBuf::from(name),
+            path: Path::new("/data/dl").join(name),
+            size,
+        };
+        assert_eq!(found, [file("show/ep.mkv", 7), file("ep.srt", 3)]);
+    }
+
+    #[tokio::test]
+    async fn unfinished_files_are_left_out() {
+        let stub = stub(vec![
+            info("/data/dl"),
+            listing(&[("a.mkv", 1, 0.99), ("b.mkv", 2, 1.0)]),
+        ])
+        .await;
+        let found = files_of(&stub, None).await.expect("files");
+        stub.finish();
+        let names: Vec<_> = found.iter().map(|file| file.name.clone()).collect();
+        assert_eq!(names, [PathBuf::from("b.mkv")]);
+    }
+
+    #[tokio::test]
+    async fn file_name_that_is_empty_or_leaves_the_save_path_is_an_error() {
+        for name in ["", "../x.mkv", "/etc/x.mkv"] {
+            let stub = stub(vec![info("/data/dl"), listing(&[(name, 1, 1.0)])]).await;
+            let result = files_of(&stub, None).await;
+            stub.finish();
+            assert!(matches!(result, Err(CoreError::TorrentClient)), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_hash_relative_save_path_or_failed_request_is_an_error() {
+        let rows = [
+            vec![ok("[]"), listing(&[("a.mkv", 1, 1.0)])],
+            vec![info("rel"), listing(&[("a.mkv", 1, 1.0)])],
+            vec![info("/data/dl"), http("404 Not Found", "", "[]")],
+            vec![info("/data/dl"), ok("not json")],
+            vec![
+                ok(&format!(r#"[{{"hash":"{B}","save_path":"/data/dl"}}]"#)),
+                listing(&[("a.mkv", 1, 1.0)]),
+            ],
+        ];
+        for (row, replies) in rows.into_iter().enumerate() {
+            let stub = stub(replies).await;
+            let result = files_of(&stub, None).await;
+            stub.finish();
+            assert!(matches!(result, Err(CoreError::TorrentClient)), "row {row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_credentials_files_sends_no_login() {
+        let stub = stub(vec![info("/data/dl"), listing(&[])]).await;
+        let result = files_of(&stub, None).await;
+        let seen = stub.finish();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].target().starts_with("/api/v2/torrents/info?"));
+        assert_eq!(seen[0].header("cookie"), None);
+        assert_eq!(seen[1].header("cookie"), None);
+        assert_eq!(result.expect("files"), Vec::new());
     }
 }

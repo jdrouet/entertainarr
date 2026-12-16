@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
-    AddError, DownloadLink, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer, InfoHash,
-    LastSearch, Release, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, TmdbId,
-    Torrent, TorrentClient, TorrentSource,
+    AddError, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer,
+    InfoHash, LastSearch, Release, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary,
+    TmdbId, Torrent, TorrentClient, TorrentSource,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -224,5 +224,8 @@ impl TorrentClient for FakeClient {
             return Err(Error::TorrentClient);
         }
         Ok(self.listed.lock().expect("lock").clone())
+    }
+    async fn files(&self, _: &InfoHash) -> Result<Vec<DownloadedFile>, Error> {
+        Ok(Vec::new())
     }
 }
