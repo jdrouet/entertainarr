@@ -19,6 +19,7 @@
   let password = $state('')
   let formError = $state('')
   let listError = $state('')
+  let removeError = $state('')
   let status = $state('')
   let creating = $state(false)
   let loads = 0
@@ -78,7 +79,7 @@
     if (!confirm(`Remove ${user.username}? They will be signed out and cannot sign in again.`))
       return
     status = ''
-    listError = ''
+    removeError = ''
     try {
       const res = await call('DELETE', `/api/users/${String(user.id)}`)
       if (res.status === 204 || res.status === 404) {
@@ -86,9 +87,9 @@
         users = users?.filter((u) => u.id !== user.id) ?? null
         status = `Removed ${user.username}.`
         usersHeading?.focus()
-      } else if (res.status !== 401) listError = failed
+      } else if (res.status !== 401) removeError = failed
     } catch {
-      listError = failed
+      removeError = failed
     }
   }
 
@@ -124,7 +125,7 @@
 </form>
 <p role="status">{status}</p>
 <h2 tabindex="-1" bind:this={usersHeading}>Users</h2>
-{#if listError}<p role="alert">{listError}</p>{/if}
+{#if listError || removeError}<p role="alert">{listError || removeError}</p>{/if}
 {#if users === null}
   {#if !listError}<p>Loading Users…</p>{/if}
 {:else if users.length === 0}

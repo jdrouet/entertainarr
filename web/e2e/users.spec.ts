@@ -214,6 +214,62 @@ test('removing a user while the list refreshes keeps a newly created user', asyn
   await expect(removeButton(page, a)).toHaveCount(0)
 })
 
+test('a failed removal keeps its alert when an earlier reload lands', async ({
+  page,
+}, testInfo) => {
+  const a = uniqueName(testInfo)
+  const b = uniqueName(testInfo)
+  const c = uniqueName(testInfo)
+  await adminCreatesUser(page, a, password)
+  await page.getByLabel('Username').fill(b)
+  await page.getByLabel('Password').fill(password)
+  await page.getByRole('button', { name: 'Create User' }).click()
+  await expect(page.getByRole('status')).toHaveText(`Created ${b}.`)
+  await expect(removeButton(page, b)).toBeVisible()
+
+  const list: unknown = await (await page.request.get('/api/users')).json()
+  const bId = (list as { id: number; username: string }[]).find((u) => u.username === b)?.id
+  expect(bId).toBeDefined()
+  await page.route(`**/api/users/${String(bId)}`, (route) =>
+    route.request().method() === 'DELETE' ? route.fulfill({ status: 500 }) : route.continue(),
+  )
+
+  let release: () => void = () => undefined
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let isHeld: () => void = () => undefined
+  const heldHit = new Promise<void>((resolve) => {
+    isHeld = resolve
+  })
+  let first = true
+  await page.route('**/api/users', async (route) => {
+    if (route.request().method() !== 'GET' || !first) return route.continue()
+    first = false
+    isHeld()
+    await held
+    await route.continue()
+  })
+
+  page.once('dialog', (d) => void d.accept())
+  await removeButton(page, a).click()
+  await expect(page.getByRole('status')).toHaveText(`Removed ${a}.`)
+  await heldHit
+  const made = await page.request.post('/api/users', {
+    headers: { 'content-type': 'application/json' },
+    data: { username: c, password },
+  })
+  expect(made.status()).toBe(201)
+
+  page.once('dialog', (d) => void d.accept())
+  await removeButton(page, b).click()
+  await expect(page.getByRole('alert')).toBeVisible()
+  release()
+  await expect(removeButton(page, c)).toBeVisible()
+  await expect(page.getByRole('alert')).toBeVisible()
+  await expect(removeButton(page, b)).toBeVisible()
+})
+
 test('long usernames wrap and every control is reachable by keyboard', async ({
   page,
 }, testInfo) => {
