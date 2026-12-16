@@ -2,8 +2,9 @@
 
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
-use crate::{Error, InfoHash};
+use crate::{Downloads, Error, Indexer, InfoHash, TorrentClient};
 
 /// A Show's TMDB identity; always positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -314,22 +315,31 @@ pub trait ShowStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
-/// Search for Shows, subscribe to them and read their Episodes.
+/// What subscribing did.
 #[derive(Debug)]
-pub struct Subscriptions<M, S> {
-    metadata: M,
-    store: S,
-    now: fn() -> i64,
+pub enum Subscribed<F> {
+    /// The Show is now subscribed. The task searches its Wanted Episodes and the caller runs it;
+    /// `None` if no search started.
+    Created(Option<F>),
+    /// Already subscribed; the stored data is left as it was.
+    Existing,
 }
 
-impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
-    /// `now` supplies the unix time in seconds.
+/// Search for Shows, subscribe to them and unsubscribe.
+#[derive(Debug)]
+pub struct Subscriptions<M, S, I, C> {
+    metadata: M,
+    store: S,
+    downloads: Arc<Downloads<S, I, C>>,
+}
+
+impl<M: Metadata, S: ShowStore, I: Indexer, C: TorrentClient> Subscriptions<M, S, I, C> {
     #[must_use]
-    pub fn new(metadata: M, store: S, now: fn() -> i64) -> Self {
+    pub fn new(metadata: M, store: S, downloads: Arc<Downloads<S, I, C>>) -> Self {
         Self {
             metadata,
             store,
-            now,
+            downloads,
         }
     }
 
@@ -345,15 +355,27 @@ impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
         self.metadata.search_shows(query).await
     }
 
-    /// Subscribes to a Show with its regular Episodes; Specials (season 0) are not kept.
-    /// Returns `false` if already subscribed; the stored data is then left as it was.
+    /// Subscribes to a Show with its regular Episodes; Specials (season 0) are not kept. A new
+    /// Subscription also starts the search of its Wanted Episodes; if that cannot start, the
+    /// Subscription stands and a later search retries.
     ///
     /// # Errors
     /// `UnknownShow`, or a metadata or store error; nothing is stored on error.
-    pub async fn subscribe(&self, id: TmdbId) -> Result<bool, Error> {
+    pub async fn subscribe(
+        &self,
+        id: TmdbId,
+    ) -> Result<
+        Subscribed<impl Future<Output = Result<(), Error>> + Send + 'static + use<M, S, I, C>>,
+        Error,
+    > {
         let mut show = self.metadata.show(id).await?.ok_or(Error::UnknownShow)?;
         show.episodes.retain(|e| e.season.get() != 0);
-        self.store.insert_show(&show).await
+        if !self.store.insert_show(&show).await? {
+            return Ok(Subscribed::Existing);
+        }
+        Ok(Subscribed::Created(
+            self.downloads.search(id).await.ok().flatten(),
+        ))
     }
 
     /// Lists the subscribed Shows ordered by title, then id.
@@ -375,36 +397,15 @@ impl<M: Metadata, S: ShowStore> Subscriptions<M, S> {
             Err(Error::UnknownShow)
         }
     }
-
-    /// Lists a subscribed Show's Episodes, by season then number, with their status today (UTC).
-    ///
-    /// # Errors
-    /// `UnknownShow` if not subscribed, `Clock` if the clock is out of range, or a store error.
-    pub async fn episodes(&self, id: TmdbId) -> Result<Vec<(Episode, EpisodeStatus)>, Error> {
-        let episodes = self
-            .store
-            .show_episodes(id)
-            .await?
-            .ok_or(Error::UnknownShow)?;
-        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
-        Ok(episodes
-            .into_iter()
-            .map(|(e, in_library)| {
-                let status = EpisodeStatus::of(in_library, e.air_date, today);
-                (e, status)
-            })
-            .collect())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::block_on;
-    use crate::fakes::FakeStore;
+    use crate::fakes::{FakeClient, FakeIndexer, FakeStore, hash};
+    use crate::{DownloadLink, Release, ReleaseRules, block_on};
 
     const NOW: i64 = 1_718_452_800;
 
@@ -439,16 +440,6 @@ mod tests {
 
     fn now() -> i64 {
         NOW
-    }
-
-    fn far_future() -> i64 {
-        i64::MAX
-    }
-
-    static TICKS: AtomicI64 = AtomicI64::new(0);
-
-    fn ticking() -> i64 {
-        1_718_495_999 + TICKS.fetch_add(1, Ordering::SeqCst)
     }
 
     fn id(id: u32) -> TmdbId {
@@ -504,9 +495,28 @@ mod tests {
         }
     }
 
-    type Subs = Subscriptions<FakeMetadata, FakeStore>;
+    type Subs = Subscriptions<FakeMetadata, FakeStore, FakeIndexer, FakeClient>;
+
+    fn downloads_over(
+        store: &FakeStore,
+        indexer: &FakeIndexer,
+        client: &FakeClient,
+    ) -> Arc<Downloads<FakeStore, FakeIndexer, FakeClient>> {
+        Arc::new(Downloads::new(
+            store.clone(),
+            indexer.clone(),
+            client.clone(),
+            ReleaseRules::default(),
+            now,
+        ))
+    }
 
     fn subs() -> (Subs, FakeMetadata, FakeStore) {
+        let (subs, metadata, store, _, _) = subs_with_ports();
+        (subs, metadata, store)
+    }
+
+    fn subs_with_ports() -> (Subs, FakeMetadata, FakeStore, FakeIndexer, FakeClient) {
         let metadata = FakeMetadata {
             results: vec![
                 summary(1396, "Breaking Bad", Some("p1")),
@@ -516,11 +526,20 @@ mod tests {
             ..FakeMetadata::default()
         };
         let store = FakeStore::default();
+        let indexer = FakeIndexer::default();
+        let client = FakeClient::default();
+        let downloads = downloads_over(&store, &indexer, &client);
         (
-            Subscriptions::new(metadata.clone(), store.clone(), now),
+            Subscriptions::new(metadata.clone(), store.clone(), downloads),
             metadata,
             store,
+            indexer,
+            client,
         )
+    }
+
+    fn created<F>(subscribed: &Subscribed<F>) -> bool {
+        matches!(subscribed, Subscribed::Created(_))
     }
 
     fn stored(store: &FakeStore, id_: u32) -> Option<(ShowSummary, Vec<(Episode, bool)>)> {
@@ -565,7 +584,9 @@ mod tests {
     #[test]
     fn subscribing_stores_the_show_with_every_regular_episode() {
         let (subs, _, store) = subs();
-        assert!(block_on(subs.subscribe(id(1396))).expect("subscribe"));
+        assert!(created(
+            &block_on(subs.subscribe(id(1396))).expect("subscribe")
+        ));
         assert_eq!(
             block_on(subs.list()).expect("list"),
             [summary(1396, "Breaking Bad", Some("p1"))]
@@ -577,12 +598,15 @@ mod tests {
     #[test]
     fn subscribing_again_keeps_the_first_stored_data() {
         let (subs, metadata, store) = subs();
-        assert!(block_on(subs.subscribe(id(1396))).expect("first"));
+        assert!(created(&block_on(subs.subscribe(id(1396))).expect("first")));
         *metadata.shows.lock().expect("lock") = vec![Show {
             summary: summary(1396, "Breaking Bad (US)", Some("p2")),
             episodes: vec![episode(1, 1, Some("2008-01-20"))],
         }];
-        assert!(!block_on(subs.subscribe(id(1396))).expect("second"));
+        assert!(matches!(
+            block_on(subs.subscribe(id(1396))),
+            Ok(Subscribed::Existing)
+        ));
         assert_eq!(
             block_on(subs.list()).expect("list"),
             [summary(1396, "Breaking Bad", Some("p1"))]
@@ -634,11 +658,13 @@ mod tests {
             [summary(1399, "Game of Thrones", None)]
         );
         assert!(matches!(
-            block_on(subs.episodes(id(1396))),
+            block_on(subs.downloads.episodes(id(1396))),
             Err(Error::UnknownShow)
         ));
         assert_eq!(
-            block_on(subs.episodes(id(1399))).expect("episodes").len(),
+            block_on(subs.downloads.episodes(id(1399)))
+                .expect("episodes")
+                .len(),
             1
         );
     }
@@ -652,67 +678,6 @@ mod tests {
         ));
     }
 
-    fn preload(store: &FakeStore, episodes: Vec<(Episode, bool)>) {
-        store
-            .rows
-            .lock()
-            .expect("lock")
-            .insert(1396, (summary(1396, "Breaking Bad", None), episodes));
-    }
-
-    #[test]
-    fn episode_statuses_use_the_library_flag_and_today() {
-        let (subs, _, store) = subs();
-        let rows = vec![
-            (episode(1, 1, Some("2024-06-01")), true),
-            (episode(1, 2, Some("2024-06-01")), false),
-            (episode(1, 3, Some("2024-06-15")), false),
-            (episode(1, 4, Some("2024-06-16")), false),
-            (episode(1, 5, None), false),
-        ];
-        preload(&store, rows.clone());
-        let statuses = [
-            EpisodeStatus::Library,
-            EpisodeStatus::Wanted,
-            EpisodeStatus::Wanted,
-            EpisodeStatus::NotAired,
-            EpisodeStatus::NotAired,
-        ];
-        let expected: Vec<_> = rows.into_iter().map(|(e, _)| e).zip(statuses).collect();
-        assert_eq!(
-            block_on(subs.episodes(id(1396))).expect("episodes"),
-            expected
-        );
-    }
-
-    #[test]
-    fn one_episode_list_reads_the_clock_once() {
-        TICKS.store(0, Ordering::SeqCst);
-        let (mut subs, _, store) = subs();
-        subs.now = ticking;
-        preload(
-            &store,
-            vec![
-                (episode(1, 1, Some("2024-06-16")), false),
-                (episode(1, 2, Some("2024-06-16")), false),
-            ],
-        );
-        let listed = block_on(subs.episodes(id(1396))).expect("episodes");
-        assert!(listed.iter().all(|(_, s)| *s == EpisodeStatus::NotAired));
-        assert_eq!(TICKS.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn clock_out_of_range_is_an_error() {
-        let (mut subs, _, store) = subs();
-        subs.now = far_future;
-        preload(&store, vec![(episode(1, 1, None), false)]);
-        assert!(matches!(
-            block_on(subs.episodes(id(1396))),
-            Err(Error::Clock)
-        ));
-    }
-
     #[test]
     fn store_failures_reach_the_caller_2b() {
         let (mut subs, _, _) = subs();
@@ -721,10 +686,107 @@ mod tests {
             block_on(subs.unsubscribe(id(1396))),
             Err(Error::Store)
         ));
+        let downloads =
+            downloads_over(&subs.store, &FakeIndexer::default(), &FakeClient::default());
         assert!(matches!(
-            block_on(subs.episodes(id(1396))),
+            block_on(downloads.episodes(id(1396))),
             Err(Error::Store)
         ));
+    }
+
+    fn offer_both(indexer: &FakeIndexer) {
+        let mut results = indexer.results.lock().expect("lock");
+        for number in [1, 2] {
+            let release = Release {
+                title: format!("Breaking.Bad.S01E0{number}.1080p.WEB"),
+                size: 1_000_000_000,
+                seeders: 5,
+                link: DownloadLink::new(number.to_string()),
+            };
+            results.insert((1, number), vec![release]);
+        }
+    }
+
+    fn added(client: &FakeClient) -> Vec<InfoHash> {
+        let adds = client.adds.lock().expect("lock");
+        adds.iter().map(|t| t.hash.clone()).collect()
+    }
+
+    fn task_of<F>(subscribed: Subscribed<F>) -> F {
+        match subscribed {
+            Subscribed::Created(Some(task)) => task,
+            _ => unreachable!("subscribing started a search"),
+        }
+    }
+
+    #[test]
+    fn subscribing_searches_the_wanted_episodes() {
+        let (subs, _, _, indexer, client) = subs_with_ports();
+        offer_both(&indexer);
+        let task = task_of(block_on(subs.subscribe(id(1396))).expect("subscribe"));
+        block_on(task).expect("run");
+        assert_eq!(added(&client), [hash(1), hash(2)]);
+        let queried: Vec<_> = indexer
+            .queries
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|q| (q.2.get(), q.3.get()))
+            .collect();
+        assert_eq!(queried, [(1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn subscribing_again_starts_no_search() {
+        let (subs, _, _, indexer, _) = subs_with_ports();
+        let task = task_of(block_on(subs.subscribe(id(1396))).expect("first"));
+        block_on(task).expect("run");
+        let before = indexer.queries.lock().expect("lock").len();
+        assert!(matches!(
+            block_on(subs.subscribe(id(1396))),
+            Ok(Subscribed::Existing)
+        ));
+        assert_eq!(indexer.queries.lock().expect("lock").len(), before);
+    }
+
+    #[test]
+    fn unsubscribe_makes_no_torrent_client_call() {
+        let (subs, _, _, indexer, client) = subs_with_ports();
+        offer_both(&indexer);
+        let task = task_of(block_on(subs.subscribe(id(1396))).expect("subscribe"));
+        block_on(task).expect("run");
+        let (adds, progress) = (
+            added(&client).len(),
+            client.progress_calls.lock().expect("lock").len(),
+        );
+        block_on(subs.unsubscribe(id(1396))).expect("unsubscribe");
+        assert_eq!(added(&client).len(), adds);
+        assert_eq!(client.progress_calls.lock().expect("lock").len(), progress);
+    }
+
+    #[test]
+    fn subscribe_and_search_now_together_send_one_add_per_episode() {
+        let (subs, _, _, indexer, client) = subs_with_ports();
+        offer_both(&indexer);
+        let a = task_of(block_on(subs.subscribe(id(1396))).expect("subscribe"));
+        assert!(
+            block_on(subs.downloads.search(id(1396)))
+                .expect("search")
+                .is_none()
+        );
+        block_on(a).expect("run");
+        assert_eq!(added(&client), [hash(1), hash(2)]);
+
+        let (subs, _, store, indexer, client) = subs_with_ports();
+        offer_both(&indexer);
+        let a = task_of(block_on(subs.subscribe(id(1396))).expect("subscribe"));
+        let other = downloads_over(&store, &indexer, &client);
+        let b = block_on(other.search(id(1396)))
+            .expect("search")
+            .expect("separate instance starts");
+        block_on(a).expect("run a");
+        block_on(b).expect("run b");
+        assert_eq!(added(&client), [hash(1), hash(2)]);
     }
 
     fn date(text: &str) -> AirDate {

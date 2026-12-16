@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= spid= log= addr= base=
+n=0 pid= spid= dpid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
   [ -z "${spid:-}" ] || kill "$spid" 2>/dev/null || true
+  [ -z "${dpid:-}" ] || kill "$dpid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -63,14 +64,24 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [ -n "$stub" ] || fail "TMDB stub did not report a listen address"
+python3 scripts/download-stub.py --auth 2>"$dir/download-stub.log" >"$dir/download-stub.out" &
+dpid=$!
+dstub=
+for _ in $(seq 50); do
+  dstub=$(sed -n 's/^listening on //p' "$dir/download-stub.out")
+  [ -z "$dstub" ] || break
+  kill -0 "$dpid" 2>/dev/null || fail "download stub exited before listening: $(cat "$dir/download-stub.log")"
+  sleep 0.1
+done
+[ -n "$dstub" ] || fail "download stub did not report a listen address"
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
 cat >"$dir/config.toml" <<EOF
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
 tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
-prowlarr = { url = "http://127.0.0.1:9", api_key = "e2e-prowlarr-key" }
-torrent = { url = "http://127.0.0.1:9", username = "e2e", password = "e2e-torrent-pw" }
+prowlarr = { url = "http://$dstub", api_key = "e2e-prowlarr-key" }
+torrent = { url = "http://$dstub", username = "e2e", password = "e2e-torrent-pw" }
 
 [admin]
 username = "admin"
@@ -166,40 +177,55 @@ expect_status 200 "$s" "search"
 
 show='{"tmdb_id":7,"title":"Stub Show","first_air_year":2020,"poster_url":"https://image.tmdb.org/t/p/w342/stub.jpg"}'
 # Season 0 (Specials) is in the fixtures and must not come back; season 1 ends with two Episodes not aired yet.
-episodes='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":null},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":null}]'
+# Subscribing searches the Wanted Episodes: the stub offers S01E01 only, so S02E01 is not found.
+# searched_at is a live time, so waits compare it as 0.
+settled='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":{"state":"downloading","progress":42}},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":{"state":"not_found","searched_at":0}}]'
+sent='["magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]'
+
+wait_episodes() {
+  local seen=
+  for _ in $(seq 50); do
+    s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "$1: episodes request"
+    expect_status 200 "$s" "$1: episodes"
+    seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "$1: sed failed"
+    [ "$seen" != "$settled" ] || return 0
+    sleep 0.1
+  done
+  fail "$1: episodes did not settle: $seen"
+}
+
+expect_adds() {
+  local seen
+  seen=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "$1: adds request"
+  [ "$seen" = "$sent" ] || fail "$1: unexpected adds: $seen"
+}
 
 s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "subscribe request"
 expect_status 201 "$s" "subscribe"
 s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "list subscriptions request"
 expect_status 200 "$s" "list subscriptions"
 [ "$(cat "$dir/b")" = "[$show]" ] || fail "list subscriptions: unexpected body: $(cat "$dir/b")"
-s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "list episodes request"
-expect_status 200 "$s" "list episodes"
-[ "$(cat "$dir/b")" = "$episodes" ] || fail "list episodes: unexpected body: $(cat "$dir/b")"
+wait_episodes "subscribe"
+expect_adds "subscribe"
 
 s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "second subscribe request"
 expect_status 200 "$s" "second subscribe"
 s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "list subscriptions after second subscribe request"
 [ "$(cat "$dir/b")" = "[$show]" ] || fail "second subscribe duplicated the Show: $(cat "$dir/b")"
-s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "list episodes after second subscribe request"
-[ "$(cat "$dir/b")" = "$episodes" ] || fail "second subscribe changed the Episodes: $(cat "$dir/b")"
+wait_episodes "second subscribe"
+expect_adds "second subscribe"
 
 s=$(req POST /api/subscriptions/99/search -H "cookie: $cookie" -H "$json") || fail "search of an unknown Show request"
 expect_status 404 "$s" "search of an unknown Show"
 s=$(req POST /api/subscriptions/7/search -H "cookie: $cookie" -H "$json") || fail "search request"
 expect_status 202 "$s" "search"
 [ ! -s "$dir/b" ] || fail "search: unexpected body: $(cat "$dir/b")"
-# Prowlarr is unreachable, so the search ends with both Wanted Episodes Failed; searched_at is a live time.
-failed='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":{"state":"failed","searched_at":0}},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":{"state":"failed","searched_at":0}}]'
-seen=
-for _ in $(seq 50); do
-  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "episodes after search request"
-  expect_status 200 "$s" "episodes after search"
-  seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "episodes after search: sed failed"
-  if [ "$seen" = "$failed" ]; then break; fi
-  sleep 0.1
-done
-[ "$seen" = "$failed" ] || fail "search did not fail the Wanted Episodes: $(cat "$dir/b")"
+wait_episodes "search now"
+expect_adds "search now"
+
+stop
+start
+wait_episodes "restart"
 
 s=$(req DELETE /api/subscriptions/7 -H "cookie: $cookie" -H "$json") || fail "unsubscribe request"
 expect_status 204 "$s" "unsubscribe"
