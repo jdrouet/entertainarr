@@ -329,8 +329,8 @@ pub trait ShowStore: Send + Sync + 'static {
         number: EpisodeNumber,
         hash: &InfoHash,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
-    /// Stores `error` on the Episode only if it is claimed under `hash`. Any other claim, an
-    /// unclaimed Episode and an unknown one are left as they were, with `Ok`.
+    /// Stores `error` on the Episode only if it is claimed under `hash` and not in the Library.
+    /// Any other Episode is left as it was, with `Ok`.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.

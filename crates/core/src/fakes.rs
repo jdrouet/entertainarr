@@ -187,11 +187,23 @@ impl ShowStore for FakeStore {
         hash: &InfoHash,
         error: &str,
     ) -> Result<(), Error> {
+        self.log.lock().expect("lock").push("import_failure");
         if self.fail_records {
             return Err(Error::Store);
         }
+        let imported =
+            self.rows
+                .lock()
+                .expect("lock")
+                .get(&id.get())
+                .is_some_and(|(_, episodes)| {
+                    episodes
+                        .iter()
+                        .any(|(e, lib)| *lib && (e.season, e.number) == (season, number))
+                });
         let mut searches = self.searches.lock().expect("lock");
-        if let Some(last) = searches.get_mut(&(id.get(), season, number))
+        if !imported
+            && let Some(last) = searches.get_mut(&(id.get(), season, number))
             && last.outcome == SearchOutcome::Sent(hash.clone())
         {
             last.import_error = Some(error.to_owned());

@@ -409,7 +409,8 @@ impl ShowStore for Sqlite {
     ) -> Result<(), CoreError> {
         sqlx::query(
             "UPDATE episodes SET import_error = ?1 \
-             WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5",
+             WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5 \
+             AND in_library = 0",
         )
         .bind(error)
         .bind(i64::from(id.get()))
@@ -1174,6 +1175,14 @@ mod tests {
             .expect("import");
         assert!(imported);
         assert_eq!(in_library(&store, 1).await, [true, false]);
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('a', None))]
+        );
+        store
+            .record_import_failure(tmdb(1), s1(), e1(), &infohash('a'), "late")
+            .await
+            .expect("record");
         assert_eq!(
             searches_of(&store).await,
             [(s1(), e1(), sent_with('a', None))]
