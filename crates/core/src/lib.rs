@@ -4,6 +4,9 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+mod downloads;
+#[cfg(test)]
+mod fakes;
 mod releases;
 mod shows;
 
@@ -16,6 +19,7 @@ use argon2::password_hash::{
 };
 use sha2::{Digest, Sha256};
 
+pub use downloads::Downloads;
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
     ShowName, Torrent, TorrentClient, TorrentSource,
