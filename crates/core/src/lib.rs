@@ -17,8 +17,8 @@ use argon2::password_hash::{
 use sha2::{Digest, Sha256};
 
 pub use releases::{
-    AddError, DownloadLink, Indexer, InfoHash, Release, ReleaseRules, Resolution, ShowName,
-    TorrentClient,
+    AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
+    ShowName, Torrent, TorrentClient, TorrentSource,
 };
 pub use shows::{
     AirDate, CountryCode, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata,
