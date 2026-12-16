@@ -16,6 +16,7 @@
     | { state: 'searching' }
     | { state: 'downloading'; progress: number | null }
     | { state: 'not_found' | 'failed'; searched_at: number }
+    | { state: 'import_failed'; error: string }
 
   const couldNot = 'Could not start the search. Try again.'
   const text = { library: 'In Library', wanted: 'Wanted', not_aired: 'Not aired yet' }
@@ -29,6 +30,7 @@
         (v.progress === null ||
           (Number.isInteger(v.progress) && Number(v.progress) >= 0 && Number(v.progress) <= 100))
       )
+    if (v.state === 'import_failed') return 'error' in v && typeof v.error === 'string'
     return (
       (v.state === 'not_found' || v.state === 'failed') &&
       'searched_at' in v &&
@@ -92,6 +94,7 @@
     if (d.state === 'searching') return 'Searching…'
     if (d.state === 'downloading')
       return d.progress === null ? 'Downloading' : `Downloading ${String(d.progress)}%`
+    if (d.state === 'import_failed') return `Import failed: ${d.error}`
     return d.state === 'failed' ? 'Search failed' : 'No release found'
   }
 
@@ -138,7 +141,10 @@
       const res = await call('POST', `/api/subscriptions/${id}/search`)
       if (res.status === 202) {
         const rows = (episodes ?? []).filter(
-          (e) => e.status === 'wanted' && e.download?.state !== 'downloading',
+          (e) =>
+            e.status === 'wanted' &&
+            e.download?.state !== 'downloading' &&
+            e.download?.state !== 'import_failed',
         )
         marked = rows.map(key)
         episodes = (episodes ?? []).map((e) =>
