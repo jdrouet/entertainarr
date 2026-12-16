@@ -13,8 +13,8 @@ Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `downloa
 | `download.state` | Other fields | Meaning |
 |---|---|---|
 | `searching` | none | A search is queued or running. |
-| `downloading` | `progress` (integer 0–100) | A Release was sent to the torrent client. |
-| `not_found` | `searched_at` (RFC 3339) | The last search found no Release that matches the rules. |
+| `downloading` | `progress` (integer 0–100, or null) | A Release was sent to the torrent client. A null `progress` shows `Downloading`. |
+| `not_found` | `searched_at` (Unix seconds, integer) | The last search found no Release that matches the rules. |
 | `failed` | `searched_at` | Prowlarr or the torrent client did not respond. |
 
 `download: null` on a Wanted Episode means it was never searched. "Search now" is `POST /api/subscriptions/<id>/search`. The response is `202` once the searches are queued, and the server marks every Wanted Episode without an active download as `searching` before it responds. The architect can rename the fields. The states and copy below must stay.
@@ -38,7 +38,7 @@ ol
 ```
 
 - The download state is plain text after `Wanted`, on the same line. It is never conveyed by colour or an icon alone.
-- The time uses `<time datetime={searched_at}>` with `new Date(searched_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })`.
+- The time uses `<time datetime={new Date(searched_at * 1000).toISOString()}>` with `new Date(searched_at * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })`.
 - Progress is text only (`Downloading 42%`). The text is the accessible value, so the page has no `<progress>` element. Skipped: a visual bar, add one if users ask for it.
 - The control is per Show, not per Episode. Each search covers every Wanted Episode, and a second download for the same Episode is already prevented on the server. A per-Episode button would add one button per row without enabling anything new.
 
@@ -46,6 +46,7 @@ ol
 
 - **When:** while any Episode is `searching` or `downloading`, re-fetch the Episode list 5 s after the previous response arrives (a chained `setTimeout`, not `setInterval`, so requests never overlap). Polling stops when no Episode is in either state, and the `$effect` cleanup clears the timer when the page unmounts. A successful "Search now" re-fetches the list at once.
 - **Stale responses:** every load takes `++loads` (the `Users.svelte` pattern). A response whose number is not the latest is dropped, errors included. A refresh that the button triggers therefore cannot be overwritten by an earlier poll.
+- **Search now:** on 202, every Wanted Episode without a `downloading` state is marked `searching` at once, and the status counts them. Completion is the first latest list with no `searching` row while the page awaits a result, whether or not `searching` was ever seen. The counts cover only the marked Episodes. A failed POST reverts the marks with a load.
 - **Failed refresh** (network or non-2xx after the first load): keep the last list on screen, show the alert `Could not refresh the Episodes. Retrying.`, and keep polling at 5 s. The next successful load clears the alert. A failure of the first load is unchanged from the existing spec.
 
 ## States and copy

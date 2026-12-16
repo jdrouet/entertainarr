@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { signIn, signInAsAdmin, uniqueName } from './helpers.ts'
+import { hold, releaseAndSettle, signIn, signInAsAdmin, uniqueName } from './helpers.ts'
 
 // Only the desktop-only journey may touch the real Subscriptions or Show 7.
 
@@ -141,27 +141,6 @@ async function fakeSearch(page: Page, answer: (query: string) => Answer | Promis
   )
 }
 
-function hold() {
-  let release: () => void = () => undefined
-  const released = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  let hit: () => void = () => undefined
-  const heldHit = new Promise<void>((resolve) => {
-    hit = resolve
-  })
-  return { release, released, hit, heldHit }
-}
-
-// Waits until the held response has reached the page and had time to render.
-async function releaseAndSettle(page: Page, path: string, release: () => void) {
-  const landed = page.waitForResponse((r) => new URL(r.url()).pathname === path)
-  release()
-  await (await landed).finished()
-  await page.waitForTimeout(250)
-  await page.evaluate('new Promise((resolve) => requestAnimationFrame(() => resolve(0)))')
-}
-
 async function openShows(page: Page) {
   await signInAsAdmin(page)
   await page.goto('/shows')
@@ -290,6 +269,8 @@ test('a User subscribes to a searched Show once, sees its Episodes and unsubscri
   await expect(rows.nth(3)).toContainText(
     '1. Return · 2021-05-01 · Wanted · No release found · last search',
   )
+  await page.getByRole('button', { name: 'Search now' }).click()
+  await expect(page.getByRole('status')).toHaveText(/^Search finished:/)
 
   await page.getByRole('link', { name: 'Back to Shows' }).click()
   await subscription(page, 'Stub Show (2020)').click()
