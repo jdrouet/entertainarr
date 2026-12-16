@@ -163,7 +163,7 @@ expect_status 200 "$s" "search"
 
 show='{"tmdb_id":7,"title":"Stub Show","first_air_year":2020,"poster_url":"https://image.tmdb.org/t/p/w342/stub.jpg"}'
 # Season 0 (Specials) is in the fixtures and must not come back; the last two Episodes are not aired.
-episodes='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted"},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired"},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired"}]'
+episodes='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"wanted"},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired"},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired"},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted"}]'
 
 s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "subscribe request"
 expect_status 201 "$s" "subscribe"

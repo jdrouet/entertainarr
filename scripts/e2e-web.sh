@@ -6,7 +6,10 @@ pid= spid=
 dir=$(mktemp -d)
 cleanup() {
   status=$?
-  if [ -n "$spid" ]; then kill "$spid" 2>/dev/null || true; fi
+  if [ -n "$spid" ]; then
+    kill "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+  fi
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -47,7 +50,7 @@ password_hash = "$hash"
 CONFIG
 
 log="$dir/log"
-ENTERTAINARR_CONFIG="$dir/config.toml" "$bin" 2>"$log" &
+ENTERTAINARR_CONFIG="$dir/config.toml" env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL "$bin" 2>"$log" &
 pid=$!
 addr=
 for _ in $(seq 50); do
