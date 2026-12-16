@@ -11,8 +11,9 @@ use entertainarr_core::{
     AirDate, Episode, EpisodeNumber, Error as CoreError, Metadata, SeasonNumber, Show, ShowSummary,
     TmdbId,
 };
-use reqwest::{RequestBuilder, StatusCode};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 const POSTER_BASE: &str = "https://image.tmdb.org/t/p/w342";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,15 +60,14 @@ impl Tmdb {
             .bearer_auth(&self.token)
     }
 
-    async fn fetch_search(&self, query: &str) -> Result<Vec<ShowSummary>, reqwest::Error> {
-        let page: SearchPage = self
+    async fn fetch_search(&self, query: &str) -> Result<Vec<ShowSummary>, CoreError> {
+        let response = self
             .get("/3/search/tv")
             .query(&[("query", query)])
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        let page: SearchPage = decode(response).await?;
         Ok(page
             .results
             .into_iter()
@@ -82,25 +82,28 @@ impl Tmdb {
             .collect())
     }
 
-    async fn fetch_show(&self, id: TmdbId) -> Result<Option<Show>, reqwest::Error> {
-        let response = self.get(&format!("/3/tv/{}", id.get())).send().await?;
+    async fn fetch_show(&self, id: TmdbId) -> Result<Option<Show>, CoreError> {
+        let response = self
+            .get(&format!("/3/tv/{}", id.get()))
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let details: ShowDetails = response.error_for_status()?.json().await?;
+        let details: ShowDetails = decode(response).await?;
         let mut episodes = Vec::new();
         for season in details.seasons {
-            let season: SeasonDetails = self
+            let response = self
                 .get(&format!(
                     "/3/tv/{}/season/{}",
                     id.get(),
                     season.season_number
                 ))
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+                .await
+                .map_err(|_| CoreError::Metadata)?;
+            let season: SeasonDetails = decode(response).await?;
             episodes.extend(season.episodes.into_iter().map(|e| Episode {
                 season: SeasonNumber::new(e.season_number),
                 number: EpisodeNumber::new(e.episode_number),
@@ -120,6 +123,14 @@ impl Tmdb {
     }
 }
 
+/// Only a 2xx answer counts: a 3xx that was not followed is not a result.
+async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, CoreError> {
+    if !response.status().is_success() {
+        return Err(CoreError::Metadata);
+    }
+    response.json().await.map_err(|_| CoreError::Metadata)
+}
+
 fn summary(
     id: TmdbId,
     title: String,
@@ -136,13 +147,11 @@ fn summary(
 
 impl Metadata for Tmdb {
     async fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, CoreError> {
-        self.fetch_search(query)
-            .await
-            .map_err(|_| CoreError::Metadata)
+        self.fetch_search(query).await
     }
 
     async fn show(&self, id: TmdbId) -> Result<Option<Show>, CoreError> {
-        self.fetch_show(id).await.map_err(|_| CoreError::Metadata)
+        self.fetch_show(id).await
     }
 }
 
@@ -413,7 +422,7 @@ mod tests {
 
     #[tokio::test]
     async fn failures_are_metadata_errors() {
-        let rows: [(&str, Call, Vec<Route>); 5] = [
+        let rows: [(&str, Call, Vec<Route>); 6] = [
             (
                 "search 500",
                 Call::Search,
@@ -446,13 +455,24 @@ mod tests {
                     ("/3/tv/5/season/1", 404, r#"{"episodes":[]}"#),
                 ],
             ),
+            (
+                "season 300",
+                Call::Show,
+                vec![
+                    ("/3/tv/5", 200, SHOW_BODY),
+                    ("/3/tv/5/season/1", 300, r#"{"episodes":[]}"#),
+                ],
+            ),
         ];
         for (name, call, routes) in rows {
             let stub = stub(routes).await;
             let tmdb = stub.tmdb();
             let failed = match call {
-                Call::Search => within(tmdb.search_shows("x")).await.is_err(),
-                Call::Show => within(tmdb.show(id(5))).await.is_err(),
+                Call::Search => matches!(
+                    within(tmdb.search_shows("x")).await,
+                    Err(CoreError::Metadata)
+                ),
+                Call::Show => matches!(within(tmdb.show(id(5))).await, Err(CoreError::Metadata)),
             };
             assert!(failed, "{name}");
             stub.finish().await;
