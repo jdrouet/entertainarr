@@ -154,6 +154,7 @@ async fn require_session<S: SessionStore + UserStore>(
     }
     let is_api = path == "/api" || path.starts_with("/api/");
     let users_api = path == "/api/users" || path.starts_with("/api/users/");
+    let users_page = path == "/users";
     let principal = match session_token(req.headers()).map(|t| auth.signed_in(t)) {
         Some(Ok(principal)) => principal,
         Some(Err(_)) => return internal_error(),
@@ -179,8 +180,13 @@ async fn require_session<S: SessionStore + UserStore>(
             "content type must be application/json",
         );
     }
+    let forbidden_page = users_page && principal.authorize_user_management().is_err();
     req.extensions_mut().insert(principal);
-    next.run(req).await
+    let mut res = next.run(req).await;
+    if forbidden_page {
+        *res.status_mut() = StatusCode::FORBIDDEN;
+    }
+    res
 }
 
 // ponytail: argon2 verify blocks a tokio worker; use spawn_blocking if sign-in load matters.
@@ -922,5 +928,20 @@ mod tests {
                 "{method} {path} {body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn users_page_is_forbidden_to_a_user_but_still_serves_the_app() {
+        let fx = fixture();
+        let alice = sign_in_with(&fx, ALICE).await;
+        let admin = sign_in(&fx).await;
+        let app = "<div id=\"app\">TEST</div>";
+        let r = send(&fx.app, "GET", "/users", &[("cookie", &alice)], "").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.body, app);
+        assert_eq!(cache_control(&r), Some("no-store"));
+        let r = send(&fx.app, "GET", "/users", &[("cookie", &admin)], "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body, app);
     }
 }
