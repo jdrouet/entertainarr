@@ -4,6 +4,8 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+mod shows;
+
 use std::fmt;
 
 use argon2::Argon2;
@@ -12,6 +14,10 @@ use argon2::password_hash::{
     phc::{self, PasswordHash as PhcHash},
 };
 use sha2::{Digest, Sha256};
+
+pub use shows::{
+    AirDate, Episode, EpisodeNumber, EpisodeStatus, SeasonNumber, Show, ShowSummary, TmdbId,
+};
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
