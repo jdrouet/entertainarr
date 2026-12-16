@@ -66,7 +66,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let store = Sqlite::open(&config.database).await?;
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
-    let subscriptions = Arc::new(Subscriptions::new(tmdb, store.clone(), now));
     let prowlarr = Prowlarr::new(&config.prowlarr_url, config.prowlarr_api_key.as_str())
         .map_err(|e| format!("prowlarr: {e}"))?;
     let credentials = config
@@ -76,12 +75,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let qbittorrent =
         QBittorrent::new(&config.torrent_url, credentials).map_err(|e| format!("torrent: {e}"))?;
     let downloads = Arc::new(Downloads::new(
-        store,
+        store.clone(),
         prowlarr,
         qbittorrent,
         ReleaseRules::default(),
         now,
     ));
+    let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(

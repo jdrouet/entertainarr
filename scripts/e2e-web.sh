@@ -2,13 +2,17 @@
 # Browser e2e in the pinned Playwright image, with host networking because the server binds 127.0.0.1.
 set -euo pipefail
 
-pid= spid=
+pid= spid= dpid=
 dir=$(mktemp -d)
 cleanup() {
   status=$?
   if [ -n "$spid" ]; then
     kill "$spid" 2>/dev/null || true
     wait "$spid" 2>/dev/null || true
+  fi
+  if [ -n "$dpid" ]; then
+    kill "$dpid" 2>/dev/null || true
+    wait "$dpid" 2>/dev/null || true
   fi
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true
@@ -37,14 +41,31 @@ if [ -z "$stub" ]; then
   echo "e2e-web: TMDB stub did not report a listen address" >&2
   exit 1
 fi
+python3 scripts/download-stub.py 2>"$dir/download-stub.log" >"$dir/download-stub.out" &
+dpid=$!
+dstub=
+for _ in $(seq 50); do
+  dstub=$(sed -n 's/^listening on //p' "$dir/download-stub.out")
+  [ -z "$dstub" ] || break
+  if ! kill -0 "$dpid" 2>/dev/null; then
+    echo "e2e-web: download stub exited before listening" >&2
+    cat "$dir/download-stub.log" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ -z "$dstub" ]; then
+  echo "e2e-web: download stub did not report a listen address" >&2
+  exit 1
+fi
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
 cat >"$dir/config.toml" <<CONFIG
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
 web_dir = "web/dist"
 tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
-prowlarr = { url = "http://127.0.0.1:9", api_key = "e2e-prowlarr-key" }
-torrent = { url = "http://127.0.0.1:9" }
+prowlarr = { url = "http://$dstub", api_key = "e2e-prowlarr-key" }
+torrent = { url = "http://$dstub" }
 
 [admin]
 username = "admin"

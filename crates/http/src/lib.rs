@@ -16,8 +16,8 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, Auth, Download, Downloads, Episode, EpisodeStatus, Error, Indexer, Metadata,
-    Principal, SESSION_TTL_SECS, SessionStore, ShowStore, ShowSummary, Subscriptions, TmdbId,
-    TorrentClient, User, UserId, UserStore,
+    Principal, SESSION_TTL_SECS, SessionStore, ShowStore, ShowSummary, Subscribed, Subscriptions,
+    TmdbId, TorrentClient, User, UserId, UserStore,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -163,7 +163,7 @@ pub fn router<
     C: TorrentClient,
 >(
     auth: Arc<Auth<S>>,
-    subscriptions: Arc<Subscriptions<M, T>>,
+    subscriptions: Arc<Subscriptions<M, T, I, C>>,
     downloads: Arc<Downloads<T, I, C>>,
     web_dir: &Path,
 ) -> Router {
@@ -173,12 +173,15 @@ pub fn router<
         .route("/me", get(me))
         .route("/users", get(list_users::<S>).post(create_user::<S>))
         .route("/users/{id}", delete(remove_user::<S>))
-        .route("/shows", get(search_shows::<M, T>))
+        .route("/shows", get(search_shows::<M, T, I, C>))
         .route(
             "/subscriptions",
-            get(list_subscriptions::<M, T>).post(subscribe::<M, T>),
+            get(list_subscriptions::<M, T, I, C>).post(subscribe::<M, T, I, C>),
         )
-        .route("/subscriptions/{tmdb_id}", delete(unsubscribe::<M, T>))
+        .route(
+            "/subscriptions/{tmdb_id}",
+            delete(unsubscribe::<M, T, I, C>),
+        )
         .route(
             "/subscriptions/{tmdb_id}/episodes",
             get(list_episodes::<T, I, C>),
@@ -372,8 +375,8 @@ fn show_id(id: u32) -> Result<TmdbId, Response> {
     TmdbId::new(id).ok_or_else(|| user_error(&Error::UnknownShow))
 }
 
-async fn search_shows<M: Metadata, T: ShowStore>(
-    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+async fn search_shows<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
     Query(search): Query<Search>,
 ) -> Response {
     match subscriptions.search(&search.query).await {
@@ -382,8 +385,8 @@ async fn search_shows<M: Metadata, T: ShowStore>(
     }
 }
 
-async fn list_subscriptions<M: Metadata, T: ShowStore>(
-    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+async fn list_subscriptions<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
 ) -> Response {
     match subscriptions.list().await {
         Ok(shows) => Json(shows.iter().map(ShowBody::from).collect::<Vec<_>>()).into_response(),
@@ -391,8 +394,8 @@ async fn list_subscriptions<M: Metadata, T: ShowStore>(
     }
 }
 
-async fn subscribe<M: Metadata, T: ShowStore>(
-    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+async fn subscribe<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
     Json(body): Json<Subscribe>,
 ) -> Response {
     let id = match show_id(body.tmdb_id) {
@@ -400,14 +403,19 @@ async fn subscribe<M: Metadata, T: ShowStore>(
         Err(res) => return res,
     };
     match subscriptions.subscribe(id).await {
-        Ok(true) => StatusCode::CREATED.into_response(),
-        Ok(false) => StatusCode::OK.into_response(),
+        Ok(Subscribed::Created(task)) => {
+            if let Some(task) = task {
+                spawn_search(body.tmdb_id, task);
+            }
+            StatusCode::CREATED.into_response()
+        }
+        Ok(Subscribed::Existing) => StatusCode::OK.into_response(),
         Err(e) => user_error(&e),
     }
 }
 
-async fn unsubscribe<M: Metadata, T: ShowStore>(
-    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+async fn unsubscribe<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
     UrlPath(tmdb_id): UrlPath<u32>,
 ) -> Response {
     let id = match show_id(tmdb_id) {
@@ -440,6 +448,14 @@ async fn list_episodes<T: ShowStore, I: Indexer, C: TorrentClient>(
     clippy::print_stderr,
     reason = "a failed background search has no other log line"
 )]
+fn spawn_search(tmdb_id: u32, task: impl Future<Output = Result<(), Error>> + Send + 'static) {
+    tokio::spawn(async move {
+        if let Err(e) = task.await {
+            eprintln!("search of Show {tmdb_id} failed: {e}");
+        }
+    });
+}
+
 async fn search_now<T: ShowStore, I: Indexer, C: TorrentClient>(
     Extension(downloads): Extension<Arc<Downloads<T, I, C>>>,
     UrlPath(tmdb_id): UrlPath<u32>,
@@ -451,11 +467,7 @@ async fn search_now<T: ShowStore, I: Indexer, C: TorrentClient>(
     match downloads.search(id).await {
         Ok(task) => {
             if let Some(task) = task {
-                tokio::spawn(async move {
-                    if let Err(e) = task.await {
-                        eprintln!("search of Show {tmdb_id} failed: {e}");
-                    }
-                });
+                spawn_search(tmdb_id, task);
             }
             StatusCode::ACCEPTED.into_response()
         }
@@ -869,8 +881,7 @@ mod tests {
             shows: catalogue(),
             down: Arc::clone(&metadata_down),
         };
-        let subscriptions = Subscriptions::new(metadata, shows.clone(), || 1_000_000);
-        let downloads = Downloads::new(
+        let downloads = Arc::new(Downloads::new(
             shows.clone(),
             FakeIndexer,
             FakeClient {
@@ -878,14 +889,10 @@ mod tests {
             },
             ReleaseRules::default(),
             || 1_000_000,
-        );
+        ));
+        let subscriptions = Subscriptions::new(metadata, shows.clone(), Arc::clone(&downloads));
         Fixture {
-            app: router(
-                Arc::new(auth),
-                Arc::new(subscriptions),
-                Arc::new(downloads),
-                &web_dir,
-            ),
+            app: router(Arc::new(auth), Arc::new(subscriptions), downloads, &web_dir),
             rows,
             shows,
             metadata_down,
@@ -1553,7 +1560,7 @@ mod tests {
             r.body,
             concat!(
                 r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"library","download":null},"#,
-                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":null},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"}},"#,
                 r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null},"#,
                 r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null}]"#,
             )
@@ -1625,11 +1632,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscribing_starts_a_search() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = subscribe_to(&fx, &headers, 1).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::CREATED, ""));
+        assert_eq!(
+            episodes_body(&fx, &headers, 1).await,
+            concat!(
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"wanted","download":{"state":"searching"}},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted","download":{"state":"searching"}},"#,
+                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired","download":null},"#,
+                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired","download":null}]"#,
+            )
+        );
+    }
+
+    /// Stores catalogue Show `index` as subscribed, without the search a subscribe starts.
+    fn seed_show(fx: &Fixture, index: usize) {
+        let show = catalogue().remove(index);
+        let mut episodes: Vec<_> = show
+            .episodes
+            .into_iter()
+            .filter(|e| e.season.get() != 0)
+            .map(|e| (e, false))
+            .collect();
+        episodes.sort_by_key(|(e, _)| (e.season, e.number));
+        fx.shows
+            .rows
+            .lock()
+            .expect("lock")
+            .push((show.summary, episodes));
+    }
+
+    #[tokio::test]
     async fn search_now_answers_202_and_marks_wanted_episodes_searching() {
         let fx = fixture().await;
         let cookie = sign_in_with(&fx, ALICE).await;
         let headers = json_headers(&cookie);
-        subscribe_to(&fx, &headers, 1).await;
+        seed_show(&fx, 0);
         let r = send(&fx.app, "POST", "/api/subscriptions/1/search", &headers, "").await;
         assert_eq!((r.status, r.body.as_str()), (StatusCode::ACCEPTED, ""));
         assert_eq!(
@@ -1670,7 +1712,7 @@ mod tests {
         let fx = fixture().await;
         let cookie = sign_in_with(&fx, ALICE).await;
         let headers = json_headers(&cookie);
-        subscribe_to(&fx, &headers, 4).await;
+        seed_show(&fx, 3);
         let at = |outcome| LastSearch { at: 5, outcome };
         fx.shows
             .seed_search(4, 1, 1, at(SearchOutcome::Sent(info_hash(1))));

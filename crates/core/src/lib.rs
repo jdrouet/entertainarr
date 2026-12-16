@@ -26,7 +26,7 @@ pub use releases::{
 };
 pub use shows::{
     AirDate, CountryCode, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata,
-    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscriptions, TmdbId,
+    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
 };
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
