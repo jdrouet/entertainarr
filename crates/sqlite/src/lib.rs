@@ -288,6 +288,88 @@ mod tests {
         assert_ne!(carol, bob);
     }
 
+    fn hash_of(password: &str) -> String {
+        entertainarr_core::hash_password(password, &[7; 16])
+            .expect("hash")
+            .as_str()
+            .to_owned()
+    }
+
+    fn signs_in(store: Sqlite, name: &str, password: &str) -> bool {
+        let admin = entertainarr_core::Admin::new(username("admin"), hash());
+        let auth = entertainarr_core::Auth::new(
+            admin,
+            store,
+            |b| {
+                b.fill(1);
+                Ok(())
+            },
+            || 0,
+        );
+        auth.sign_in(name, password).expect("sign in").is_some()
+    }
+
+    #[test]
+    fn version_two_database_keeps_users_sessions_and_sign_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let old = Connection::open(&path).expect("raw open");
+        old.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             username TEXT NOT NULL, username_key TEXT NOT NULL UNIQUE, \
+             password_hash TEXT NOT NULL) STRICT; \
+             CREATE TABLE sessions (token_hash BLOB PRIMARY KEY NOT NULL, \
+             expires_at INTEGER NOT NULL, \
+             user_id INTEGER REFERENCES users(id) ON DELETE CASCADE) STRICT; \
+             INSERT INTO sessions VALUES (x'01', 10, NULL);",
+        )
+        .expect("v2 schema");
+        for (id, name, password) in [(3, "alice", "alice-pw"), (7, "bob", "bob-pw")] {
+            old.execute(
+                "INSERT INTO users VALUES (?1, ?2, ?2, ?3)",
+                params![id, name, hash_of(password)],
+            )
+            .expect("insert user");
+            old.execute(
+                "INSERT INTO sessions VALUES (?1, 10, ?2)",
+                params![[u8::try_from(id).expect("small id")], id],
+            )
+            .expect("insert session");
+        }
+        old.execute_batch(
+            "INSERT INTO users VALUES (9, 'carol', 'carol', 'h'); \
+             DELETE FROM users WHERE id = 9; \
+             PRAGMA user_version = 2;",
+        )
+        .expect("burn id 9");
+        drop(old);
+        let store = Sqlite::open(&path).expect("open");
+        let version: i64 = Connection::open(&path)
+            .expect("raw open")
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, 2);
+        let ids: Vec<_> = store
+            .list_users()
+            .expect("list")
+            .into_iter()
+            .map(|u| (u.username.as_str().to_owned(), u.id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("alice".to_owned(), UserId::new(3)),
+                ("bob".to_owned(), UserId::new(7))
+            ]
+        );
+        for (token, id) in [(1u8, None), (3, Some(3)), (7, Some(7))] {
+            let session = store.find(&[token]).expect("find").expect("session");
+            assert_eq!(session.user.map(|u| u.id), id.map(UserId::new));
+        }
+        assert!(add(&store, "dave").get() > 9);
+        assert!(signs_in(store, "alice", "alice-pw"));
+    }
+
     #[test]
     fn version_one_database_upgrades_keeping_ids_and_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -298,12 +380,21 @@ mod tests {
              expires_at INTEGER NOT NULL, \
              user_id INTEGER REFERENCES users(id) ON DELETE CASCADE) STRICT; \
              CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, \
-             username_key TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL) STRICT; \
-             INSERT INTO users VALUES (3, 'alice', 'alice', 'h'), (7, 'bob', 'bob', 'h'); \
-             INSERT INTO sessions VALUES (x'01', 10, 3), (x'02', 10, 7), (x'03', 10, NULL); \
-             PRAGMA user_version = 1;",
+             username_key TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL) STRICT;",
         )
         .expect("v1 schema");
+        for (id, name) in [(3, "alice"), (7, "bob")] {
+            old.execute(
+                "INSERT INTO users VALUES (?1, ?2, ?2, ?3)",
+                params![id, name, hash_of(&format!("{name}-pw"))],
+            )
+            .expect("insert user");
+        }
+        old.execute_batch(
+            "INSERT INTO sessions VALUES (x'01', 10, 3), (x'02', 10, 7), (x'03', 10, NULL); \
+             PRAGMA user_version = 1;",
+        )
+        .expect("v1 data");
         drop(old);
         let store = Sqlite::open(&path).expect("open");
         let version: i64 = Connection::open(&path)
@@ -335,6 +426,7 @@ mod tests {
         assert!(store.find(&[1]).expect("find").is_some());
         let carol = add(&store, "carol");
         assert!(carol.get() > 7);
+        assert!(signs_in(store, "alice", "alice-pw"));
     }
 
     #[test]
