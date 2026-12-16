@@ -59,6 +59,7 @@ if [ -z "$dstub" ]; then
   exit 1
 fi
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
+mkdir "$dir/library"
 cat >"$dir/config.toml" <<CONFIG
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
@@ -66,6 +67,7 @@ web_dir = "web/dist"
 tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
 prowlarr = { url = "http://$dstub", api_key = "e2e-prowlarr-key" }
 torrent = { url = "http://$dstub" }
+library = { tv = "$dir/library" }
 
 [admin]
 username = "admin"
@@ -74,7 +76,7 @@ CONFIG
 
 log="$dir/log"
 ENTERTAINARR_CONFIG="$dir/config.toml" env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL \
-  -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD "$bin" 2>"$log" &
+  -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD -u ENTERTAINARR_LIBRARY_TV "$bin" 2>"$log" &
 pid=$!
 addr=
 for _ in $(seq 50); do

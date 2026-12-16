@@ -31,7 +31,7 @@ expect_status() {
 # An env override from the caller must not mask what the config file says.
 app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
   -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD
-  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB)
+  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB -u ENTERTAINARR_LIBRARY_TV)
 
 # Extra arguments are env assignments for this start; $config picks the file.
 start() {
@@ -66,7 +66,15 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [ -n "$stub" ] || fail "TMDB stub did not report a listen address"
-python3 scripts/download-stub.py --auth 2>"$dir/download-stub.log" >"$dir/download-stub.out" &
+# One download for the import section: its folder under the downloads root is what the stub lists.
+release="$dir/downloads/Stub.Show.S01E01.1080p.WEB"
+mkdir -p "$release/Sample" "$dir/library"
+head -c 3000 /dev/urandom >"$release/Stub.Show.S01E01.1080p.WEB.mkv"
+head -c 1000 /dev/urandom >"$release/Stub.Show.S01E01.1080p.WEB.mp4"
+head -c 5000 /dev/urandom >"$release/Sample/stub.show.s01e01.sample.mkv"
+echo subtitles >"$release/Stub.Show.S01E01.1080p.WEB.srt"
+echo info >"$release/Stub.Show.S01E01.1080p.WEB.nfo"
+python3 scripts/download-stub.py --auth --downloads "$dir/downloads" 2>"$dir/download-stub.log" >"$dir/download-stub.out" &
 dpid=$!
 dstub=
 for _ in $(seq 50); do
@@ -84,6 +92,7 @@ web_dir = "web/dist"
 tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
 prowlarr = { url = "http://$dstub", api_key = "e2e-prowlarr-key" }
 torrent = { url = "http://$dstub", username = "e2e", password = "e2e-torrent-pw" }
+library = { tv = "$dir/library" }
 
 [admin]
 username = "admin"
@@ -281,6 +290,7 @@ wait_episodes "rules"
 seen=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "rules: adds request"
 [ "$seen" = '["magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "file:8aa9d3c65b0164d222d9b2527a70f125668575ef"]' ] || fail "rules: unexpected adds: $seen"
 stop
+
 config=
 
 sed 's|^password_hash = .*|password_hash = "not-a-hash"|' "$dir/config.toml" >"$dir/bad.toml"
@@ -310,6 +320,12 @@ ENTERTAINARR_CONFIG="$dir/wrong-type.toml" timeout 10 "${app_env[@]}" "$bin" 2>"
 [ "$status" = 1 ] || fail "wrong-type tmdb: want exit 1, got $status"
 grep -qF 'invalid configuration' "$dir/wrong-type.log" || fail "wrong-type tmdb: unexpected stderr: $(cat "$dir/wrong-type.log")"
 if grep -qF 'e2e-token' "$dir/wrong-type.log"; then fail "wrong-type tmdb: stderr echoes the token"; fi
+
+sed '/^library = /d' "$dir/config.toml" >"$dir/no-library.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/no-library.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/no-library.log" || status=$?
+[ "$status" = 1 ] || fail "missing library.tv: want exit 1, got $status"
+grep -qF 'missing library.tv' "$dir/no-library.log" || fail "missing library.tv: unexpected stderr: $(cat "$dir/no-library.log")"
 
 sed '/^prowlarr = /d' "$dir/config.toml" >"$dir/no-prowlarr.toml"
 status=0
@@ -384,6 +400,72 @@ expect_marks "bob after marking the season" "$bob_cookie" "$first"
 write DELETE seasons/1/watched "$bob_cookie" "bob unmarks Season 1" 204
 expect_marks "bob after unmarking the season" "$bob_cookie" "$none"
 write PUT episodes/1/1/watched "$cookie" "Admin marks S1E1" 403
+stop
+
+# The boot pass imports a completed download. A Library root that is not a folder keeps the Episode
+# Wanted with the error; a real root gets the file. Both runs share one database. It runs last,
+# because completing the stub's download would change what the earlier sections see.
+sed "s|^database = .*|database = \"$dir/import.sqlite\"|" "$dir/config.toml" >"$dir/import.toml"
+touch "$dir/not-a-folder"
+sed "s|^library = .*|library = { tv = \"$dir/not-a-folder\" }|" "$dir/import.toml" >"$dir/import-failing.toml"
+config="$dir/import.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "import sign-in request"
+expect_status 204 "$s" "import sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the import run"
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "import subscribe request"
+expect_status 201 "$s" "import subscribe"
+wait_episodes "import subscribe"
+source_sum=$(sha256sum "$release/Stub.Show.S01E01.1080p.WEB.mkv") || fail "source checksum"
+s=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST "http://$dstub/stub/complete") || fail "complete request"
+expect_status 200 "$s" "complete the download"
+stub_lines=$(wc -l <"$dir/download-stub.log")
+stop
+
+wait_stub_line() {
+  for _ in $(seq 50); do
+    ! grep -qxF "$1" < <(tail -n +"$((stub_lines + 1))" "$dir/download-stub.log") || return 0
+    sleep 0.1
+  done
+  fail "$2: the stub never saw '$1'"
+}
+
+wait_pilot() {
+  local seen=
+  for _ in $(seq 50); do
+    s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "$1: episodes request"
+    expect_status 200 "$s" "$1: episodes"
+    seen=$(cat "$dir/b")
+    ! grep -qF "$2" <<<"$seen" || return 0
+    sleep 0.1
+  done
+  fail "$1: Pilot never showed '$2': $seen"
+}
+
+pilot='"title":"Pilot","air_date":"2020-05-01"'
+config="$dir/import-failing.toml"
+start
+wait_stub_line "GET /api/v2/torrents/files" "failing import"
+wait_pilot "failing import" "$pilot"',"status":"wanted","download":{"state":"import_failed","error":"could not copy into the Library: the Library folder is missing"},"watched":false,"next":false}'
+[ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "failing import left a temporary file"
+stop
+
+season="$dir/library/Stub Show (2020)/Season 01"
+config="$dir/import.toml"
+start
+for _ in $(seq 50); do
+  [ ! -e "$season/Stub Show - S01E01 - Pilot.mkv" ] || break
+  sleep 0.1
+done
+[ -e "$season/Stub Show - S01E01 - Pilot.mkv" ] || fail "import: the Episode was not copied into the Library"
+wait_pilot "import" "$pilot"',"status":"library","download":null,"watched":false,"next":false}'
+cmp "$release/Stub.Show.S01E01.1080p.WEB.mkv" "$season/Stub Show - S01E01 - Pilot.mkv" || fail "import: the copy differs from the source"
+[ "$(ls -A "$season" | wc -l)" = 1 ] || fail "import: the Season folder holds more than the Episode: $(ls -A "$season")"
+[ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "import left a temporary file"
+[ "$(sha256sum "$release/Stub.Show.S01E01.1080p.WEB.mkv")" = "$source_sum" ] || fail "import changed the source"
+others=$(tail -n +"$((stub_lines + 1))" "$dir/download-stub.log" | grep -vxE 'POST /api/v2/auth/login|GET /api/v2/torrents/info|GET /api/v2/torrents/files' || true)
+[ -z "$others" ] || fail "import sent other requests to the client: $others"
 stop
 
 echo "e2e: ok"

@@ -29,6 +29,7 @@ Example `entertainarr.toml`:
 listen = "0.0.0.0:8080"
 database = "/data/entertainarr.sqlite"
 web_dir = "web/dist"
+library = { tv = "/media/rclone/tv" }
 
 [admin]
 username = "admin"
@@ -66,8 +67,11 @@ Each key can be overridden by an environment variable, which takes precedence ov
 | `releases.preferred_resolution` | `ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION` | `1080p`                      |
 | `releases.fallback_resolution`  | `ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION`  | `720p`                       |
 | `releases.max_size_mib`         | `ENTERTAINARR_RELEASES_MAX_SIZE_MIB`         | `2048`                       |
+| `library.tv`                    | `ENTERTAINARR_LIBRARY_TV`                    | required                     |
 
 `tmdb.access_token` is a TMDB API Read Access Token. The app refuses to start without it.
+
+`library.tv` is the folder that receives imported TV Episodes. It must be an absolute path, and the app refuses to start without it. See [Deploy](#deploy).
 
 The `[prowlarr]` and `[torrent]` sections are both required, and the app refuses to start without them. The torrent username and password are optional, but set both or neither. The Prowlarr and torrent base URLs must be exact, because the app follows no redirects. Both URLs must be `http` or `https`.
 
@@ -107,6 +111,8 @@ services:
     volumes:
       - ./config:/config:ro
       - ./data:/data
+      - /srv/downloads:/srv/downloads:ro
+      - /mnt/rclone/tv:/media/tv
 ```
 
 Put environment overrides under `environment:`, and write each `$` in the password hash as `$$` (see above). Generate the hash with the image:
@@ -116,6 +122,19 @@ printf '%s' 'secret' | docker run --rm -i ghcr.io/jdrouet/entertainarr hash-pass
 ```
 
 To update: `docker compose pull && docker compose up -d`.
+
+## Deploy
+
+Every five minutes, and once at boot, the app copies each completed download into `library.tv`. The folder is named `Show Name (Year)`, then `Season 01`, then `Show Name - S01E01 - Title.mkv`. The compose entry above shows both mounts. Set `library.tv = "/media/tv"` in the config for it.
+
+- **Same downloads path in both containers.** The torrent client reports where it saved a download, and the app reads the file at that path. Mount the downloads folder at the same path in the client's container and in entertainarr, for example `/srv/downloads` in both. The app only reads it, so mount it read-only.
+- **`library.tv` is a folder inside the rclone mount.** Do not set it to the mount point. The app never creates this folder, so create it on the mount before the first start. When the mount is down the folder is missing and imports fail and retry. With the mount point as the root, a dropped mount would send imports to the Pi's local disk.
+- **Permissions.** The app runs as uid 1000. That user must be able to write in the TV folder and read the downloads.
+- **Existing Show folders.** An import looks for `Show Name (Year)`. A Show folder with another name is not reused, and the app creates a second folder next to it. Rename existing folders to that pattern first.
+- **Leftover files.** A process killed during a copy can leave a `.entertainarr-*` temporary file in a Season folder. It is safe to delete. The next import of that Episode still succeeds.
+- **Failures.** A failed import keeps the Episode Wanted, shows its error on the Episode, and is retried on the next pass.
+
+Upgrading from a version without `library.tv`: the app does not start until you set it.
 
 ## Behind a reverse proxy
 

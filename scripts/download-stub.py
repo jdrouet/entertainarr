@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Test-only Prowlarr and qBittorrent stand-in; --auth makes qBittorrent require the e2e login."""
+"""Test-only Prowlarr and qBittorrent stand-in; --auth makes qBittorrent require the e2e login.
+
+--downloads DIR gives every added torrent DIR as save_path, listing DIR's files; POST /stub/complete
+makes the torrents report progress 1.0.
+"""
 import hashlib
 import http.server
 import json
+import os
 import re
 import sys
 from urllib.parse import parse_qs, urlsplit
@@ -14,7 +19,9 @@ GIB = 1 << 30
 TORRENT = b"d8:announce10:http://t/a4:infod6:lengthi1e4:name1:aee"
 FILE_HASH = hashlib.sha1(TORRENT[TORRENT.index(b"4:info") + 6 : -1]).hexdigest()
 auth = "--auth" in sys.argv[1:]
+downloads = sys.argv[sys.argv.index("--downloads") + 1] if "--downloads" in sys.argv else None
 adds = []
+complete = False
 
 
 def magnet(char):
@@ -33,6 +40,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def authorised(self):
         return not auth or self.headers.get("Cookie") == COOKIE
+
+    def added(self):
+        return [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds) if m]
 
     def releases(self):
         port = self.server.server_address[1]
@@ -63,8 +73,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not self.authorised():
                 return self.reply(403, "Forbidden")
             wanted = query.get("hashes", [""])[0].split("|")
-            added = [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds) if m]
-            return self.reply(200, json.dumps([{"hash": h, "progress": 0.42} for h in wanted if h in added]))
+            found = [{"hash": h, "progress": 1.0 if complete else 0.42, "save_path": downloads} for h in wanted if h in self.added()]
+            return self.reply(200, json.dumps(found))
+        if url.path == "/api/v2/torrents/files":
+            if not self.authorised():
+                return self.reply(403, "Forbidden")
+            if downloads is None or query.get("hash", [""])[0] not in self.added():
+                return self.reply(200, "[]")
+            tree = [os.path.join(d, f) for d, _, names in os.walk(downloads) for f in names]
+            files = [{"name": os.path.relpath(f, downloads), "size": os.path.getsize(f), "progress": 1.0} for f in sorted(tree)]
+            return self.reply(200, json.dumps(files))
         self.reply(404, "{}")
 
     def do_POST(self):
@@ -76,6 +94,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if form != LOGIN:
                 return self.reply(200, "Fails.")
             return self.reply(200, "Ok.", [("Set-Cookie", COOKIE + "; HttpOnly; path=/")])
+        if path == "/stub/complete":
+            global complete
+            complete = True
+            return self.reply(200, "Ok.")
         if path == "/api/v2/torrents/add":
             if not self.authorised():
                 return self.reply(403, "Forbidden")
