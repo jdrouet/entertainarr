@@ -1,7 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::Error;
-use crate::shows::{Episode, ShowSummary};
+use crate::releases::{InfoHash, TorrentClient};
+use crate::shows::{Episode, SearchOutcome, ShowStore, ShowSummary};
+
+/// The most characters of an import failure the store keeps.
+pub(crate) const IMPORT_ERROR_MAX_CHARS: usize = 200;
 
 /// A file of a completed download: `name` is relative to the download's save path, `path` is where
 /// this process reads it.
@@ -43,10 +47,6 @@ impl LibraryPath {
         ])
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the import use case calls it in a later change")
-    )]
     #[must_use]
     pub(crate) fn with_extension(&self, ext: &'static str) -> Self {
         let mut components = self.0.clone();
@@ -74,6 +74,135 @@ pub trait Library: Send + Sync + 'static {
         source: &Path,
         destination: &LibraryPath,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+/// Why a completed download could not be imported; its text is what the Episode keeps.
+#[derive(Debug, thiserror::Error)]
+enum ImportError {
+    #[error("the torrent client did not list the download's files")]
+    Files,
+    #[error("the download has no video file")]
+    NoVideo,
+    #[error("could not copy into the Library: {0}")]
+    Copy(String),
+}
+
+struct Candidate {
+    show: ShowSummary,
+    episode: Episode,
+    hash: InfoHash,
+}
+
+/// Copies the main video of each completed Episode download into the Library.
+#[derive(Debug)]
+pub struct EpisodeImports<S, C, L> {
+    store: S,
+    client: C,
+    library: L,
+}
+
+impl<S: ShowStore, C: TorrentClient, L: Library> EpisodeImports<S, C, L> {
+    #[must_use]
+    pub fn new(store: S, client: C, library: L) -> Self {
+        Self {
+            store,
+            client,
+            library,
+        }
+    }
+
+    /// One pass over the Wanted Episodes with a sent download. An import that fails keeps the
+    /// Episode Wanted and claimed with its error, and the next pass tries it again.
+    ///
+    /// # Errors
+    /// Returns an error if the store or the torrent client's progress call fails.
+    pub async fn run(&self) -> Result<(), Error> {
+        let candidates = self.candidates().await?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let hashes: Vec<_> = candidates.iter().map(|c| c.hash.clone()).collect();
+        let progress = self.client.progress(&hashes).await?;
+        for candidate in &candidates {
+            let complete = progress
+                .iter()
+                .any(|(hash, percent)| *hash == candidate.hash && *percent == 100);
+            if !complete {
+                continue;
+            }
+            let (id, season, number) = (
+                candidate.show.id,
+                candidate.episode.season,
+                candidate.episode.number,
+            );
+            match self.import(candidate).await {
+                Ok(()) => {
+                    self.store
+                        .mark_imported(id, season, number, &candidate.hash)
+                        .await?;
+                }
+                Err(error) => {
+                    let stored: String = error
+                        .to_string()
+                        .chars()
+                        .take(IMPORT_ERROR_MAX_CHARS)
+                        .collect();
+                    self.store
+                        .record_import_failure(id, season, number, &candidate.hash, &stored)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn candidates(&self) -> Result<Vec<Candidate>, Error> {
+        let mut candidates = Vec::new();
+        for show in self.store.list_shows().await? {
+            let Some(episodes) = self.store.show_episodes(show.id).await? else {
+                continue;
+            };
+            let searches = self.store.searches(show.id).await?;
+            for (episode, _) in episodes.into_iter().filter(|(_, in_library)| !in_library) {
+                let sent = searches
+                    .iter()
+                    .find_map(|(season, number, last)| match &last.outcome {
+                        SearchOutcome::Sent(hash)
+                            if (*season, *number) == (episode.season, episode.number) =>
+                        {
+                            Some(hash.clone())
+                        }
+                        _ => None,
+                    });
+                if let Some(hash) = sent {
+                    candidates.push(Candidate {
+                        show: show.clone(),
+                        episode,
+                        hash,
+                    });
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
+    async fn import(&self, candidate: &Candidate) -> Result<(), ImportError> {
+        let files = self
+            .client
+            .files(&candidate.hash)
+            .await
+            .map_err(|_| ImportError::Files)?;
+        let (file, ext) = main_video(&files).ok_or(ImportError::NoVideo)?;
+        let destination =
+            LibraryPath::episode(&candidate.show, &candidate.episode).with_extension(ext);
+        self.library
+            .copy(&file.path, &destination)
+            .await
+            .map_err(|error| match error {
+                Error::Library(message) => ImportError::Copy(message),
+                other => ImportError::Copy(other.to_string()),
+            })
+    }
 }
 
 const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "avi", "m4v", "mov", "ts", "wmv"];
@@ -149,8 +278,12 @@ fn sanitise(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::shows::{AirDate, EpisodeNumber, SeasonNumber, TmdbId};
+    use crate::block_on;
+    use crate::fakes::{FakeClient, FakeLibrary, FakeStore, hash};
+    use crate::shows::{AirDate, EpisodeNumber, LastSearch, SeasonNumber, Show, TmdbId};
 
     fn show(title: &str, first_air_date: Option<&str>) -> ShowSummary {
         ShowSummary {
@@ -303,5 +436,369 @@ mod tests {
     fn download_without_a_video_file_has_no_main_video() {
         let files = [file("a.nfo", 9), file("b.srt", 1)];
         assert_eq!(main_video(&files), None);
+    }
+
+    #[derive(Clone)]
+    struct Rig {
+        store: FakeStore,
+        client: FakeClient,
+        library: FakeLibrary,
+    }
+
+    /// Breaking Bad (2008) with these `(season, number, title)` Episodes, all Wanted.
+    fn rig(episodes: &[(u16, u16, &str)]) -> Rig {
+        let store = FakeStore::default();
+        seed(&store, show("Breaking Bad", Some("2008-01-20")), episodes);
+        Rig {
+            store,
+            client: FakeClient::default(),
+            library: FakeLibrary::default(),
+        }
+    }
+
+    fn seed(store: &FakeStore, summary: ShowSummary, episodes: &[(u16, u16, &str)]) {
+        let episodes = episodes.iter().map(|&(s, n, t)| episode(s, n, t)).collect();
+        assert!(block_on(store.insert_show(&Show { summary, episodes })).expect("insert"));
+    }
+
+    /// Claims the Episode under `hash(n)`, as a sent download.
+    fn send(rig: &Rig, season: u16, number: u16, n: u32) {
+        let claimed = block_on(rig.store.claim_download(
+            TmdbId::new(7).expect("id"),
+            SeasonNumber::new(season),
+            EpisodeNumber::new(number),
+            &hash(n),
+            0,
+        ))
+        .expect("claim");
+        assert!(claimed);
+    }
+
+    fn listed(rig: &Rig, n: u32, percent: u8, files: Vec<DownloadedFile>) {
+        rig.client
+            .listed
+            .lock()
+            .expect("lock")
+            .push((hash(n), percent));
+        rig.client
+            .files
+            .lock()
+            .expect("lock")
+            .push((hash(n), files));
+    }
+
+    fn mkv(n: u32) -> Vec<DownloadedFile> {
+        vec![file(&format!("ep{n}.mkv"), 10)]
+    }
+
+    fn pass(rig: &Rig) -> Result<(), Error> {
+        block_on(
+            EpisodeImports::new(rig.store.clone(), rig.client.clone(), rig.library.clone()).run(),
+        )
+    }
+
+    fn stored(rig: &Rig, season: u16, number: u16) -> LastSearch {
+        let key = (7, SeasonNumber::new(season), EpisodeNumber::new(number));
+        rig.store.searches.lock().expect("lock")[&key].clone()
+    }
+
+    fn imported(rig: &Rig) -> Vec<(u16, u16)> {
+        let rows = rig.store.rows.lock().expect("lock");
+        let (_, episodes) = &rows[&7];
+        episodes
+            .iter()
+            .filter(|(_, in_library)| *in_library)
+            .map(|(e, _)| (e.season.get(), e.number.get()))
+            .collect()
+    }
+
+    fn copied(rig: &Rig) -> Vec<(String, PathBuf)> {
+        let copies = rig.library.copies.lock().expect("lock");
+        copies
+            .iter()
+            .map(|(to, from)| (to.join("/"), from.clone()))
+            .collect()
+    }
+
+    fn calls(rig: &Rig) -> Vec<&'static str> {
+        rig.client.calls.lock().expect("lock").clone()
+    }
+
+    #[test]
+    fn completed_download_is_copied_under_its_library_name_and_marked_in_library() {
+        let rig = rig(&[(1, 1, "Pilot")]);
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, vec![file("Show.S01E01/ep.MKV", 10)]);
+        pass(&rig).expect("pass");
+        assert_eq!(
+            copied(&rig),
+            [(
+                "Breaking Bad (2008)/Season 01/Breaking Bad - S01E01 - Pilot.mkv".to_owned(),
+                PathBuf::from("/downloads/Show.S01E01/ep.MKV"),
+            )]
+        );
+        assert_eq!(calls(&rig), ["progress", "files"]);
+        assert_eq!(imported(&rig), [(1, 1)]);
+        assert_eq!(stored(&rig, 1, 1).outcome, SearchOutcome::Sent(hash(1)));
+    }
+
+    #[test]
+    fn only_the_main_video_is_copied() {
+        let rig = rig(&[(1, 1, "Pilot")]);
+        send(&rig, 1, 1, 1);
+        let files = vec![
+            file("small.mp4", 5),
+            file("main.mkv", 9),
+            file("Sample/big.mkv", 50),
+            file("subs.srt", 99),
+            file("info.nfo", 99),
+        ];
+        listed(&rig, 1, 100, files);
+        pass(&rig).expect("pass");
+        let sources: Vec<_> = copied(&rig).into_iter().map(|(_, from)| from).collect();
+        assert_eq!(sources, [PathBuf::from("/downloads/main.mkv")]);
+    }
+
+    #[test]
+    fn no_video_or_unlisted_files_store_their_error() {
+        let rows = [
+            (
+                "no video",
+                false,
+                vec![file("a.srt", 1), file("b.nfo", 2)],
+                "the download has no video file",
+            ),
+            (
+                "files down",
+                true,
+                mkv(1),
+                "the torrent client did not list the download's files",
+            ),
+        ];
+        for (row, files_down, files, error) in rows {
+            let rig = rig(&[(1, 1, "Pilot")]);
+            send(&rig, 1, 1, 1);
+            listed(&rig, 1, 100, files);
+            *rig.client.files_down.lock().expect("lock") = files_down;
+            pass(&rig).expect("pass");
+            assert_eq!(
+                stored(&rig, 1, 1).import_error.as_deref(),
+                Some(error),
+                "{row}"
+            );
+            assert_eq!(copied(&rig), [], "{row}");
+            assert_eq!(imported(&rig), [], "{row}");
+        }
+    }
+
+    #[test]
+    fn unfinished_download_is_not_imported() {
+        let rig = rig(&[(1, 1, "Pilot")]);
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 99, mkv(1));
+        pass(&rig).expect("pass");
+        assert_eq!(calls(&rig), ["progress"]);
+        assert_eq!(copied(&rig), []);
+        assert_eq!(stored(&rig, 1, 1).import_error, None);
+    }
+
+    #[test]
+    fn progress_is_matched_to_its_own_download() {
+        let rig = rig(&[(1, 1, "Pilot"), (1, 2, "Cat")]);
+        send(&rig, 1, 1, 1);
+        send(&rig, 1, 2, 2);
+        listed(&rig, 1, 100, mkv(1));
+        listed(&rig, 2, 50, mkv(2));
+        pass(&rig).expect("pass");
+        assert_eq!(calls(&rig), ["progress", "files"]);
+        assert_eq!(imported(&rig), [(1, 1)]);
+    }
+
+    #[test]
+    fn nothing_sent_makes_no_client_call() {
+        let rig = rig(&[(1, 1, "Pilot")]);
+        pass(&rig).expect("pass");
+        assert_eq!(calls(&rig), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn episode_in_the_library_is_not_imported_again() {
+        let rig = rig(&[(1, 1, "Pilot")]);
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("first pass");
+        let again = Rig {
+            client: FakeClient {
+                listed: Arc::clone(&rig.client.listed),
+                ..FakeClient::default()
+            },
+            library: FakeLibrary::default(),
+            ..rig
+        };
+        pass(&again).expect("second pass");
+        assert_eq!(calls(&again), [] as [&str; 0]);
+        assert_eq!(copied(&again), []);
+    }
+
+    #[test]
+    fn episode_without_a_sent_download_is_not_a_candidate() {
+        let rig = rig(&[(1, 1, "Pilot"), (1, 2, "Cat")]);
+        for (number, outcome) in [(1, SearchOutcome::Failed), (2, SearchOutcome::NotFound)] {
+            let search = LastSearch {
+                at: 0,
+                outcome,
+                import_error: None,
+            };
+            block_on(rig.store.record_search(
+                TmdbId::new(7).expect("id"),
+                SeasonNumber::new(1),
+                EpisodeNumber::new(number),
+                &search,
+            ))
+            .expect("record");
+        }
+        listed(&rig, 0, 100, mkv(0));
+        pass(&rig).expect("pass");
+        assert_eq!(calls(&rig), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn download_is_matched_to_the_episode_by_season_and_number() {
+        let rig = rig(&[(1, 1, "Pilot"), (2, 1, "Return"), (1, 2, "Cat")]);
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("pass");
+        let to: Vec<_> = copied(&rig).into_iter().map(|(to, _)| to).collect();
+        assert_eq!(
+            to,
+            ["Breaking Bad (2008)/Season 01/Breaking Bad - S01E01 - Pilot.mkv"]
+        );
+        assert_eq!(imported(&rig), [(1, 1)]);
+    }
+
+    #[test]
+    fn show_without_stored_episodes_does_not_stop_the_pass() {
+        let mut rig = rig(&[(1, 1, "Pilot")]);
+        let ghost = ShowSummary {
+            id: TmdbId::new(8).expect("non-zero"),
+            ..show("A ghost", None)
+        };
+        rig.store.ghosts = vec![ghost];
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("pass");
+        assert_eq!(imported(&rig), [(1, 1)]);
+    }
+
+    #[test]
+    fn failed_copy_keeps_the_episode_wanted_and_stores_the_error() {
+        let mut rig = rig(&[(1, 1, "Pilot")]);
+        rig.library.fail = Some("Input/output error (os error 5)".to_owned());
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("pass");
+        assert_eq!(imported(&rig), []);
+        let last = stored(&rig, 1, 1);
+        assert_eq!(last.outcome, SearchOutcome::Sent(hash(1)));
+        assert_eq!(
+            last.import_error.as_deref(),
+            Some("could not copy into the Library: Input/output error (os error 5)")
+        );
+    }
+
+    #[test]
+    fn stored_import_error_is_capped() {
+        let mut rig = rig(&[(1, 1, "Pilot")]);
+        rig.library.fail = Some("é".repeat(1000));
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("pass");
+        let error = stored(&rig, 1, 1).import_error.expect("an error");
+        assert_eq!(error.chars().count(), IMPORT_ERROR_MAX_CHARS);
+        assert!(error.starts_with("could not copy into the Library: é"));
+    }
+
+    #[test]
+    fn failed_import_is_retried_and_success_clears_the_error() {
+        let mut rig = rig(&[(1, 1, "Pilot")]);
+        rig.library.fail = Some("busy".to_owned());
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("first pass");
+        assert!(stored(&rig, 1, 1).import_error.is_some());
+        rig.library.fail = None;
+        pass(&rig).expect("second pass");
+        assert_eq!(imported(&rig), [(1, 1)]);
+        assert_eq!(stored(&rig, 1, 1).import_error, None);
+    }
+
+    #[test]
+    fn client_down_ends_the_pass_and_stores_nothing() {
+        let rig = rig(&[(1, 1, "Pilot")]);
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        *rig.client.progress_down.lock().expect("lock") = true;
+        assert!(matches!(pass(&rig), Err(Error::TorrentClient)));
+        assert_eq!(calls(&rig), ["progress"]);
+        assert_eq!(stored(&rig, 1, 1).import_error, None);
+        assert_eq!(imported(&rig), []);
+    }
+
+    #[test]
+    fn episode_reclaimed_during_the_copy_is_not_marked() {
+        let mut rig = rig(&[(1, 1, "Pilot")]);
+        rig.library.reclaim = Some((rig.store.clone(), hash(9)));
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("pass");
+        assert_eq!(imported(&rig), []);
+        let last = stored(&rig, 1, 1);
+        assert_eq!(last.outcome, SearchOutcome::Sent(hash(9)));
+        assert_eq!(last.import_error, None);
+        assert_eq!(
+            copied(&rig),
+            [(
+                "Breaking Bad (2008)/Season 01/Breaking Bad - S01E01 - Pilot.mkv".to_owned(),
+                PathBuf::from("/downloads/ep1.mkv"),
+            )]
+        );
+    }
+
+    #[test]
+    fn failure_after_a_reclaim_leaves_the_new_claim_clean() {
+        let mut rig = rig(&[(1, 1, "Pilot")]);
+        rig.library.reclaim = Some((rig.store.clone(), hash(9)));
+        rig.library.fail = Some("busy".to_owned());
+        send(&rig, 1, 1, 1);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("pass");
+        let last = stored(&rig, 1, 1);
+        assert_eq!(last.outcome, SearchOutcome::Sent(hash(9)));
+        assert_eq!(last.import_error, None);
+    }
+
+    #[test]
+    fn store_failure_stops_the_pass() {
+        let mut rig = rig(&[(1, 1, "Pilot"), (1, 2, "Cat")]);
+        send(&rig, 1, 1, 1);
+        send(&rig, 1, 2, 2);
+        listed(&rig, 1, 100, mkv(1));
+        listed(&rig, 2, 100, mkv(2));
+        rig.store.fail_records = true;
+        assert!(matches!(pass(&rig), Err(Error::Store)));
+        assert_eq!(copied(&rig).len(), 1);
+    }
+
+    #[test]
+    fn failure_write_error_stops_the_pass() {
+        let mut rig = rig(&[(1, 1, "Pilot"), (1, 2, "Cat")]);
+        rig.library.fail = Some("busy".to_owned());
+        send(&rig, 1, 1, 1);
+        send(&rig, 1, 2, 2);
+        listed(&rig, 1, 100, mkv(1));
+        listed(&rig, 2, 100, mkv(2));
+        rig.store.fail_records = true;
+        assert!(matches!(pass(&rig), Err(Error::Store)));
+        assert_eq!(calls(&rig), ["progress", "files"]);
     }
 }

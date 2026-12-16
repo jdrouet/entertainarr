@@ -305,7 +305,7 @@ pub trait ShowStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Gives up a claim after a failed add: if the Episode is claimed under `hash`, clears it and
     /// records a `Failed` search at `at` and clears its import error. Any other claim is left as
-    /// it was.
+    /// it was, and so is an Episode already in the Library.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.

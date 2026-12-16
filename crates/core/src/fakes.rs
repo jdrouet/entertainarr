@@ -6,18 +6,20 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
     AddError, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer,
-    InfoHash, LastSearch, Release, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary,
-    TmdbId, Torrent, TorrentClient, TorrentSource,
+    InfoHash, LastSearch, Library, LibraryPath, Release, SearchOutcome, SeasonNumber, Show,
+    ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
 type Searches = Arc<Mutex<BTreeMap<(u32, SeasonNumber, EpisodeNumber), LastSearch>>>;
 type Results = Arc<Mutex<BTreeMap<(u16, u16), Vec<Release>>>>;
+type Files = Arc<Mutex<Vec<(InfoHash, Vec<DownloadedFile>)>>>;
 type Queries = Arc<Mutex<Vec<(TmdbId, String, SeasonNumber, EpisodeNumber)>>>;
 /// Names the store writes and client calls in the order they happen.
 pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
@@ -27,6 +29,7 @@ pub(crate) fn hash(n: u32) -> InfoHash {
     InfoHash::parse(&format!("{n:040x}")).expect("hash")
 }
 
+/// Seed Shows with `insert_show` and claims with `claim_download`, never into `searches` directly.
 #[derive(Clone, Default)]
 pub(crate) struct FakeStore {
     pub(crate) rows: Rows,
@@ -35,6 +38,22 @@ pub(crate) struct FakeStore {
     pub(crate) fail: bool,
     pub(crate) fail_records: bool,
     pub(crate) lose_claims: bool,
+    /// Listed by `list_shows` but with no stored Episodes.
+    pub(crate) ghosts: Vec<ShowSummary>,
+}
+
+impl FakeStore {
+    fn in_library(&self, id: TmdbId, season: SeasonNumber, number: EpisodeNumber) -> bool {
+        self.rows
+            .lock()
+            .expect("lock")
+            .get(&id.get())
+            .is_some_and(|(_, episodes)| {
+                episodes
+                    .iter()
+                    .any(|(e, lib)| *lib && (e.season, e.number) == (season, number))
+            })
+    }
 }
 
 impl ShowStore for FakeStore {
@@ -57,6 +76,7 @@ impl ShowStore for FakeStore {
         }
         let rows = self.rows.lock().expect("lock");
         let mut shows: Vec<_> = rows.values().map(|(s, _)| s.clone()).collect();
+        shows.extend(self.ghosts.iter().cloned());
         shows.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id)));
         Ok(shows)
     }
@@ -133,8 +153,10 @@ impl ShowStore for FakeStore {
         hash: &InfoHash,
         at: i64,
     ) -> Result<(), Error> {
+        let imported = self.in_library(id, season, number);
         let mut searches = self.searches.lock().expect("lock");
-        if let Some(last) = searches.get_mut(&(id.get(), season, number))
+        if !imported
+            && let Some(last) = searches.get_mut(&(id.get(), season, number))
             && last.outcome == SearchOutcome::Sent(hash.clone())
         {
             *last = LastSearch {
@@ -191,16 +213,7 @@ impl ShowStore for FakeStore {
         if self.fail_records {
             return Err(Error::Store);
         }
-        let imported =
-            self.rows
-                .lock()
-                .expect("lock")
-                .get(&id.get())
-                .is_some_and(|(_, episodes)| {
-                    episodes
-                        .iter()
-                        .any(|(e, lib)| *lib && (e.season, e.number) == (season, number))
-                });
+        let imported = self.in_library(id, season, number);
         let mut searches = self.searches.lock().expect("lock");
         if !imported
             && let Some(last) = searches.get_mut(&(id.get(), season, number))
@@ -255,8 +268,9 @@ impl Indexer for FakeIndexer {
     }
 }
 
-/// Records every `add` and answers with `result`: `None` is success. `add` stays pending while
-/// its hash is in `held`. `progress` answers `listed`, or fails if `progress_down`.
+/// Records every `add` and answers `result` (`None` is success); `add` stays pending while its
+/// hash is in `held`. `progress` answers `listed` and `files` the hash's entry, failing on
+/// `progress_down` / `files_down`; `calls` logs both in order.
 #[derive(Clone, Default)]
 pub(crate) struct FakeClient {
     pub(crate) adds: Arc<Mutex<Vec<Torrent>>>,
@@ -266,6 +280,9 @@ pub(crate) struct FakeClient {
     pub(crate) listed: Arc<Mutex<Vec<(InfoHash, u8)>>>,
     pub(crate) progress_down: Arc<Mutex<bool>>,
     pub(crate) progress_calls: Arc<Mutex<Vec<Vec<InfoHash>>>>,
+    pub(crate) files: Files,
+    pub(crate) files_down: Arc<Mutex<bool>>,
+    pub(crate) calls: Log,
 }
 
 impl TorrentClient for FakeClient {
@@ -283,6 +300,7 @@ impl TorrentClient for FakeClient {
         self.result.lock().expect("lock").map_or(Ok(()), Err)
     }
     async fn progress(&self, hashes: &[InfoHash]) -> Result<Vec<(InfoHash, u8)>, Error> {
+        self.calls.lock().expect("lock").push("progress");
         self.progress_calls
             .lock()
             .expect("lock")
@@ -292,7 +310,57 @@ impl TorrentClient for FakeClient {
         }
         Ok(self.listed.lock().expect("lock").clone())
     }
-    async fn files(&self, _: &InfoHash) -> Result<Vec<DownloadedFile>, Error> {
-        Ok(Vec::new())
+    async fn files(&self, hash: &InfoHash) -> Result<Vec<DownloadedFile>, Error> {
+        self.calls.lock().expect("lock").push("files");
+        if *self.files_down.lock().expect("lock") {
+            return Err(Error::TorrentClient);
+        }
+        Ok(self
+            .files
+            .lock()
+            .expect("lock")
+            .iter()
+            .find(|(listed, _)| listed == hash)
+            .map_or_else(Vec::new, |(_, files)| files.clone()))
+    }
+}
+
+/// Records each copy as destination components -> source, or fails with `fail`. With `reclaim`,
+/// the first claimed Episode is released and claimed again under that hash during the copy.
+#[derive(Clone, Default)]
+pub(crate) struct FakeLibrary {
+    pub(crate) copies: Arc<Mutex<BTreeMap<Vec<String>, PathBuf>>>,
+    pub(crate) fail: Option<String>,
+    pub(crate) reclaim: Option<(FakeStore, InfoHash)>,
+}
+
+impl Library for FakeLibrary {
+    async fn copy(&self, source: &Path, destination: &LibraryPath) -> Result<(), Error> {
+        if let Some((store, new_hash)) = &self.reclaim {
+            let claimed = store
+                .searches
+                .lock()
+                .expect("lock")
+                .iter()
+                .find_map(|(key, last)| match &last.outcome {
+                    SearchOutcome::Sent(old) => Some((*key, old.clone())),
+                    _ => None,
+                });
+            if let Some(((show, season, number), old)) = claimed {
+                let id = TmdbId::new(show).expect("id");
+                store.release_download(id, season, number, &old, 0).await?;
+                store
+                    .claim_download(id, season, number, new_hash, 0)
+                    .await?;
+            }
+        }
+        if let Some(message) = &self.fail {
+            return Err(Error::Library(message.clone()));
+        }
+        self.copies.lock().expect("lock").insert(
+            destination.components().map(str::to_owned).collect(),
+            source.to_path_buf(),
+        );
+        Ok(())
     }
 }

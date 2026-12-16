@@ -21,7 +21,7 @@ use argon2::password_hash::{
 use sha2::{Digest, Sha256};
 
 pub use downloads::{Download, Downloads};
-pub use imports::{DownloadedFile, Library, LibraryPath, main_video};
+pub use imports::{DownloadedFile, EpisodeImports, Library, LibraryPath, main_video};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
     ShowName, Torrent, TorrentClient, TorrentSource,
@@ -33,6 +33,9 @@ pub use shows::{
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Seconds between passes of [`EpisodeImports::run`].
+pub const IMPORT_INTERVAL_SECS: u64 = 300;
 
 /// Why a core use case failed.
 #[derive(Debug, thiserror::Error)]
