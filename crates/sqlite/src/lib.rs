@@ -364,7 +364,8 @@ impl ShowStore for Sqlite {
         sqlx::query(
             "UPDATE episodes SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
              import_error = NULL \
-             WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5",
+             WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5 \
+             AND in_library = 0",
         )
         .bind(at)
         .bind(i64::from(id.get()))
@@ -1158,6 +1159,26 @@ mod tests {
             .into_iter()
             .map(|(_, in_library)| in_library)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn release_leaves_an_imported_episode_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        claim(&store, 1, 1, 1, 'a').await;
+        store
+            .mark_imported(tmdb(1), s1(), e1(), &infohash('a'))
+            .await
+            .expect("import");
+        store
+            .release_download(tmdb(1), s1(), e1(), &infohash('a'), 20)
+            .await
+            .expect("release");
+        assert_eq!(in_library(&store, 1).await, [true, false]);
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('a', None))]
+        );
     }
 
     #[tokio::test]
