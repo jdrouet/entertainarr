@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 entertainarr-core.workspace = true
-rusqlite.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

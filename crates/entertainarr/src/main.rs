@@ -58,7 +58,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::var("ENTERTAINARR_CONFIG").unwrap_or_else(|_| "entertainarr.toml".into());
     let config = config::load(&PathBuf::from(path), |k| std::env::var(k).ok())?;
     let admin = Admin::new(config.admin_username, config.admin_password_hash);
-    let store = Sqlite::open(&config.database)?;
+    let store = Sqlite::open(&config.database).await?;
     let auth = Arc::new(Auth::new(admin, store, fill_random, now));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
