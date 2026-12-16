@@ -271,8 +271,8 @@ impl ShowStore for Sqlite {
         &self,
         id: TmdbId,
     ) -> Result<Vec<(SeasonNumber, EpisodeNumber, LastSearch)>, CoreError> {
-        let rows: Vec<(i64, i64, i64, i64, Option<String>)> = sqlx::query_as(
-            "SELECT season, number, searched_at, search_failed, torrent_hash FROM episodes \
+        let rows: Vec<SearchRow> = sqlx::query_as(
+            "SELECT season, number, searched_at, search_failed, torrent_hash, import_error FROM episodes \
              WHERE show_id = ?1 AND searched_at IS NOT NULL ORDER BY season, number",
         )
         .bind(i64::from(id.get()))
@@ -280,7 +280,7 @@ impl ShowStore for Sqlite {
         .await
         .map_err(store_err)?;
         rows.into_iter()
-            .map(|(season, number, at, failed, hash)| {
+            .map(|(season, number, at, failed, hash, import_error)| {
                 let outcome = match (hash, failed) {
                     (Some(hash), 0) => {
                         SearchOutcome::Sent(InfoHash::parse(&hash).ok_or(CoreError::Store)?)
@@ -292,7 +292,11 @@ impl ShowStore for Sqlite {
                 Ok((
                     SeasonNumber::new(narrow(season)?),
                     EpisodeNumber::new(narrow(number)?),
-                    LastSearch { at, outcome },
+                    LastSearch {
+                        at,
+                        outcome,
+                        import_error,
+                    },
                 ))
             })
             .collect()
@@ -334,7 +338,8 @@ impl ShowStore for Sqlite {
         at: i64,
     ) -> Result<bool, CoreError> {
         sqlx::query(
-            "UPDATE episodes SET torrent_hash = ?1, searched_at = ?2, search_failed = 0 \
+            "UPDATE episodes SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
+             import_error = NULL \
              WHERE show_id = ?3 AND season = ?4 AND number = ?5 AND torrent_hash IS NULL",
         )
         .bind(hash.as_str())
@@ -357,10 +362,57 @@ impl ShowStore for Sqlite {
         at: i64,
     ) -> Result<(), CoreError> {
         sqlx::query(
-            "UPDATE episodes SET torrent_hash = NULL, search_failed = 1, searched_at = ?1 \
+            "UPDATE episodes SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
+             import_error = NULL \
              WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5",
         )
         .bind(at)
+        .bind(i64::from(id.get()))
+        .bind(i64::from(season.get()))
+        .bind(i64::from(number.get()))
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
+
+    async fn mark_imported(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+    ) -> Result<bool, CoreError> {
+        sqlx::query(
+            "UPDATE episodes SET in_library = 1, import_error = NULL \
+             WHERE show_id = ?1 AND season = ?2 AND number = ?3 AND torrent_hash = ?4 \
+             AND in_library = 0",
+        )
+        .bind(i64::from(id.get()))
+        .bind(i64::from(season.get()))
+        .bind(i64::from(number.get()))
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() > 0)
+        .map_err(store_err)
+    }
+
+    async fn record_import_failure(
+        &self,
+        id: TmdbId,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        hash: &InfoHash,
+        error: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE episodes SET import_error = ?1 \
+             WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5 \
+             AND in_library = 0",
+        )
+        .bind(error)
         .bind(i64::from(id.get()))
         .bind(i64::from(season.get()))
         .bind(i64::from(number.get()))
@@ -374,6 +426,9 @@ impl ShowStore for Sqlite {
 
 /// `shows` columns: id, title, first air date, poster, origin country.
 type ShowRow = (i64, String, Option<String>, Option<String>, Option<String>);
+
+/// `episodes` columns: season, number, searched at, search failed, hash, import error.
+type SearchRow = (i64, i64, i64, i64, Option<String>, Option<String>);
 
 fn store_err(_: sqlx::Error) -> CoreError {
     CoreError::Store
@@ -460,8 +515,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 4);
-        assert_eq!(succeeded, 4);
+        assert_eq!(applied, 5);
+        assert_eq!(succeeded, 5);
     }
 
     #[tokio::test]
@@ -940,6 +995,7 @@ mod tests {
         LastSearch {
             at: seconds,
             outcome,
+            import_error: None,
         }
     }
 
@@ -1071,6 +1127,230 @@ mod tests {
         assert_eq!(
             searches_of(&store).await,
             [(s1(), e1(), at(10, SearchOutcome::Sent(infohash('a'))))]
+        );
+    }
+
+    fn sent_with(hash: char, error: Option<&str>) -> LastSearch {
+        LastSearch {
+            import_error: error.map(str::to_owned),
+            ..at(10, SearchOutcome::Sent(infohash(hash)))
+        }
+    }
+
+    async fn claim(store: &Sqlite, show: u32, season: u16, number: u16, hash: char) {
+        let claimed = store
+            .claim_download(
+                tmdb(show),
+                SeasonNumber::new(season),
+                EpisodeNumber::new(number),
+                &infohash(hash),
+                10,
+            )
+            .await
+            .expect("claim");
+        assert!(claimed);
+    }
+
+    async fn in_library(store: &Sqlite, show: u32) -> Vec<bool> {
+        let episodes = store.show_episodes(tmdb(show)).await.expect("episodes");
+        episodes
+            .expect("stored")
+            .into_iter()
+            .map(|(_, in_library)| in_library)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn imported_episode_is_in_the_library_and_its_error_cleared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        claim(&store, 1, 1, 1, 'a').await;
+        store
+            .record_import_failure(tmdb(1), s1(), e1(), &infohash('a'), "x")
+            .await
+            .expect("record");
+        let imported = store
+            .mark_imported(tmdb(1), s1(), e1(), &infohash('a'))
+            .await
+            .expect("import");
+        assert!(imported);
+        assert_eq!(in_library(&store, 1).await, [true, false]);
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('a', None))]
+        );
+        store
+            .record_import_failure(tmdb(1), s1(), e1(), &infohash('a'), "late")
+            .await
+            .expect("record");
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('a', None))]
+        );
+    }
+
+    async fn import(
+        store: &Sqlite,
+        season: u16,
+        number: u16,
+        hash: char,
+    ) -> Result<bool, CoreError> {
+        store
+            .mark_imported(
+                tmdb(1),
+                SeasonNumber::new(season),
+                EpisodeNumber::new(number),
+                &infohash(hash),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn import_under_another_hash_or_of_an_imported_episode_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        claim(&store, 1, 1, 1, 'a').await;
+        assert!(!import(&store, 1, 1, 'b').await.expect("other hash"));
+        assert_eq!(in_library(&store, 1).await, [false, false]);
+        assert!(!import(&store, 1, 2, 'a').await.expect("unclaimed"));
+        assert!(!import(&store, 1, 9, 'a').await.expect("unknown"));
+        assert!(
+            !store
+                .mark_imported(tmdb(9), s1(), e1(), &infohash('a'))
+                .await
+                .expect("unknown show")
+        );
+        assert_eq!(in_library(&store, 1).await, [false, false]);
+        assert!(import(&store, 1, 1, 'a').await.expect("import"));
+        assert!(!import(&store, 1, 1, 'a').await.expect("again"));
+        assert_eq!(in_library(&store, 1).await, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn import_result_touches_only_its_episode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let episodes = vec![
+            episode(1, 1, "a", None),
+            episode(1, 2, "b", None),
+            episode(2, 1, "c", None),
+        ];
+        store
+            .insert_show(&show(1, "One", episodes))
+            .await
+            .expect("insert");
+        store
+            .insert_show(&show(2, "Two", vec![episode(1, 1, "d", None)]))
+            .await
+            .expect("insert");
+        for (show, season, number) in [(1, 1, 1), (1, 1, 2), (1, 2, 1), (2, 1, 1)] {
+            claim(&store, show, season, number, 'a').await;
+        }
+        let hash = infohash('a');
+        store
+            .record_import_failure(tmdb(1), s1(), e1(), &hash, "x")
+            .await
+            .expect("record");
+        assert!(
+            store
+                .mark_imported(tmdb(1), s1(), e1(), &hash)
+                .await
+                .expect("import")
+        );
+        store
+            .record_import_failure(tmdb(1), s1(), e2(), &hash, "y")
+            .await
+            .expect("record");
+        let errors = |last: Vec<(SeasonNumber, EpisodeNumber, LastSearch)>| {
+            last.into_iter()
+                .map(|(_, _, last)| last.import_error)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(in_library(&store, 1).await, [true, false, false]);
+        assert_eq!(in_library(&store, 2).await, [false]);
+        assert_eq!(
+            errors(searches_of(&store).await),
+            [None, Some("y".to_owned()), None]
+        );
+        assert_eq!(errors(store.searches(tmdb(2)).await.expect("two")), [None]);
+    }
+
+    #[tokio::test]
+    async fn import_error_is_read_with_its_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        claim(&store, 1, 1, 1, 'a').await;
+        let error = "could not copy into the Library: Input/output error (os error 5)";
+        store
+            .record_import_failure(tmdb(1), s1(), e1(), &infohash('a'), error)
+            .await
+            .expect("record");
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('a', Some(error)))]
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_under_another_hash_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        claim(&store, 1, 1, 1, 'a').await;
+        for (number, hash) in [(e1(), 'b'), (e2(), 'a')] {
+            store
+                .record_import_failure(tmdb(1), s1(), number, &infohash(hash), "x")
+                .await
+                .expect("record");
+        }
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('a', None))]
+        );
+        assert_eq!(
+            count(
+                &dir.path().join("db.sqlite"),
+                "SELECT COUNT(*) FROM episodes WHERE import_error IS NOT NULL"
+            )
+            .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn release_and_new_claim_start_without_the_old_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        claim(&store, 1, 1, 1, 'a').await;
+        store
+            .record_import_failure(tmdb(1), s1(), e1(), &infohash('a'), "x")
+            .await
+            .expect("record");
+        store
+            .release_download(tmdb(1), s1(), e1(), &infohash('a'), 20)
+            .await
+            .expect("release");
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), at(20, SearchOutcome::Failed))]
+        );
+        claim(&store, 1, 1, 1, 'b').await;
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('b', None))]
+        );
+        store
+            .record_import_failure(tmdb(1), s1(), e1(), &infohash('b'), "y")
+            .await
+            .expect("record");
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "UPDATE episodes SET torrent_hash = NULL",
+        )
+        .await;
+        claim(&store, 1, 1, 1, 'c').await;
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), sent_with('c', None))]
         );
     }
 
