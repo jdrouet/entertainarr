@@ -7,6 +7,7 @@
 mod downloads;
 #[cfg(test)]
 mod fakes;
+mod imports;
 mod releases;
 mod shows;
 
@@ -20,6 +21,7 @@ use argon2::password_hash::{
 use sha2::{Digest, Sha256};
 
 pub use downloads::{Download, Downloads};
+pub use imports::{DownloadedFile, LibraryPath, main_video};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
     ShowName, Torrent, TorrentClient, TorrentSource,
