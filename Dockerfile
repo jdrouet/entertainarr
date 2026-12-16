@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM node:22-slim AS web
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/node:22-slim AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -8,7 +8,7 @@ RUN npm run build
 # Builds natively for amd64 and cross-compiles for arm64, so no step runs under QEMU.
 # TARGETARCH picks the Rust target.
 # Keep the image tag in step with rust-toolchain.toml.
-FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS build
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/rust:1.100.1-slim-trixie AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
     && rm -rf /var/lib/apt/lists/*
