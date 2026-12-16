@@ -21,19 +21,22 @@ case $repo in
 esac
 
 platforms_of() {
-  jq -r '[(.manifests // [])[] | "\(.platform.os)/\(.platform.architecture)"] | sort | join(" ")' <<<"$1"
+  jq -r '[(.manifests // [])[] | "\(.platform.os)/\(.platform.architecture)"] | sort | join(" ")' "$1"
 }
 
-src=$(skopeo inspect --raw "oci-archive:$archive") || fail "cannot read $archive"
-have=$(platforms_of "$src") || fail "$archive is not an image index"
+# Raw manifests go through files so their bytes are hashed unchanged.
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+skopeo inspect --raw "oci-archive:$archive" >"$dir/src" || fail "cannot read $archive"
+have=$(platforms_of "$dir/src") || fail "$archive is not an image index"
 [ "$have" = "$platforms" ] || fail "want platforms '$platforms' in $archive, got '$have'"
-want=$(sha256sum <<<"$src")
+want=$(sha256sum <"$dir/src")
 
 push() {
   skopeo copy --all --preserve-digests "${copy_tls[@]}" "oci-archive:$archive" "docker://$repo:$1" || fail "push $1 failed"
-  remote=$(skopeo inspect --raw "${inspect_tls[@]}" "docker://$repo:$1") || fail "inspect $1 failed"
-  [ "$(sha256sum <<<"$remote")" = "$want" ] || fail "$1 differs from $archive"
-  [ "$(platforms_of "$remote")" = "$platforms" ] || fail "$1 platforms differ from $archive"
+  skopeo inspect --raw "${inspect_tls[@]}" "docker://$repo:$1" >"$dir/remote" || fail "inspect $1 failed"
+  [ "$(sha256sum <"$dir/remote")" = "$want" ] || fail "$1 differs from $archive"
+  [ "$(platforms_of "$dir/remote")" = "$platforms" ] || fail "$1 platforms differ from $archive"
 }
 
 push "$sha"
