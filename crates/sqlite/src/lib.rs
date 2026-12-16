@@ -250,6 +250,13 @@ mod tests {
             .expect("insert user")
     }
 
+    async fn session_count(path: &Path) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&mut raw(path).await)
+            .await
+            .expect("count")
+    }
+
     #[tokio::test]
     async fn old_database_keeps_admin_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -434,25 +441,13 @@ mod tests {
                 ("bob".to_owned(), UserId::new(7))
             ]
         );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions")
-                .fetch_one(&mut raw(&path).await)
-                .await
-                .expect("count"),
-            3
-        );
+        assert_eq!(session_count(&path).await, 3);
         for (token, id) in [(1u8, Some(3)), (2, Some(7)), (3, None)] {
             let session = store.find(&[token]).await.expect("find").expect("session");
             assert_eq!(session.user.map(|u| u.id), id.map(UserId::new));
         }
         assert!(store.delete_user(UserId::new(7)).await.expect("delete"));
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions")
-                .fetch_one(&mut raw(&path).await)
-                .await
-                .expect("count"),
-            2
-        );
+        assert_eq!(session_count(&path).await, 2);
         assert!(store.find(&[2]).await.expect("find").is_none());
         assert!(store.find(&[1]).await.expect("find").is_some());
         let carol = add(&store, "carol").await;
@@ -527,13 +522,7 @@ mod tests {
         drop(store);
         let store = Sqlite::open(&path).await.expect("reopen");
         assert!(store.delete_user(alice).await.expect("delete"));
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions")
-                .fetch_one(&mut raw(&path).await)
-                .await
-                .expect("count"),
-            2
-        );
+        assert_eq!(session_count(&path).await, 2);
         assert!(store.find(&[1; 32]).await.expect("admin").is_some());
         let bob = User {
             id: bob,

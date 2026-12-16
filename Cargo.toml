@@ -47,7 +47,7 @@ opt-level = 3
 [workspace.dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
 sha2 = "0.11"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3"
 axum = "0.8"
 tower-http = { version = "0.7", features = ["fs"] }
