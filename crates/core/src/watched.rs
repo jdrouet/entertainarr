@@ -93,10 +93,7 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
     /// # Errors
     /// Whatever [`Downloads::episodes`] returns, or a store error.
     pub async fn episodes(&self, by: &Principal, id: TmdbId) -> Result<Vec<EpisodeView>, Error> {
-        let user = match by {
-            Principal::User(user) => Some(user.id),
-            Principal::Admin(_) => None,
-        };
+        let user = user_of(by).ok();
         let rows = self.downloads.episodes(id).await?;
         let marked = match user {
             Some(user) => self.marks.watched(user, id).await?,
@@ -431,13 +428,9 @@ mod tests {
             CLOCK.load(Ordering::SeqCst)
         });
         mark(&rig, &alice(), 7, k(1, 4)).expect("mark");
-        assert_eq!(watched(&views_at_now(&rig)), [(1, 4)]);
-    }
-
-    /// Alice's view with the fixed clock, as the test above moves its own.
-    fn views_at_now(rig: &Rig) -> Vec<EpisodeView> {
-        let fixed = rig_with(seeded(), rig.marks.clone(), now);
-        views(&fixed, &alice())
+        let (season, number) = k(1, 4);
+        let stored = rig.marks.marks.lock().expect("lock").clone();
+        assert_eq!(stored, [(1, 7, season, number)].into());
     }
 
     #[test]
