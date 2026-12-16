@@ -41,10 +41,12 @@
       const res = await call('GET', '/api/users')
       const body: unknown = res.ok ? await res.json() : null
       if (n !== loads) return
-      if (Array.isArray(body) && body.every(isUser)) users = body
-      else if (res.status !== 401) listError = failed
+      if (Array.isArray(body) && body.every(isUser)) {
+        users = body
+        listError = ''
+      } else if (res.status !== 401) listError = failed
     } catch {
-      listError = failed
+      if (n === loads) listError = failed
     }
   }
 
@@ -80,7 +82,7 @@
     try {
       const res = await call('DELETE', `/api/users/${String(user.id)}`)
       if (res.status === 204 || res.status === 404) {
-        loads++
+        void load()
         users = users?.filter((u) => u.id !== user.id) ?? null
         status = `Removed ${user.username}.`
         usersHeading?.focus()

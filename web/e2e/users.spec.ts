@@ -175,6 +175,45 @@ test('a stale list response does not hide a newly created user', async ({ page }
   await expect(removeButton(page, name)).toBeVisible()
 })
 
+test('removing a user while the list refreshes keeps a newly created user', async ({
+  page,
+}, testInfo) => {
+  const a = uniqueName(testInfo)
+  const b = uniqueName(testInfo)
+  await adminCreatesUser(page, a, password)
+  await expect(removeButton(page, a)).toBeVisible()
+
+  let release: () => void = () => undefined
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let isHeld: () => void = () => undefined
+  const heldHit = new Promise<void>((resolve) => {
+    isHeld = resolve
+  })
+  let first = true
+  await page.route('**/api/users', async (route) => {
+    if (route.request().method() !== 'GET' || !first) return route.continue()
+    first = false
+    const response = await route.fetch()
+    isHeld()
+    await held
+    await route.fulfill({ response })
+  })
+  await page.getByLabel('Username').fill(b)
+  await page.getByLabel('Password').fill(password)
+  await page.getByRole('button', { name: 'Create User' }).click()
+  await expect(page.getByRole('status')).toHaveText(`Created ${b}.`)
+  await heldHit
+
+  page.once('dialog', (d) => void d.accept())
+  await removeButton(page, a).click()
+  await expect(page.getByRole('status')).toHaveText(`Removed ${a}.`)
+  release()
+  await expect(removeButton(page, b)).toBeVisible()
+  await expect(removeButton(page, a)).toHaveCount(0)
+})
+
 test('long usernames wrap and every control is reachable by keyboard', async ({
   page,
 }, testInfo) => {
