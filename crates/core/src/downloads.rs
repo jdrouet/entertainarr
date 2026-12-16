@@ -26,7 +26,7 @@ pub struct Downloads<S, I, C> {
 }
 
 /// Where a Wanted Episode stands in its download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Download {
     Searching,
     /// `progress` is a percentage, `None` while the client does not report it.
@@ -38,6 +38,10 @@ pub enum Download {
     },
     Failed {
         searched_at: i64,
+    },
+    /// The Episode's files could not be imported; `error` says why.
+    ImportFailed {
+        error: String,
     },
 }
 
@@ -168,7 +172,15 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
                     (Some(Download::Searching), None)
                 }
                 (EpisodeStatus::Wanted, Some(last)) => match &last.outcome {
-                    SearchOutcome::Sent(hash) => (None, Some(hash)),
+                    SearchOutcome::Sent(hash) => match &last.import_error {
+                        Some(error) => (
+                            Some(Download::ImportFailed {
+                                error: error.clone(),
+                            }),
+                            None,
+                        ),
+                        None => (None, Some(hash)),
+                    },
                     SearchOutcome::Failed => (
                         Some(Download::Failed {
                             searched_at: last.at,
@@ -908,10 +920,108 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
             [None, None, Some(downloading(None))]
         );
         assert_eq!(progress_calls(&rig), [[hash(3)]]);
+    }
+
+    fn claim(rig: &Rig, number: u16, n: u32) {
+        let (season, number) = key(1, number);
+        let claimed = block_on(
+            rig.store
+                .claim_download(show_id(), season, number, &hash(n), NOW),
+        )
+        .expect("claim");
+        assert!(claimed);
+    }
+
+    fn fail_import(rig: &Rig, number: u16, n: u32, error: &str) {
+        let (season, number) = key(1, number);
+        block_on(
+            rig.store
+                .record_import_failure(show_id(), season, number, &hash(n), error),
+        )
+        .expect("failure");
+    }
+
+    fn import_failed(error: &str) -> Download {
+        Download::ImportFailed {
+            error: error.to_owned(),
+        }
+    }
+
+    #[test]
+    fn failed_import_shows_its_error_on_the_wanted_episode() {
+        let rig = rig();
+        claim(&rig, 1, 1);
+        fail_import(&rig, 1, 1, "disk full");
+        *rig.client.listed.lock().expect("lock") = vec![(hash(1), 42)];
+        assert_eq!(states(&rig), [Some(import_failed("disk full")), None]);
+        assert_eq!(progress_calls(&rig), Vec::<Vec<InfoHash>>::new());
+    }
+
+    #[test]
+    fn failed_claim_replaced_by_a_new_claim_shows_the_new_state() {
+        let rig = rig();
+        claim(&rig, 1, 1);
+        fail_import(&rig, 1, 1, "disk full");
+        let (season, number) = key(1, 1);
+        block_on(
+            rig.store
+                .release_download(show_id(), season, number, &hash(1), NOW),
+        )
+        .expect("release");
+        claim(&rig, 1, 2);
+        *rig.client.listed.lock().expect("lock") = vec![(hash(2), 42)];
+        assert_eq!(states(&rig), [Some(downloading(Some(42))), None]);
+    }
+
+    #[test]
+    fn library_episode_with_a_leftover_import_error_shows_no_download() {
+        let rig = rig();
+        claim(&rig, 1, 1);
+        fail_import(&rig, 1, 1, "disk full");
+        rig.store
+            .rows
+            .lock()
+            .expect("lock")
+            .entry(7)
+            .and_modify(|(_, episodes)| {
+                episodes[0].1 = true;
+            });
+        assert_eq!(states(&rig), [None, None]);
+    }
+
+    #[test]
+    fn running_search_shows_searching_over_a_stored_import_error() {
+        let rig = rig();
+        offer_both(&rig);
+        rig.client.held.lock().expect("lock").push(hash(1));
+        let task = block_on(rig.downloads.search(show_id()))
+            .expect("search")
+            .expect("started");
+        let mut task = Box::pin(task);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        fail_import(&rig, 1, 1, "disk full");
+        assert_eq!(
+            states(&rig),
+            [Some(Download::Searching), Some(Download::Searching)]
+        );
+    }
+
+    #[test]
+    fn import_error_of_another_episode_is_not_shown() {
+        let rig = rig();
+        claim(&rig, 1, 1);
+        claim(&rig, 2, 2);
+        fail_import(&rig, 2, 2, "disk full");
+        *rig.client.listed.lock().expect("lock") = vec![(hash(1), 7)];
+        assert_eq!(
+            states(&rig),
+            [Some(downloading(Some(7))), Some(import_failed("disk full"))]
+        );
     }
 
     #[test]

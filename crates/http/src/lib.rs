@@ -102,6 +102,7 @@ enum DownloadBody {
     Downloading { progress: Option<u8> },
     NotFound { searched_at: i64 },
     Failed { searched_at: i64 },
+    ImportFailed { error: String },
 }
 
 impl From<Download> for DownloadBody {
@@ -111,6 +112,7 @@ impl From<Download> for DownloadBody {
             Download::Downloading { progress } => Self::Downloading { progress },
             Download::NotFound { searched_at } => Self::NotFound { searched_at },
             Download::Failed { searched_at } => Self::Failed { searched_at },
+            Download::ImportFailed { error } => Self::ImportFailed { error },
         }
     }
 }
@@ -127,7 +129,7 @@ impl From<&(Episode, EpisodeStatus, Option<Download>)> for EpisodeBody {
                 EpisodeStatus::Wanted => "wanted",
                 EpisodeStatus::NotAired => "not_aired",
             },
-            download: download.map(DownloadBody::from),
+            download: download.clone().map(DownloadBody::from),
         }
     }
 }
@@ -1754,6 +1756,33 @@ mod tests {
                 r#"{"season":1,"number":3,"title":"Three","air_date":"1970-01-01","status":"wanted","download":{"state":"not_found","searched_at":5}},"#,
                 r#"{"season":1,"number":4,"title":"Four","air_date":"1970-01-01","status":"wanted","download":{"state":"failed","searched_at":5}},"#,
                 r#"{"season":1,"number":5,"title":"Five","air_date":"1970-02-01","status":"not_aired","download":null}]"#,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn episode_list_carries_an_import_failure() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_show(&fx, 3);
+        let error = "could not copy into the Library: Input/output error (os error 5)";
+        fx.shows.seed_search(
+            4,
+            1,
+            1,
+            LastSearch {
+                at: 5,
+                outcome: SearchOutcome::Sent(info_hash(1)),
+                import_error: Some(error.to_owned()),
+            },
+        );
+        let body = episodes_body(&fx, &headers, 4).await;
+        let first = body.split("},{").next().expect("first");
+        assert_eq!(
+            first,
+            format!(
+                r#"[{{"season":1,"number":1,"title":"One","air_date":"1970-01-01","status":"wanted","download":{{"state":"import_failed","error":"{error}"}}"#
             )
         );
     }
