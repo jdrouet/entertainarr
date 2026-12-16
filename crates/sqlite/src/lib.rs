@@ -14,12 +14,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 /// The database could not be opened or its schema migrated.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error(transparent)]
-    Open(#[from] sqlx::Error),
-    #[error(transparent)]
-    Migrate(#[from] sqlx::migrate::MigrateError),
-}
+#[error(transparent)]
+pub struct Error(#[from] sqlx::Error);
 
 #[derive(Debug)]
 pub struct Sqlite {
@@ -38,7 +34,10 @@ impl Sqlite {
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new().connect_with(opts).await?;
-        sqlx::migrate!().run(&pool).await?;
+        sqlx::migrate!()
+            .run(&pool)
+            .await
+            .map_err(sqlx::Error::from)?;
         Ok(Self { pool })
     }
 }
