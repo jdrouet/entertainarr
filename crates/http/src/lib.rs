@@ -1,4 +1,4 @@
-//! HTTP adapter: JSON sign-in and Users API, the session gate and the static web UI.
+//! HTTP adapter: JSON sign-in, Users and Subscriptions API, the session gate and the static web UI.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{Path as UrlPath, Request, State};
+use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -15,7 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    Auth, Error, Principal, SESSION_TTL_SECS, SessionStore, User, UserId, UserStore,
+    AirDate, Auth, Episode, EpisodeStatus, Error, Metadata, Principal, SESSION_TTL_SECS,
+    SessionStore, ShowStore, ShowSummary, Subscriptions, TmdbId, User, UserId, UserStore,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -54,6 +55,60 @@ struct Me {
     admin: bool,
 }
 
+#[derive(Deserialize)]
+struct Search {
+    query: String,
+}
+
+#[derive(Deserialize)]
+struct Subscribe {
+    tmdb_id: u32,
+}
+
+#[derive(Serialize)]
+struct ShowBody {
+    tmdb_id: u32,
+    title: String,
+    first_air_year: Option<u16>,
+    poster_url: Option<String>,
+}
+
+impl From<&ShowSummary> for ShowBody {
+    fn from(show: &ShowSummary) -> Self {
+        Self {
+            tmdb_id: show.id.get(),
+            title: show.title.clone(),
+            first_air_year: show.first_air_date.map(AirDate::year),
+            poster_url: show.poster_url.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EpisodeBody {
+    season: u16,
+    number: u16,
+    title: String,
+    air_date: Option<String>,
+    status: &'static str,
+}
+
+impl From<&(Episode, EpisodeStatus)> for EpisodeBody {
+    fn from((episode, status): &(Episode, EpisodeStatus)) -> Self {
+        Self {
+            season: episode.season.get(),
+            number: episode.number.get(),
+            title: episode.title.clone(),
+            air_date: episode.air_date.map(|d| d.to_string()),
+            status: match status {
+                EpisodeStatus::Library => "library",
+                EpisodeStatus::Wanted => "wanted",
+                EpisodeStatus::NotAired => "not_aired",
+            },
+        }
+    }
+}
+
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(ErrorBody { error: message })).into_response()
 }
@@ -69,20 +124,37 @@ fn user_error(e: &Error) -> Response {
             error(StatusCode::BAD_REQUEST, &e.to_string())
         }
         Error::UsernameTaken => error(StatusCode::CONFLICT, &e.to_string()),
-        Error::UnknownUser => error(StatusCode::NOT_FOUND, &e.to_string()),
+        Error::EmptyQuery => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Error::UnknownUser | Error::UnknownShow => error(StatusCode::NOT_FOUND, &e.to_string()),
+        Error::Metadata => error(StatusCode::BAD_GATEWAY, &e.to_string()),
         _ => internal_error(),
     }
 }
 
 /// Builds the application router; every route except the public paths needs a session.
-pub fn router<S: SessionStore + UserStore>(auth: Arc<Auth<S>>, web_dir: &Path) -> Router {
+pub fn router<S: SessionStore + UserStore, M: Metadata, T: ShowStore>(
+    auth: Arc<Auth<S>>,
+    subscriptions: Arc<Subscriptions<M, T>>,
+    web_dir: &Path,
+) -> Router {
     let api = Router::new()
         .route("/sign-in", post(sign_in::<S>))
         .route("/sign-out", post(sign_out::<S>))
         .route("/me", get(me))
         .route("/users", get(list_users::<S>).post(create_user::<S>))
         .route("/users/{id}", delete(remove_user::<S>))
-        .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") });
+        .route("/shows", get(search_shows::<M, T>))
+        .route(
+            "/subscriptions",
+            get(list_subscriptions::<M, T>).post(subscribe::<M, T>),
+        )
+        .route("/subscriptions/{tmdb_id}", delete(unsubscribe::<M, T>))
+        .route(
+            "/subscriptions/{tmdb_id}/episodes",
+            get(list_episodes::<M, T>),
+        )
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
+        .layer(Extension(subscriptions));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
@@ -261,17 +333,86 @@ async fn remove_user<S: SessionStore + UserStore>(
     }
 }
 
+fn show_id(id: u32) -> Result<TmdbId, Response> {
+    TmdbId::new(id).ok_or_else(|| user_error(&Error::UnknownShow))
+}
+
+async fn search_shows<M: Metadata, T: ShowStore>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+    Query(search): Query<Search>,
+) -> Response {
+    match subscriptions.search(&search.query).await {
+        Ok(shows) => Json(shows.iter().map(ShowBody::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn list_subscriptions<M: Metadata, T: ShowStore>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+) -> Response {
+    match subscriptions.list().await {
+        Ok(shows) => Json(shows.iter().map(ShowBody::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn subscribe<M: Metadata, T: ShowStore>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+    Json(body): Json<Subscribe>,
+) -> Response {
+    let id = match show_id(body.tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    match subscriptions.subscribe(id).await {
+        Ok(true) => StatusCode::CREATED.into_response(),
+        Ok(false) => StatusCode::OK.into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn unsubscribe<M: Metadata, T: ShowStore>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    match subscriptions.unsubscribe(id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn list_episodes<M: Metadata, T: ShowStore>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T>>>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    match subscriptions.episodes(id).await {
+        Ok(episodes) => {
+            Json(episodes.iter().map(EpisodeBody::from).collect::<Vec<_>>()).into_response()
+        }
+        Err(e) => user_error(&e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        Admin, Error, PasswordHash, Session, User, UserId, Username, hash_password,
+        Admin, EpisodeNumber, PasswordHash, SeasonNumber, Session, Show, User, UserId, Username,
+        hash_password,
     };
     use tower::ServiceExt;
 
@@ -380,6 +521,142 @@ mod tests {
         }
     }
 
+    type Stored = Vec<(ShowSummary, Vec<(Episode, bool)>)>;
+
+    #[derive(Clone, Default)]
+    struct FakeShows {
+        rows: Arc<Mutex<Stored>>,
+    }
+
+    impl FakeShows {
+        fn mark_in_library(&self, id: u32, season: u16, number: u16) {
+            let mut rows = self.rows.lock().expect("lock");
+            let (_, episodes) = rows
+                .iter_mut()
+                .find(|(s, _)| s.id.get() == id)
+                .expect("show");
+            for (e, in_library) in episodes.iter_mut() {
+                if (e.season.get(), e.number.get()) == (season, number) {
+                    *in_library = true;
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl ShowStore for FakeShows {
+        async fn insert_show(&self, show: &Show) -> Result<bool, Error> {
+            let mut rows = self.rows.lock().expect("lock");
+            if rows.iter().any(|(s, _)| s.id == show.summary.id) {
+                return Ok(false);
+            }
+            let mut episodes: Vec<_> = show.episodes.iter().cloned().map(|e| (e, false)).collect();
+            episodes.sort_by_key(|(e, _)| (e.season, e.number));
+            rows.push((show.summary.clone(), episodes));
+            Ok(true)
+        }
+        async fn list_shows(&self) -> Result<Vec<ShowSummary>, Error> {
+            let rows = self.rows.lock().expect("lock");
+            let mut shows: Vec<_> = rows.iter().map(|(s, _)| s.clone()).collect();
+            shows.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id)));
+            Ok(shows)
+        }
+        async fn show_episodes(&self, id: TmdbId) -> Result<Option<Vec<(Episode, bool)>>, Error> {
+            let rows = self.rows.lock().expect("lock");
+            Ok(rows
+                .iter()
+                .find(|(s, _)| s.id == id)
+                .map(|(_, episodes)| episodes.clone()))
+        }
+        async fn delete_show(&self, id: TmdbId) -> Result<bool, Error> {
+            let mut rows = self.rows.lock().expect("lock");
+            let before = rows.len();
+            rows.retain(|(s, _)| s.id != id);
+            Ok(rows.len() < before)
+        }
+    }
+
+    struct FakeMetadata {
+        shows: Vec<Show>,
+        down: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl Metadata for FakeMetadata {
+        async fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Metadata);
+            }
+            // Only the exact trimmed query matches, so an untrimmed one fails here.
+            if query != "office" {
+                return Ok(vec![]);
+            }
+            Ok([1, 3]
+                .map(|id| self.shows.iter().find(|s| s.summary.id.get() == id))
+                .into_iter()
+                .flatten()
+                .map(|s| s.summary.clone())
+                .collect())
+        }
+        async fn show(&self, id: TmdbId) -> Result<Option<Show>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Metadata);
+            }
+            Ok(self.shows.iter().find(|s| s.summary.id == id).cloned())
+        }
+    }
+
+    fn air(text: &str) -> AirDate {
+        AirDate::parse(text).expect("date")
+    }
+
+    fn episode(season: u16, number: u16, title: &str, date: Option<&str>) -> Episode {
+        Episode {
+            season: SeasonNumber::new(season),
+            number: EpisodeNumber::new(number),
+            title: title.to_owned(),
+            air_date: date.map(air),
+        }
+    }
+
+    fn show(id: u32, title: &str, extras: Option<(&str, &str)>, episodes: Vec<Episode>) -> Show {
+        Show {
+            summary: ShowSummary {
+                id: TmdbId::new(id).expect("id"),
+                title: title.to_owned(),
+                first_air_date: extras.map(|(date, _)| air(date)),
+                poster_url: extras.map(|(_, poster)| poster.to_owned()),
+            },
+            episodes,
+        }
+    }
+
+    // Title order (3, 1, 2) differs from id order and from the subscribe order (1, 3, 2).
+    fn catalogue() -> Vec<Show> {
+        vec![
+            show(
+                1,
+                "The Office",
+                Some(("2005-03-24", "https://img/office.jpg")),
+                vec![
+                    episode(2, 1, "Season Two", None),
+                    episode(1, 3, "Health Care", Some("1970-02-01")),
+                    episode(0, 1, "Special", Some("1970-01-01")),
+                    episode(1, 2, "Diversity Day", Some("1970-01-05")),
+                    episode(1, 1, "Pilot", Some("1970-01-01")),
+                ],
+            ),
+            show(2, "Zulu Office", None, vec![]),
+            show(3, "Alpha Office", None, vec![]),
+        ]
+    }
+
     struct Reply {
         status: StatusCode,
         headers: HeaderMap,
@@ -389,6 +666,8 @@ mod tests {
     struct Fixture {
         app: Router,
         rows: Rows,
+        shows: FakeShows,
+        metadata_down: Arc<AtomicBool>,
         web_dir: std::path::PathBuf,
         _dir: tempfile::TempDir,
     }
@@ -419,9 +698,18 @@ mod tests {
             },
             || 1_000_000,
         );
+        let shows = FakeShows::default();
+        let metadata_down = Arc::new(AtomicBool::new(false));
+        let metadata = FakeMetadata {
+            shows: catalogue(),
+            down: Arc::clone(&metadata_down),
+        };
+        let subscriptions = Subscriptions::new(metadata, shows.clone(), || 1_000_000);
         Fixture {
-            app: router(Arc::new(auth), &web_dir),
+            app: router(Arc::new(auth), Arc::new(subscriptions), &web_dir),
             rows,
+            shows,
+            metadata_down,
             web_dir,
             _dir: dir,
         }
@@ -607,6 +895,10 @@ mod tests {
             "/api/sign-in/extra",
             "/api/sign-out",
             "/api/users",
+            "/api/shows",
+            "/api/subscriptions",
+            "/api/subscriptions/1",
+            "/api/subscriptions/1/episodes",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -775,6 +1067,50 @@ mod tests {
         .await;
         assert_eq!(form.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert!(!form.headers.contains_key(SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn subscription_changes_require_json() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let json = [("cookie", cookie.as_str()), ("content-type", JSON)];
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/subscriptions",
+            &json,
+            r#"{"tmdb_id":1}"#,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        for (method, path, body) in [
+            ("POST", "/api/subscriptions", r#"{"tmdb_id":3}"#),
+            ("DELETE", "/api/subscriptions/1", ""),
+        ] {
+            for content_type in [
+                Some("application/x-www-form-urlencoded"),
+                Some("text/plain"),
+                None,
+            ] {
+                let mut headers = vec![("cookie", cookie.as_str())];
+                headers.extend(content_type.map(|c| ("content-type", c)));
+                let r = send(&fx.app, method, path, &headers, body).await;
+                assert_eq!(
+                    r.status,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "{method} {path} {content_type:?}"
+                );
+                assert_eq!(
+                    r.body, r#"{"error":"content type must be application/json"}"#,
+                    "{method} {path} {content_type:?}"
+                );
+            }
+        }
+        let r = send(&fx.app, "GET", "/api/subscriptions", &json, "").await;
+        assert_eq!(
+            r.body,
+            r#"[{"tmdb_id":1,"title":"The Office","first_air_year":2005,"poster_url":"https://img/office.jpg"}]"#
+        );
     }
 
     fn raw_get(addr: std::net::SocketAddr, path: &str, cookie: Option<&str>) -> String {
@@ -968,5 +1304,151 @@ mod tests {
         let r = send(&fx.app, "GET", "/users", &[("cookie", &admin)], "").await;
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(r.body, app);
+    }
+
+    const OFFICE: &str = r#"{"tmdb_id":1,"title":"The Office","first_air_year":2005,"poster_url":"https://img/office.jpg"}"#;
+    const ALPHA: &str =
+        r#"{"tmdb_id":3,"title":"Alpha Office","first_air_year":null,"poster_url":null}"#;
+    const ZULU: &str =
+        r#"{"tmdb_id":2,"title":"Zulu Office","first_air_year":null,"poster_url":null}"#;
+
+    fn json_headers(cookie: &str) -> [(&str, &str); 2] {
+        [("cookie", cookie), ("content-type", JSON)]
+    }
+
+    async fn subscribe_to(fx: &Fixture, headers: &[(&str, &str)], id: u32) -> Reply {
+        let body = format!(r#"{{"tmdb_id":{id}}}"#);
+        send(&fx.app, "POST", "/api/subscriptions", headers, &body).await
+    }
+
+    #[tokio::test]
+    async fn user_searches_subscribes_lists_and_unsubscribes() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+
+        let r = send(&fx.app, "GET", "/api/shows?query=%20%20", &headers, "").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.body, r#"{"error":"search must not be empty"}"#);
+        let r = send(&fx.app, "GET", "/api/shows", &headers, "").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/shows?query=%20office%20",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body, format!("[{OFFICE},{ALPHA}]"));
+        let r = send(&fx.app, "GET", "/api/shows?query=nothing", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, "[]"));
+
+        let r = subscribe_to(&fx, &headers, 1).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::CREATED, ""));
+        let r = subscribe_to(&fx, &headers, 1).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, ""));
+        for id in [3, 2] {
+            assert_eq!(
+                subscribe_to(&fx, &headers, id).await.status,
+                StatusCode::CREATED
+            );
+        }
+        let r = send(&fx.app, "GET", "/api/subscriptions", &headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body, format!("[{ALPHA},{OFFICE},{ZULU}]"));
+
+        fx.shows.mark_in_library(1, 1, 1);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/subscriptions/1/episodes",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.body,
+            concat!(
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"library"},"#,
+                r#"{"season":1,"number":2,"title":"Diversity Day","air_date":"1970-01-05","status":"wanted"},"#,
+                r#"{"season":1,"number":3,"title":"Health Care","air_date":"1970-02-01","status":"not_aired"},"#,
+                r#"{"season":2,"number":1,"title":"Season Two","air_date":null,"status":"not_aired"}]"#,
+            )
+        );
+
+        let r = send(&fx.app, "DELETE", "/api/subscriptions/1", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        let r = send(&fx.app, "DELETE", "/api/subscriptions/1", &headers, "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/subscriptions/1/episodes",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        let r = send(&fx.app, "GET", "/api/subscriptions", &headers, "").await;
+        assert_eq!(r.body, format!("[{ALPHA},{ZULU}]"));
+    }
+
+    #[tokio::test]
+    async fn admin_may_subscribe() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        assert_eq!(
+            subscribe_to(&fx, &headers, 1).await.status,
+            StatusCode::CREATED
+        );
+        let r = send(&fx.app, "GET", "/api/subscriptions", &headers, "").await;
+        assert_eq!(r.body, format!("[{OFFICE}]"));
+    }
+
+    #[tokio::test]
+    async fn unknown_or_zero_show_is_404_and_bad_ids_are_400() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let unknown = r#"{"error":"unknown Show"}"#;
+        for id in [0, 99] {
+            let r = subscribe_to(&fx, &headers, id).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "subscribe {id}");
+            assert_eq!(r.body, unknown, "subscribe {id}");
+            for (method, path) in [
+                ("DELETE", format!("/api/subscriptions/{id}")),
+                ("GET", format!("/api/subscriptions/{id}/episodes")),
+            ] {
+                let r = send(&fx.app, method, &path, &headers, "").await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} {path}");
+                assert_eq!(r.body, unknown, "{method} {path}");
+            }
+        }
+        for path in [
+            "/api/subscriptions/abc/episodes",
+            "/api/subscriptions/-1/episodes",
+        ] {
+            let r = send(&fx.app, "GET", path, &headers, "").await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_failure_is_502() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let down = r#"{"error":"metadata source failed"}"#;
+        let r = send(&fx.app, "GET", "/api/shows?query=office", &headers, "").await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(r.body, down);
+        let r = subscribe_to(&fx, &headers, 1).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(r.body, down);
     }
 }

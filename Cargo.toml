@@ -61,4 +61,5 @@ thiserror = "2"
 entertainarr-core = { path = "crates/core" }
 entertainarr-sqlite = { path = "crates/sqlite" }
 entertainarr-http = { path = "crates/http" }
+entertainarr-tmdb = { path = "crates/tmdb" }
 

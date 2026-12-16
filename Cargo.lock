@@ -304,6 +304,7 @@ dependencies = [
  "entertainarr-core",
  "entertainarr-http",
  "entertainarr-sqlite",
+ "entertainarr-tmdb",
  "getrandom 0.4.4",
  "serde",
  "thiserror",
