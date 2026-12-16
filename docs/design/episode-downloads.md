@@ -16,6 +16,7 @@ Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `downloa
 | `downloading` | `progress` (integer 0–100, or null) | A Release was sent to the torrent client. A null `progress` shows `Downloading`. |
 | `not_found` | `searched_at` (Unix seconds, integer) | The last search found no Release that matches the rules. |
 | `failed` | `searched_at` | Prowlarr or the torrent client did not respond. |
+| `import_failed` | `error` (string) | The download finished but copying it into the Library failed. The Episode stays Wanted; the next import pass retries it. |
 
 `download: null` on a Wanted Episode means it was never searched. "Search now" is `POST /api/subscriptions/<id>/search`. The response is `202` once the searches are queued, and the server marks every Wanted Episode without an active download as `searching` before it responds. The architect can rename the fields. The states and copy below must stay.
 
@@ -35,6 +36,7 @@ ol
   li  4. The Alliance · 2005-04-12 · Wanted · No release found · last search <time datetime=…>16 Dec 2026, 14:05</time>
   li  5. Basketball · 2005-04-19 · Wanted · Search failed · last search <time>…</time>
   li  6. Hot Girl · 2005-04-26 · Wanted
+  li  7. Office Olympics · 2005-05-03 · Wanted · Import failed: could not copy into the Library: Input/output error (os error 5)
 ```
 
 - The download state is plain text after `Wanted`, on the same line. It is never conveyed by colour or an icon alone.
@@ -46,7 +48,7 @@ ol
 
 - **When:** while any Episode is `searching` or `downloading`, re-fetch the Episode list 5 s after the previous response arrives (a chained `setTimeout`, not `setInterval`, so requests never overlap). Polling stops when no Episode is in either state, and the `$effect` cleanup clears the timer when the page unmounts. A successful "Search now" re-fetches the list at once.
 - **Stale responses:** every load takes `++loads` (the `Users.svelte` pattern). A response whose number is not the latest is dropped, errors included. A refresh that the button triggers therefore cannot be overwritten by an earlier poll.
-- **Search now:** on 202, every Wanted Episode without a `downloading` state is marked `searching` at once, and the status counts them. Completion is the first latest list with no `searching` row while the page awaits a result, whether or not `searching` was ever seen. The counts cover only the marked Episodes. A failed POST reverts the marks with a load.
+- **Search now:** on 202, every Wanted Episode without a `downloading` state is marked `searching` at once, and the status counts them. Completion is the first latest list with no `searching` row while the page awaits a result, whether or not `searching` was ever seen. The counts cover only the marked Episodes. A failed POST reverts the marks with a load. An `import_failed` Episode does not poll, and Search now does not mark it, because the server skips every Episode with a sent download.
 - **Failed refresh** (network or non-2xx after the first load): keep the last list on screen, show the alert `Could not refresh the Episodes. Retrying.`, and keep polling at 5 s. The next successful load clears the alert. A failure of the first load is unchanged from the existing spec.
 
 ## States and copy
@@ -65,6 +67,7 @@ ol
 | Episode | `downloading` | `Wanted · Downloading <p>%` |
 | Episode | `not_found` | `Wanted · No release found · last search <time>` |
 | Episode | `failed` | `Wanted · Search failed · last search <time>` |
+| Episode | `import_failed` | `Wanted · Import failed: <error>` |
 
 ## Accessibility
 
@@ -80,7 +83,7 @@ ol
 
 ## UI acceptance criteria
 
-1. Each Wanted Episode shows one of: nothing extra, `Searching…`, `Downloading <p>%`, `No release found · last search <time>`, `Search failed · last search <time>`. Non-Wanted Episodes are unchanged.
+1. Each Wanted Episode shows one of: nothing extra, `Searching…`, `Downloading <p>%`, `No release found · last search <time>`, `Search failed · last search <time>`, `Import failed: <error>`. Non-Wanted Episodes are unchanged.
 2. Search now → the button is `aria-disabled` and keeps focus. Status `Searching for <n> Wanted Episodes…`. Rows change to `Searching…` and then to a result without a page reload. The status then shows `Search finished: …`.
 3. While no Episode is searching or downloading, the page sends no further Episode requests (check in the Network panel or with a request counter).
 4. A failed refresh keeps the rows visible and shows `Could not refresh the Episodes. Retrying.`. The alert goes away after the next successful load.
@@ -94,4 +97,4 @@ ol
 ## Open questions
 
 - Not blocking: `failed` is a fourth state that the issue does not list. Without it, an unreachable Prowlarr would show as `No release found`, which is wrong. If the server cannot tell the two apart, drop the row and the count.
-- Not blocking: a download at 100% that has not been imported (#12) shows `Downloading 100%`. #12 may replace this with `Importing…`.
+- Resolved: a download at 100% shows `Downloading 100%` until the next import pass files it in the Library or shows `Import failed: <error>`.

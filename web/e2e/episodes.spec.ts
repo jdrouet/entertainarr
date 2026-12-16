@@ -5,11 +5,14 @@ type Download =
   | { state: 'searching' }
   | { state: 'downloading'; progress: number | null }
   | { state: 'not_found' | 'failed'; searched_at: number }
+  | { state: 'import_failed'; error: string }
 
 type Body = Record<string, unknown>[]
 type Answer = Body | number | 'abort' | (() => Promise<Body>)
 
 const searchedAt = 1_700_000_000
+const importError = 'could not copy into the Library: Input/output error (os error 5)'
+const importFailed = { state: 'import_failed', error: importError } as const
 const alert = 'Could not refresh the Episodes. Retrying.'
 
 function episode(number: number, title: string, status: string, download: unknown = null) {
@@ -166,6 +169,26 @@ for (const [name, failure, id] of [
   })
 }
 
+test('an import failure shows its error on the Wanted row', async ({ page }) => {
+  await open(page, 141, [
+    [episode(1, 'Pilot', 'wanted', importFailed), episode(2, 'Diversity Day', 'library')],
+  ])
+  await expect(rows(page)).toHaveText([
+    `1. Pilot · 2005-03-24 · Wanted · Import failed: ${importError}`,
+    '2. Diversity Day · 2005-03-24 · In Library',
+  ])
+})
+
+test('an import failure alone starts no polling', async ({ page }) => {
+  const fake = await open(page, 142, [wanted(importFailed)])
+  await expect(rows(page)).toHaveText(
+    `1. Pilot · 2005-03-24 · Wanted · Import failed: ${importError}`,
+  )
+  await page.clock.runFor(6000)
+  await page.waitForTimeout(200)
+  expect(fake.requests()).toBe(1)
+})
+
 test('a non-Wanted row ignores its download', async ({ page }) => {
   const fake = await open(page, 126, [
     [episode(1, 'Pilot', 'library', { state: 'downloading', progress: 42 })],
@@ -184,6 +207,8 @@ for (const [name, download] of [
   ['a missing progress', { state: 'downloading' }],
   ['a text search time', { state: 'failed', searched_at: 'yesterday' }],
   ['a missing search time', { state: 'not_found' }],
+  ['a missing import error', { state: 'import_failed' }],
+  ['a numeric import error', { state: 'import_failed', error: 5 }],
 ] as const) {
   test(`${name} in the download gives the error alert`, async ({ page }) => {
     await open(page, 127, [wanted(download as unknown as Download)])
@@ -273,6 +298,25 @@ for (const [name, failure, id] of [
     await expect(searchNow(page)).not.toHaveAttribute('aria-disabled', 'true')
   })
 }
+
+test('Search now does not mark an import failure as searching', async ({ page }) => {
+  const failed = episode(1, 'Pilot', 'wanted', importFailed)
+  const get = held([
+    failed,
+    episode(2, 'Diversity Day', 'wanted', { state: 'downloading', progress: 5 }),
+  ])
+  await open(page, 143, [[failed, episode(2, 'Diversity Day', 'wanted')], get.answer])
+  await fakeSearch(page, 143, 202)
+  await searchNow(page).click()
+  await get.heldHit
+  await expect(status(page)).toHaveText('Searching for 1 Wanted Episodes…')
+  await expect(rows(page).nth(1)).toHaveText('2. Diversity Day · 2005-03-24 · Wanted · Searching…')
+  await expect(rows(page).nth(0)).toHaveText(
+    `1. Pilot · 2005-03-24 · Wanted · Import failed: ${importError}`,
+  )
+  await releaseAndSettle(page, episodesPath(143), get.release)
+  await expect(status(page)).toHaveText('Search finished: 1 downloading, 0 with no release found.')
+})
 
 function race() {
   return [
