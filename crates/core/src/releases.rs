@@ -117,7 +117,7 @@ impl Default for ReleaseRules {
         Self {
             preferred: Resolution(1080),
             fallback: Resolution(720),
-            max_size: 4 * 1024 * 1024 * 1024,
+            max_size: 2 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -334,10 +334,10 @@ mod tests {
     }
 
     #[test]
-    fn default_rules_are_1080p_then_720p_under_4_gib() {
+    fn default_rules_are_1080p_then_720p_under_2_gib() {
         let rules = ReleaseRules::default();
         assert_eq!(Some(rules.preferred), Resolution::parse("1080p"));
         assert_eq!(Some(rules.fallback), Resolution::parse("720p"));
-        assert_eq!(rules.max_size, 4_294_967_296);
+        assert_eq!(rules.max_size, 2_147_483_648);
     }
 }

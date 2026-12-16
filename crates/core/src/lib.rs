@@ -20,8 +20,8 @@ pub use releases::{
     AddError, DownloadLink, Indexer, InfoHash, Release, ReleaseRules, Resolution, TorrentClient,
 };
 pub use shows::{
-    AirDate, Episode, EpisodeNumber, EpisodeStatus, Metadata, SeasonNumber, Show, ShowStore,
-    ShowSummary, Subscriptions, TmdbId,
+    AirDate, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata, SearchOutcome,
+    SeasonNumber, Show, ShowStore, ShowSummary, Subscriptions, TmdbId,
 };
 
 /// Sessions last 30 days from sign-in; expiry does not slide.

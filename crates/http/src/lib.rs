@@ -411,8 +411,8 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        Admin, EpisodeNumber, PasswordHash, SeasonNumber, Session, Show, User, UserId, Username,
-        hash_password,
+        Admin, EpisodeNumber, InfoHash, LastSearch, PasswordHash, SeasonNumber, Session, Show,
+        User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -576,6 +576,41 @@ mod tests {
             let before = rows.len();
             rows.retain(|(s, _)| s.id != id);
             Ok(rows.len() < before)
+        }
+        async fn searches(
+            &self,
+            _: TmdbId,
+        ) -> Result<Vec<(SeasonNumber, EpisodeNumber, LastSearch)>, Error> {
+            Ok(vec![])
+        }
+        async fn record_search(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &LastSearch,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn claim_download(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<bool, Error> {
+            Ok(true)
+        }
+        async fn release_download(
+            &self,
+            _: TmdbId,
+            _: SeasonNumber,
+            _: EpisodeNumber,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<(), Error> {
+            Ok(())
         }
     }
 
