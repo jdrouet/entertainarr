@@ -1,10 +1,12 @@
 <script lang="ts">
+  import Episodes from './Episodes.svelte'
   import Shows from './Shows.svelte'
   import Users from './Users.svelte'
 
   const signIn = location.pathname === '/sign-in'
   const users = location.pathname === '/users'
   const shows = location.pathname === '/shows'
+  const showId = location.pathname.startsWith('/shows/') ? location.pathname.slice(7) : null
 
   let username = $state('')
   let password = $state('')
@@ -88,6 +90,8 @@
     {/if}
   {:else if me !== null && shows}
     <Shows />
+  {:else if me !== null && showId !== null}
+    <Episodes id={showId} />
   {:else if me !== null}
     <h1>Entertainarr</h1>
     <p>Signed in as {me.username}</p>
