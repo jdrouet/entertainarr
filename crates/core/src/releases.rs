@@ -1,0 +1,343 @@
+//! Releases found by an indexer, the rules that pick one, and the ports around them.
+
+use std::fmt;
+
+use crate::Error;
+use crate::shows::{EpisodeNumber, SeasonNumber};
+
+/// A video resolution such as 1080p, stored as its height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolution(u16);
+
+impl Resolution {
+    /// Accepts 3 or 4 digits followed by `p`, ignoring case.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        let digits = s.strip_suffix(['p', 'P'])?;
+        if !(3..=4).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok().map(Self)
+    }
+
+    fn in_title(title: &str) -> Option<Self> {
+        tokens(title).find_map(Self::parse)
+    }
+}
+
+impl fmt::Display for Resolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}p", self.0)
+    }
+}
+
+fn tokens(title: &str) -> impl Iterator<Item = &str> {
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+}
+
+/// True when a whole token of `title` is `S<season>E<number>`, compared numerically.
+fn matches_episode(title: &str, season: SeasonNumber, number: EpisodeNumber) -> bool {
+    tokens(title).any(|t| season_episode(t) == Some((season.get(), number.get())))
+}
+
+fn season_episode(token: &str) -> Option<(u16, u16)> {
+    let rest = token.strip_prefix(['s', 'S'])?;
+    let (season, episode) = rest.split_once(['e', 'E'])?;
+    let digits = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    Some((digits(season)?, digits(episode)?))
+}
+
+/// A torrent's info hash: 40 hex digits, stored lowercase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoHash(String);
+
+impl InfoHash {
+    /// Returns `None` unless `s` is 40 hex digits.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| Self(s.to_ascii_lowercase()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Where to fetch a Release. The URL can carry the indexer's API key, so `Debug` hides it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DownloadLink(String);
+
+impl DownloadLink {
+    #[must_use]
+    pub fn new(link: impl Into<String>) -> Self {
+        Self(link.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DownloadLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DownloadLink(<redacted>)")
+    }
+}
+
+/// One torrent an indexer offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub title: String,
+    /// Size in bytes.
+    pub size: u64,
+    pub seeders: u32,
+    pub link: DownloadLink,
+    pub hash: InfoHash,
+}
+
+/// Which Release to download: sizes up to `max_size` bytes, preferred resolution, then fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseRules {
+    pub preferred: Resolution,
+    pub fallback: Resolution,
+    pub max_size: u64,
+}
+
+impl Default for ReleaseRules {
+    fn default() -> Self {
+        Self {
+            preferred: Resolution(1080),
+            fallback: Resolution(720),
+            max_size: 4 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl ReleaseRules {
+    /// Picks the Release with the most seeders at the preferred resolution, else at the
+    /// fallback one. Ties keep the first. Releases of other Episodes or too large never win.
+    #[must_use]
+    pub fn choose<'a>(
+        &self,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        releases: &'a [Release],
+    ) -> Option<&'a Release> {
+        let best_at = |wanted: Resolution| {
+            releases
+                .iter()
+                .filter(|r| r.size <= self.max_size)
+                .filter(|r| matches_episode(&r.title, season, number))
+                .filter(|r| Resolution::in_title(&r.title) == Some(wanted))
+                .reduce(|best, r| if r.seeders > best.seeders { r } else { best })
+        };
+        best_at(self.preferred).or_else(|| best_at(self.fallback))
+    }
+}
+
+/// Why `TorrentClient::add` failed. Only `Rejected` proves the torrent was not added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AddError {
+    /// The client answered with a definite failure.
+    #[error("torrent client rejected the torrent")]
+    Rejected,
+    /// A transport error, timeout or unreadable reply: the torrent may have been added.
+    #[error("torrent client gave no usable answer")]
+    Unknown,
+}
+
+/// Port to a torrent indexer.
+pub trait Indexer: Send + Sync + 'static {
+    /// # Errors
+    /// Returns [`Error::Indexer`] if the indexer cannot be searched.
+    fn search(&self, query: &str) -> impl Future<Output = Result<Vec<Release>, Error>> + Send;
+}
+
+/// Port to a torrent client.
+pub trait TorrentClient: Send + Sync + 'static {
+    /// # Errors
+    /// Returns [`AddError::Rejected`] if the client refused the torrent, and
+    /// [`AddError::Unknown`] if the outcome is unknown, so the torrent may be added.
+    fn add(&self, release: &Release) -> impl Future<Output = Result<(), AddError>> + Send;
+    /// Percent done (0 to 100) for each of the given torrents the client knows.
+    ///
+    /// # Errors
+    /// Returns [`Error::TorrentClient`] if the client cannot be queried.
+    fn progress(
+        &self,
+        hashes: &[InfoHash],
+    ) -> impl Future<Output = Result<Vec<(InfoHash, u8)>, Error>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn release(title: &str, size: u64, seeders: u32) -> Release {
+        Release {
+            title: title.to_owned(),
+            size,
+            seeders,
+            link: DownloadLink::new("magnet:?xt=urn:btih:x"),
+            hash: InfoHash::parse(HASH).expect("hash"),
+        }
+    }
+
+    fn pick<'a>(rules: &ReleaseRules, releases: &'a [Release]) -> Option<&'a str> {
+        rules
+            .choose(SeasonNumber::new(1), EpisodeNumber::new(2), releases)
+            .map(|r| r.title.as_str())
+    }
+
+    #[test]
+    fn preferred_resolution_beats_more_seeders_at_fallback() {
+        let rs = [
+            release("Show S01E02 720p", 1, 500),
+            release("Show S01E02 1080p", 1, 5),
+        ];
+        assert_eq!(
+            pick(&ReleaseRules::default(), &rs),
+            Some("Show S01E02 1080p")
+        );
+    }
+
+    #[test]
+    fn fallback_is_used_only_without_a_preferred_release() {
+        let rs = [
+            release("Show S01E02 2160p", 1, 900),
+            release("Show S01E02 720p", 1, 1),
+        ];
+        assert_eq!(
+            pick(&ReleaseRules::default(), &rs),
+            Some("Show S01E02 720p")
+        );
+    }
+
+    #[test]
+    fn release_above_max_size_is_never_chosen() {
+        let rules = ReleaseRules {
+            max_size: 100,
+            ..ReleaseRules::default()
+        };
+        let rs = [
+            release("Show S01E02 1080p", 101, 50),
+            release("Show S01E02 720p", 100, 1),
+        ];
+        assert_eq!(pick(&rules, &rs), Some("Show S01E02 720p"));
+        assert_eq!(pick(&rules, &rs[..1]), None);
+    }
+
+    #[test]
+    fn release_of_exactly_max_size_is_allowed() {
+        let rules = ReleaseRules {
+            max_size: 100,
+            ..ReleaseRules::default()
+        };
+        let rs = [release("Show S01E02 1080p", 100, 1)];
+        assert_eq!(pick(&rules, &rs), Some("Show S01E02 1080p"));
+    }
+
+    #[test]
+    fn most_seeders_wins_and_ties_keep_the_first() {
+        let rs = [
+            release("A S01E02 1080p", 1, 7),
+            release("B S01E02 1080p", 1, 9),
+            release("C S01E02 1080p", 1, 9),
+        ];
+        assert_eq!(pick(&ReleaseRules::default(), &rs), Some("B S01E02 1080p"));
+    }
+
+    #[test]
+    fn other_or_unknown_resolutions_are_never_chosen() {
+        let rs = [
+            release("Show S01E02 2160p", 1, 1),
+            release("Show S01E02 480p", 1, 1),
+            release("Show S01E02", 1, 1),
+        ];
+        assert_eq!(pick(&ReleaseRules::default(), &rs), None);
+    }
+
+    #[test]
+    fn release_for_another_episode_is_ignored() {
+        for title in [
+            "Show S01E20 1080p",
+            "Show S10E02 1080p",
+            "Show S01 1080p",
+            "Show 1080p",
+        ] {
+            assert_eq!(
+                pick(&ReleaseRules::default(), &[release(title, 1, 1)]),
+                None
+            );
+        }
+        for title in ["Show S01E02 1080p", "Show s1e2 1080p", "Show.S1E02.1080p"] {
+            assert_eq!(
+                pick(&ReleaseRules::default(), &[release(title, 1, 1)]),
+                Some(title)
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_is_read_from_title_tokens() {
+        assert_eq!(
+            Resolution::in_title("Show.S01E02.1080p.WEB-DL"),
+            Resolution::parse("1080p")
+        );
+        assert_eq!(
+            Resolution::in_title("Show S01E02 720P"),
+            Resolution::parse("720p")
+        );
+        assert_eq!(Resolution::in_title("Show S01E02 x264"), None);
+        assert_eq!(Resolution::in_title("Show S01E02 10800p"), None);
+        assert_eq!(Resolution::in_title("Show S01E02 a1080p"), None);
+        assert_eq!(
+            Resolution::parse("1080p").map(|r| r.to_string()).as_deref(),
+            Some("1080p")
+        );
+        assert_eq!(Resolution::parse("1080"), None);
+    }
+
+    #[test]
+    fn info_hash_is_40_hex_and_lowercase() {
+        let upper = HASH.to_ascii_uppercase();
+        assert_eq!(
+            InfoHash::parse(&upper).as_ref().map(InfoHash::as_str),
+            Some(HASH)
+        );
+        assert_eq!(InfoHash::parse(&HASH[..39]), None);
+        assert_eq!(InfoHash::parse(&format!("{HASH}0")), None);
+        assert_eq!(InfoHash::parse(&format!("{}g", &HASH[..39])), None);
+    }
+
+    #[test]
+    fn download_link_debug_hides_the_url() {
+        let link = DownloadLink::new("http://prowlarr/dl?apikey=SECRET");
+        assert!(!format!("{link:?}").contains("SECRET"));
+        let r = release("Show S01E02 1080p", 1, 1);
+        let r = Release {
+            link: link.clone(),
+            ..r
+        };
+        assert!(!format!("{r:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn default_rules_are_1080p_then_720p_under_4_gib() {
+        let rules = ReleaseRules::default();
+        assert_eq!(Some(rules.preferred), Resolution::parse("1080p"));
+        assert_eq!(Some(rules.fallback), Resolution::parse("720p"));
+        assert_eq!(rules.max_size, 4_294_967_296);
+    }
+}
