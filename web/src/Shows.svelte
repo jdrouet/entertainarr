@@ -16,6 +16,7 @@
   let actionError = $state('')
   let status = $state('')
   let subscribing = $state(false)
+  let subsHeading: HTMLHeadingElement | undefined
   const broken = new SvelteSet<number>()
   let searches = 0
   let loads = 0
@@ -85,6 +86,22 @@
     }
   }
 
+  async function unsubscribe(show: Show) {
+    status = ''
+    actionError = ''
+    try {
+      const res = await call('DELETE', `/api/subscriptions/${String(show.tmdb_id)}`)
+      if (res.status === 204 || res.status === 404) {
+        subs = subs?.filter((s) => s.tmdb_id !== show.tmdb_id) ?? null
+        status = `Unsubscribed from ${label(show)}.`
+        void load()
+        subsHeading?.focus()
+      } else if (res.status !== 401) actionError = failed
+    } catch {
+      actionError = failed
+    }
+  }
+
   void load()
 </script>
 
@@ -136,7 +153,7 @@
   </ul>
 {/if}
 <p role="status">{status}</p>
-<h2>Subscriptions</h2>
+<h2 tabindex="-1" bind:this={subsHeading}>Subscriptions</h2>
 {#if listError || actionError}<p role="alert">{listError || actionError}</p>{/if}
 {#if subs === null}
   {#if !listError}<p>Loading Subscriptions…</p>{/if}
@@ -147,7 +164,14 @@
     {#each subs as s (s.tmdb_id)}
       <li>
         {@render poster(s)}
-        {label(s)}
+        <a href="/shows/{s.tmdb_id}">{label(s)}</a>
+        <button
+          type="button"
+          aria-label="Unsubscribe from {label(s)}"
+          onclick={() => unsubscribe(s)}
+        >
+          Unsubscribe
+        </button>
       </li>
     {/each}
   </ul>

@@ -14,10 +14,29 @@ type SubscriptionsOptions = {
   known?: Show[]
   get?: number
   post?: number | 'abort'
+  del?: number
   beforeGet?: (snapshot: Show[]) => Promise<void>
 }
 
 type Answer = Show[] | number | 'abort' | 'real'
+
+type Episode = {
+  season: number
+  number: number
+  title: string
+  air_date: string | null
+  status: 'library' | 'wanted' | 'not_aired'
+}
+
+const unexpected: string[] = []
+
+test.beforeEach(() => {
+  unexpected.length = 0
+})
+
+test.afterEach(() => {
+  expect(unexpected).toEqual([])
+})
 
 const password = 'pw for tests'
 const failed = 'Something went wrong. Try again.'
@@ -31,13 +50,31 @@ function fake(id: number, title: string, year: number | null = 2001, poster: str
   return { tmdb_id: id, title, first_air_year: year, poster_url: poster } satisfies Show
 }
 
+// Returns every list a GET answered with, in order.
 async function fakeSubscriptions(page: Page, list: Show[], o: SubscriptionsOptions = {}) {
+  const gets: Show[][] = []
+  await page.route(
+    (url) => /^\/api\/subscriptions\/\d+$/.test(url.pathname),
+    (route) => {
+      const request = route.request()
+      if (request.method() !== 'DELETE') {
+        unexpected.push(`${request.method()} ${request.url()}`)
+        return route.abort()
+      }
+      const del = o.del ?? 204
+      const id = Number(new URL(request.url()).pathname.split('/').pop())
+      if (del === 204 || del === 404)
+        list.splice(0, list.length, ...list.filter((s) => s.tmdb_id !== id))
+      return route.fulfill({ status: del })
+    },
+  )
   await page.route(
     (url) => url.pathname === '/api/subscriptions',
     async (route) => {
       if (route.request().method() === 'GET') {
         const snapshot = [...list]
         await o.beforeGet?.(snapshot)
+        gets.push(snapshot)
         return route.fulfill({ status: o.get ?? 200, json: snapshot })
       }
       const post = o.post ?? 201
@@ -50,6 +87,43 @@ async function fakeSubscriptions(page: Page, list: Show[], o: SubscriptionsOptio
       return route.fulfill({ status: post })
     },
   )
+  return gets
+}
+
+async function fakeEpisodes(page: Page, id: number, answer: Episode[] | number | 'abort') {
+  await page.route(
+    (url) => url.pathname === `/api/subscriptions/${String(id)}/episodes`,
+    (route) => {
+      if (answer === 'abort') return route.abort()
+      if (typeof answer === 'number') return route.fulfill({ status: answer })
+      return route.fulfill({ json: answer })
+    },
+  )
+}
+
+function episode(
+  season: number,
+  number: number,
+  title: string,
+  air: string | null,
+  status: Episode['status'],
+) {
+  return { season, number, title, air_date: air, status } satisfies Episode
+}
+
+function overflow(page: Page) {
+  return page.evaluate<number>(
+    'document.documentElement.scrollWidth - document.documentElement.clientWidth',
+  )
+}
+
+function watchDialogs(page: Page) {
+  const seen: string[] = []
+  page.on('dialog', (dialog) => {
+    seen.push(dialog.message())
+    void dialog.dismiss()
+  })
+  return seen
 }
 
 async function fakeSearch(page: Page, answer: (query: string) => Answer | Promise<Answer>) {
@@ -103,7 +177,7 @@ function subscribeButton(page: Page, l: string) {
 }
 
 function subscription(page: Page, l: string) {
-  return page.getByRole('listitem').filter({ hasText: l, hasNot: page.getByRole('button') })
+  return page.getByRole('button', { name: `Unsubscribe from ${l}`, exact: true })
 }
 
 test('search results show title, year and poster, never a broken image', async ({ page }) => {
@@ -162,11 +236,14 @@ test('a list that cannot load says so', async ({ page }) => {
   await expect(page.getByRole('alert')).toHaveText(failed)
 })
 
-test('a User subscribes to a searched Show only once', async ({ page }, testInfo) => {
+test('a User subscribes to a searched Show once, sees its Episodes and unsubscribes', async ({
+  page,
+}, testInfo) => {
   test.skip(
     testInfo.project.name !== 'desktop',
     'Subscriptions are household-wide and the stub has one Show',
   )
+  const dialogs = watchDialogs(page)
   const name = uniqueName(testInfo)
   await signInAsAdmin(page)
   const made = await page.request.post('/api/users', {
@@ -198,6 +275,30 @@ test('a User subscribes to a searched Show only once', async ({ page }, testInfo
   )
   await page.reload()
   await expect(subscription(page, 'Stub Show (2020)')).toHaveCount(1)
+
+  await page.getByRole('link', { name: 'Stub Show (2020)', exact: true }).click()
+  await expect(page).toHaveURL(/\/shows\/7$/)
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Stub Show (2020)')
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Season 1', 'Season 2'])
+  await expect(page.getByRole('heading', { name: 'Season 0' })).toHaveCount(0)
+  await expect(page.getByRole('listitem')).toHaveText([
+    '1. Pilot · 2020-05-01 · Wanted',
+    '2. Future · 2099-01-01 · Not aired yet',
+    '3. Undated · Air date unknown · Not aired yet',
+    '1. Return · 2021-05-01 · Wanted',
+  ])
+
+  await page.getByRole('link', { name: 'Back to Shows' }).click()
+  await subscription(page, 'Stub Show (2020)').click()
+  await expect(page.getByRole('status')).toHaveText('Unsubscribed from Stub Show (2020).')
+  await expect(subscription(page, 'Stub Show (2020)')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Subscriptions' })).toBeFocused()
+  await page.reload()
+  await expect(
+    page.getByText('No Subscriptions yet. Find a Show above to subscribe.'),
+  ).toBeVisible()
+  await expect(subscription(page, 'Stub Show (2020)')).toHaveCount(0)
+  expect(dialogs).toEqual([])
 })
 
 test('subscribing a Show already in the Subscriptions adds no second row', async ({ page }) => {
@@ -296,3 +397,113 @@ for (const [name, post, copy] of [
     await expect(subscribeButton(page, 'Gone (2001)')).toBeEnabled()
   })
 }
+
+test('each Episode says whether it is In Library, Wanted or not aired yet', async ({ page }) => {
+  await fakeSubscriptions(page, [fake(106, 'Kept', 2010)])
+  // Nothing sets in_library before #11, so the Library status is faked.
+  await fakeEpisodes(page, 106, [
+    episode(1, 1, 'Kept Pilot', '2010-01-01', 'library'),
+    episode(1, 2, 'Next', '2010-01-08', 'wanted'),
+    episode(1, 3, 'Later', null, 'not_aired'),
+  ])
+  await signInAsAdmin(page)
+  await page.goto('/shows/106')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Kept (2010)')
+  await expect(page.locator('ol')).toHaveCSS('list-style-type', 'none')
+  await expect(page.getByRole('listitem')).toHaveText([
+    '1. Kept Pilot · 2010-01-01 · In Library',
+    '2. Next · 2010-01-08 · Wanted',
+    '3. Later · Air date unknown · Not aired yet',
+  ])
+})
+
+test('a Show with no Episodes says so', async ({ page }) => {
+  await fakeSubscriptions(page, [fake(107, 'Empty', 2007)])
+  await fakeEpisodes(page, 107, [])
+  await signInAsAdmin(page)
+  await page.goto('/shows/107')
+  await expect(page.getByText('No Episodes yet.')).toBeVisible()
+})
+
+test('a Show not in the Subscriptions says so', async ({ page }) => {
+  await signInAsAdmin(page)
+  for (const path of ['/shows/999999', '/shows/abc', '/shows/99999999999']) {
+    await page.goto(path)
+    await expect(
+      page.getByRole('heading', { name: 'This Show is not in the Subscriptions.' }),
+    ).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Back to Shows' })).toBeVisible()
+  }
+})
+
+test('unsubscribing removes the Show from the Subscriptions', async ({ page }) => {
+  const dialogs = watchDialogs(page)
+  const gets = await fakeSubscriptions(page, [fake(101, 'Alpha')])
+  await openShows(page)
+  await subscription(page, 'Alpha (2001)').click()
+  await expect(page.getByRole('status')).toHaveText('Unsubscribed from Alpha (2001).')
+  await expect(subscription(page, 'Alpha (2001)')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Subscriptions' })).toBeFocused()
+  await expect.poll(() => gets.at(-1)).toEqual([])
+  expect(dialogs).toEqual([])
+})
+
+test('unsubscribing a Show someone else already removed still clears the row', async ({ page }) => {
+  const gets = await fakeSubscriptions(page, [fake(101, 'Alpha')], { del: 404 })
+  await openShows(page)
+  await subscription(page, 'Alpha (2001)').click()
+  await expect(page.getByRole('status')).toHaveText('Unsubscribed from Alpha (2001).')
+  await expect(subscription(page, 'Alpha (2001)')).toHaveCount(0)
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect.poll(() => gets.at(-1)).toEqual([])
+})
+
+test('a failed unsubscribe keeps the row and explains', async ({ page }) => {
+  await fakeSubscriptions(page, [fake(101, 'Alpha')], { del: 500 })
+  await openShows(page)
+  await subscription(page, 'Alpha (2001)').click()
+  await expect(page.getByRole('alert')).toHaveText(failed)
+  await expect(subscription(page, 'Alpha (2001)')).toHaveCount(1)
+})
+
+for (const [name, answer] of [
+  ['500', 500],
+  ['a network error', 'abort'],
+] as const) {
+  test(`an Episode load that fails with ${name} explains why`, async ({ page }) => {
+    await fakeSubscriptions(page, [fake(101, 'Alpha')])
+    await fakeEpisodes(page, 101, answer)
+    await signInAsAdmin(page)
+    await page.goto('/shows/101')
+    await expect(page.getByRole('alert')).toHaveText(failed)
+  })
+}
+
+test('long titles wrap and every Shows control is reachable by keyboard', async ({ page }) => {
+  const long = fake(110, 'x'.repeat(120))
+  const l = `${long.title} (2001)`
+  await fakeSubscriptions(page, [long])
+  await fakeSearch(page, () => [long])
+  await fakeEpisodes(page, 110, [episode(1, 1, 'Pilot', '2001-01-01', 'wanted')])
+  await openShows(page)
+  await search(page, 'long')
+  await expect(subscribeButton(page, l)).toBeVisible()
+
+  expect(await overflow(page)).toBeLessThanOrEqual(0)
+
+  await page.getByRole('link', { name: 'Back to home' }).focus()
+  for (const target of [
+    page.getByLabel('Show name'),
+    page.getByRole('button', { name: 'Search', exact: true }),
+    subscribeButton(page, l),
+    page.getByRole('link', { name: l, exact: true }),
+    subscription(page, l),
+  ]) {
+    await page.keyboard.press('Tab')
+    await expect(target).toBeFocused()
+  }
+
+  await page.goto('/shows/110')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(l)
+  expect(await overflow(page)).toBeLessThanOrEqual(0)
+})
