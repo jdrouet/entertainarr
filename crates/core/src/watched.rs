@@ -93,16 +93,35 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
     /// # Errors
     /// Whatever [`Downloads::episodes`] returns, or a store error.
     pub async fn episodes(&self, by: &Principal, id: TmdbId) -> Result<Vec<EpisodeView>, Error> {
-        let _ = (by, id, &self.marks);
+        let user = match by {
+            Principal::User(user) => Some(user.id),
+            Principal::Admin(_) => None,
+        };
         let rows = self.downloads.episodes(id).await?;
+        let marked = match user {
+            Some(user) => self.marks.watched(user, id).await?,
+            None => Vec::new(),
+        };
+        // The furthest mark is the last marked row in store order, whatever order the marks come in.
+        let start = rows
+            .iter()
+            .rposition(|(e, ..)| e.season.get() >= 1 && marked.contains(&(e.season, e.number)))
+            .map_or(0, |furthest| furthest + 1);
+        let next = user.and_then(|_| {
+            rows.iter()
+                .skip(start)
+                .position(|(e, status, _)| markable(e.season, *status))
+                .map(|offset| start + offset)
+        });
         Ok(rows
             .into_iter()
-            .map(|(episode, status, download)| EpisodeView {
+            .enumerate()
+            .map(|(i, (episode, status, download))| EpisodeView {
+                watched: marked.contains(&(episode.season, episode.number)),
+                next: next == Some(i),
                 episode,
                 status,
                 download,
-                watched: false,
-                next: false,
             })
             .collect())
     }
@@ -120,9 +139,25 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
         season: SeasonNumber,
         number: EpisodeNumber,
     ) -> Result<(), Error> {
-        let _ = (by, id, season, number, self.now, &self.store);
-        let _ = (user_of, markable, AirDate::from_unix_secs);
-        Ok(())
+        let user = user_of(by)?;
+        let now = (self.now)();
+        let episodes = self
+            .store
+            .show_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)?;
+        let today = AirDate::from_unix_secs(now).ok_or(Error::Clock)?;
+        let (episode, in_library) = episodes
+            .iter()
+            .find(|(e, _)| (e.season, e.number) == (season, number))
+            .ok_or(Error::UnknownEpisode)?;
+        if !markable(
+            season,
+            EpisodeStatus::of(*in_library, episode.air_date, today),
+        ) {
+            return Err(Error::NotMarkable);
+        }
+        self.marks.mark_watched(user, id, &[(season, number)]).await
     }
 
     /// Removes the User's mark on one Episode. An unmarked or unknown Episode is `Ok`.
@@ -136,8 +171,14 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
         season: SeasonNumber,
         number: EpisodeNumber,
     ) -> Result<(), Error> {
-        let _ = (by, id, season, number);
-        Ok(())
+        let user = user_of(by)?;
+        self.store
+            .show_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)?;
+        self.marks
+            .unmark_watched(user, id, &[(season, number)])
+            .await
     }
 }
 
