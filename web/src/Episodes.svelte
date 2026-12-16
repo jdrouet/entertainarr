@@ -30,13 +30,17 @@
     )
   }
 
-  let missing = $state(!/^\d+$/.test(id))
+  let missing = $state(false)
   let title = $state('Episodes')
   let episodes = $state<Episode[] | null>(null)
   let error = $state('')
   const seasons = $derived([...new Set((episodes ?? []).map((e) => e.season))])
 
   async function load() {
+    if (!/^\d+$/.test(id)) {
+      missing = true
+      return
+    }
     const list = call('GET', '/api/subscriptions')
       .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
       .catch(() => null)
@@ -56,7 +60,7 @@
     if (found) title = label(found)
   }
 
-  if (!missing) void load()
+  void load()
 </script>
 
 {#if missing}
@@ -88,6 +92,7 @@
     list-style: none;
     padding-left: 0;
   }
+  h1,
   li {
     overflow-wrap: anywhere;
   }

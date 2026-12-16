@@ -111,6 +111,12 @@ function episode(
   return { season, number, title, air_date: air, status } satisfies Episode
 }
 
+function overflow(page: Page) {
+  return page.evaluate<number>(
+    'document.documentElement.scrollWidth - document.documentElement.clientWidth',
+  )
+}
+
 function watchDialogs(page: Page) {
   const seen: string[] = []
   page.on('dialog', (dialog) => {
@@ -403,6 +409,7 @@ test('each Episode says whether it is In Library, Wanted or not aired yet', asyn
   await signInAsAdmin(page)
   await page.goto('/shows/106')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Kept (2010)')
+  await expect(page.locator('ol')).toHaveCSS('list-style-type', 'none')
   await expect(page.getByRole('listitem')).toHaveText([
     '1. Kept Pilot · 2010-01-01 · In Library',
     '2. Next · 2010-01-08 · Wanted',
@@ -477,14 +484,12 @@ test('long titles wrap and every Shows control is reachable by keyboard', async 
   const l = `${long.title} (2001)`
   await fakeSubscriptions(page, [long])
   await fakeSearch(page, () => [long])
+  await fakeEpisodes(page, 110, [episode(1, 1, 'Pilot', '2001-01-01', 'wanted')])
   await openShows(page)
   await search(page, 'long')
   await expect(subscribeButton(page, l)).toBeVisible()
 
-  const overflow = await page.evaluate<number>(
-    'document.documentElement.scrollWidth - document.documentElement.clientWidth',
-  )
-  expect(overflow).toBeLessThanOrEqual(0)
+  expect(await overflow(page)).toBeLessThanOrEqual(0)
 
   await page.getByRole('link', { name: 'Back to home' }).focus()
   for (const target of [
@@ -497,4 +502,8 @@ test('long titles wrap and every Shows control is reachable by keyboard', async 
     await page.keyboard.press('Tab')
     await expect(target).toBeFocused()
   }
+
+  await page.goto('/shows/110')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(l)
+  expect(await overflow(page)).toBeLessThanOrEqual(0)
 })
