@@ -439,6 +439,17 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
+/// Runs a future to completion in one poll; the in-memory fakes never return `Pending`.
+#[cfg(test)]
+pub(crate) fn block_on<F: Future>(f: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let mut f = std::pin::pin!(f);
+    match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(v) => v,
+        Poll::Pending => unreachable!("in-memory fakes complete in one poll"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
