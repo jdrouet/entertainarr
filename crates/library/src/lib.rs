@@ -52,21 +52,32 @@ fn copy_blocking(root: &Path, source: &Path, destination: &LibraryPath) -> Resul
     if !root.is_dir() {
         return Err(MISSING_ROOT.to_owned());
     }
-    let mut target = root.to_path_buf();
-    target.extend(destination.components());
-    let parent = target.parent().unwrap_or(root);
     let reader = File::open(source).map_err(|e| os_text(&e))?;
-    fs::create_dir_all(parent).map_err(|e| os_text(&e))?;
-    place(reader, parent, &target).map_err(|e| os_text(&e))
+    let mut parent = root.to_path_buf();
+    let mut components: Vec<&str> = destination.components().collect();
+    let file = components.pop().unwrap_or_default();
+    // One level at a time: if the mount drops after the root check, the root is not recreated.
+    for component in components {
+        parent.push(component);
+        if let Err(e) = fs::create_dir(&parent)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(os_text(&e));
+        }
+    }
+    place(reader, &parent, &parent.join(file)).map_err(|e| os_text(&e))
 }
 
 /// Writes through a temporary file in `parent`, so `target` is replaced whole or not at all.
 /// A failure drops the temporary file.
 fn place(reader: impl Read, parent: &Path, target: &Path) -> io::Result<()> {
     let mut temp = Builder::new()
-        .permissions(Permissions::from_mode(0o644))
+        .prefix(".entertainarr-")
         .tempfile_in(parent)?;
     write_whole(reader, &mut temp)?;
+    // fchmod, so the process umask cannot narrow it.
+    temp.as_file()
+        .set_permissions(Permissions::from_mode(0o644))?;
     temp.persist(target).map_err(|e| e.error)?;
     Ok(())
 }
