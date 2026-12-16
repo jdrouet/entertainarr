@@ -21,7 +21,7 @@ use argon2::password_hash::{
 use sha2::{Digest, Sha256};
 
 pub use downloads::{Download, Downloads};
-pub use imports::{DownloadedFile, LibraryPath, main_video};
+pub use imports::{DownloadedFile, Library, LibraryPath, main_video};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
     ShowName, Torrent, TorrentClient, TorrentSource,
@@ -82,6 +82,9 @@ pub enum Error {
     /// The torrent client failed.
     #[error("torrent client failed")]
     TorrentClient,
+    /// The Library could not be written; the message names no path.
+    #[error("Library write failed: {0}")]
+    Library(String),
     /// The system clock is outside the supported date range.
     #[error("system clock out of range")]
     Clock,
