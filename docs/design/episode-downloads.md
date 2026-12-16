@@ -1,0 +1,96 @@
+# Episode downloads on the Episodes page (story #11)
+
+Extends `shows-pages.md` (same rules: no design system, unstyled semantic HTML, no tokens, no new dependency, `role="alert"` rendered only when set, one always-mounted `role="status"`, 401 → `location.assign('/sign-in')`). Only `/shows/<id>` changes.
+
+## Job
+
+When a Show has Wanted Episodes, a User wants to see whether each one is being found or downloaded, and start a new search, so they know the app is filling the gaps without checking the torrent client.
+
+## Data the page needs (proposal for the architect)
+
+Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `download` object. It is null unless `status` is `wanted`:
+
+| `download.state` | Other fields | Meaning |
+|---|---|---|
+| `searching` | none | A search is queued or running. |
+| `downloading` | `progress` (integer 0–100) | A Release was sent to the torrent client. |
+| `not_found` | `searched_at` (RFC 3339) | The last search found no Release that matches the rules. |
+| `failed` | `searched_at` | Prowlarr or the torrent client did not respond. |
+
+`download: null` on a Wanted Episode means it was never searched. "Search now" is `POST /api/subscriptions/<id>/search`. The response is `202` once the searches are queued, and the server marks every Wanted Episode without an active download as `searching` before it responds. The architect can rename the fields. The states and copy below must stay.
+
+## Layout
+
+```
+h1  The Office (2005)
+a   Back to Shows
+button "Search now"           (only when at least one Episode is Wanted)
+p role=status                 (search-now result and completion summary)
+p role=alert                  (search-now or refresh error)
+h2  Season 1
+ol
+  li  1. Pilot · 2005-03-24 · In Library
+  li  2. Diversity Day · 2005-03-29 · Wanted · Searching…
+  li  3. Health Care · 2005-04-05 · Wanted · Downloading 42%
+  li  4. The Alliance · 2005-04-12 · Wanted · No release found · last search <time datetime=…>16 Dec 2026, 14:05</time>
+  li  5. Basketball · 2005-04-19 · Wanted · Search failed · last search <time>…</time>
+  li  6. Hot Girl · 2005-04-26 · Wanted
+```
+
+- The download state is plain text after `Wanted`, on the same line. It is never conveyed by colour or an icon alone.
+- The time uses `<time datetime={searched_at}>` with `new Date(searched_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })`.
+- Progress is text only (`Downloading 42%`). The text is the accessible value, so the page has no `<progress>` element. Skipped: a visual bar, add one if users ask for it.
+- The control is per Show, not per Episode. Each search covers every Wanted Episode, and a second download for the same Episode is already prevented on the server. A per-Episode button would add one button per row without enabling anything new.
+
+## Refresh
+
+- **When:** while any Episode is `searching` or `downloading`, re-fetch the Episode list 5 s after the previous response arrives (a chained `setTimeout`, not `setInterval`, so requests never overlap). Polling stops when no Episode is in either state, and the `$effect` cleanup clears the timer when the page unmounts. A successful "Search now" re-fetches the list at once.
+- **Stale responses:** every load takes `++loads` (the `Users.svelte` pattern). A response whose number is not the latest is dropped, errors included. A refresh that the button triggers therefore cannot be overwritten by an earlier poll.
+- **Failed refresh** (network or non-2xx after the first load): keep the last list on screen, show the alert `Could not refresh the Episodes. Retrying.`, and keep polling at 5 s. The next successful load clears the alert. A failure of the first load is unchanged from the existing spec.
+
+## States and copy
+
+| Where | State | What the user sees |
+|---|---|---|
+| Search now | no Wanted Episode | No button. |
+| Search now | idle | Button `Search now`. |
+| Search now | POST pending, or any Episode `searching` | Button has `aria-disabled="true"`, keeps focus, and ignores clicks. Do not use `disabled`, because it would drop focus to `<body>` for the whole search. |
+| Search now | 202 | Status `Searching for <n> Wanted Episodes…`, then an immediate re-fetch. |
+| Search now | 404 | Same as the Episodes 404: `This Show is not in the Subscriptions.` |
+| Search now | other or network | Alert `Could not start the search. Try again.` The button is enabled again. |
+| Search done | last `searching` Episode leaves that state | Status `Search finished: <d> downloading, <n> with no release found.` Add `, <f> failed` when f > 0. |
+| Episode | `download` null | `Wanted` |
+| Episode | `searching` | `Wanted · Searching…` |
+| Episode | `downloading` | `Wanted · Downloading <p>%` |
+| Episode | `not_found` | `Wanted · No release found · last search <time>` |
+| Episode | `failed` | `Wanted · Search failed · last search <time>` |
+
+## Accessibility
+
+- Tab order: Back to Shows, then Search now. The list has no other controls.
+- Only the single `role="status"` is a live region (polite). The `<ol>` is not live. Per-Episode changes and progress updates are not announced, so a 5 s poll does not interrupt a screen reader user. The user hears one message when the search starts and one when it ends.
+- Alerts use `role="alert"` (assertive) and are reserved for failures.
+- `aria-disabled` buttons keep the default focus ring and remain in the tab order.
+- At 390 px, the line with the state wraps (`overflow-wrap: anywhere` is already on `li`), and nothing scrolls horizontally.
+
+## Playwright targets
+
+`getByRole('button', { name: 'Search now' })` (`toHaveAttribute('aria-disabled', 'true')`) · `getByRole('listitem').filter({ hasText: 'Diversity Day' })` `toContainText('Searching…')` then `toContainText(/Downloading \d+%|No release found/)` · `getByRole('status')` `toHaveText(/^Search finished:/)`.
+
+## UI acceptance criteria
+
+1. Each Wanted Episode shows one of: nothing extra, `Searching…`, `Downloading <p>%`, `No release found · last search <time>`, `Search failed · last search <time>`. Non-Wanted Episodes are unchanged.
+2. Search now → the button is `aria-disabled` and keeps focus. Status `Searching for <n> Wanted Episodes…`. Rows change to `Searching…` and then to a result without a page reload. The status then shows `Search finished: …`.
+3. While no Episode is searching or downloading, the page sends no further Episode requests (check in the Network panel or with a request counter).
+4. A failed refresh keeps the rows visible and shows `Could not refresh the Episodes. Retrying.`. The alert goes away after the next successful load.
+5. A delayed earlier response never replaces a newer one. To test this, stub a slow poll and a fast re-fetch, and the rows must show the re-fetch data.
+6. A Show with no Wanted Episode has no Search now button.
+
+## Affected surfaces (hints)
+
+`web/src/Episodes.svelte` (type guard, row text, button, polling), the Episodes handler and DTO in the `http` crate, the new search route, and `web/e2e/` with Prowlarr and torrent-client stubs in `scripts/`.
+
+## Open questions
+
+- Not blocking: `failed` is a fourth state that the issue does not list. Without it, an unreachable Prowlarr would show as `No release found`, which is wrong. If the server cannot tell the two apart, drop the row and the count.
+- Not blocking: a download at 100% that has not been imported (#12) shows `Downloading 100%`. #12 may replace this with `Importing…`.
