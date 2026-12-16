@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use entertainarr_core::{Admin, Auth, Error, hash_password};
+use entertainarr_core::{Admin, Auth, Error, Subscriptions, hash_password};
 use entertainarr_http::router;
 use entertainarr_sqlite::Sqlite;
+use entertainarr_tmdb::Tmdb;
 
 fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
     getrandom::fill(buf).map_err(|_| Error::Entropy)
@@ -59,9 +60,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::load(&PathBuf::from(path), |k| std::env::var(k).ok())?;
     let admin = Admin::new(config.admin_username, config.admin_password_hash);
     let store = Sqlite::open(&config.database).await?;
-    let auth = Arc::new(Auth::new(admin, store, fill_random, now));
+    let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
+    let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
+    let subscriptions = Arc::new(Subscriptions::new(tmdb, store, now));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, router(auth, &config.web_dir)).await?;
+    axum::serve(listener, router(auth, subscriptions, &config.web_dir)).await?;
     Ok(())
 }
