@@ -370,7 +370,7 @@ pub trait ShowStore: Send + Sync + 'static {
 /// What subscribing did.
 #[derive(Debug)]
 pub enum Subscribed<F> {
-    /// The Show is now subscribed. The task searches its Wanted Episodes and the caller runs it;
+    /// The item is now subscribed. The task searches what is Wanted, and the caller runs it;
     /// `None` if no search started.
     Created(Option<F>),
     /// Already subscribed; the stored data is left as it was.

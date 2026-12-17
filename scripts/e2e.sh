@@ -419,15 +419,23 @@ expect_status 201 "$s" "subscribe to a Movie without a primary date"
 s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":99}') || fail "unknown movie subscribe request"
 expect_status 404 "$s" "subscribe to an unknown Movie"
 [ "$(cat "$dir/b")" = '{"error":"unknown Movie"}' ] || fail "unknown Movie: unexpected body: $(cat "$dir/b")"
-movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true,\"download\":null},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false,\"download\":null}]"
-s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list request"
-expect_status 200 "$s" "movie list"
-[ "$(cat "$dir/b")" = "$movies" ] || fail "movie list: unexpected body: $(cat "$dir/b")"
+movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true,\"download\":{\"state\":\"not_found\",\"searched_at\":0}},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false,\"download\":null}]"
+# Subscribing to released Movie 11 starts its search, which the stub has nothing for; searched_at is a live time.
+seen=
+for _ in $(seq 50); do
+  s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list request"
+  expect_status 200 "$s" "movie list"
+  seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "movie list: sed failed"
+  [ "$seen" != "$movies" ] || break
+  sleep 0.1
+done
+[ "$seen" = "$movies" ] || fail "movie list: unexpected body: $seen"
 stop
 start
 s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list after restart request"
 expect_status 200 "$s" "movie list after restart"
-[ "$(cat "$dir/b")" = "$movies" ] || fail "movie list after restart: unexpected body: $(cat "$dir/b")"
+seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "movie list after restart: sed failed"
+[ "$seen" = "$movies" ] || fail "movie list after restart: unexpected body: $seen"
 stop
 
 # The refresh schedule runs on its own stubs and database. A first start waits a full day and an
@@ -464,9 +472,12 @@ cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0
 s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "schedule subscribe request"
 expect_status 201 "$s" "schedule subscribe"
 wait_episodes "schedule subscribe"
+searches=$(search_requests)
 s=$(req POST /api/movie-subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":13}') || fail "schedule movie subscribe request"
 expect_status 201 "$s" "schedule movie subscribe"
 expect_movie_13 "schedule movie subscribe" false
+sleep 1
+[ "$(search_requests)" = "$searches" ] || fail "subscribing to an unreleased Movie searched"
 stop
 
 # A restart one day before the next refresh must not refresh at once.
@@ -512,6 +523,7 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [ -n "$released" ] || fail "movie refresh did not run: $(cat "$dir/b")"
+[ "$(search_requests)" = "$searches" ] || fail "the movie refresh pass searched"
 stop
 
 # A search 61 s old is overdue under a 60 s interval, so it runs once at start, without pausing, and skips the Sent S01E01. The refresh
@@ -535,10 +547,20 @@ done
 grep -qF '"title":"Future","air_date":"2020-05-08","status":"wanted","download":{"state":"not_found"' <<<"$seen" \
   && grep -qF '"title":"Second","air_date":"2021-05-08","status":"wanted","download":{"state":"not_found"' <<<"$seen" \
   && [ "$after_at" -gt "$before_at" ] || fail "the overdue search did not run: $seen"
+# The Movie pass follows the Episode pass: Movie 13 is Released now, and its year comes from the digital date.
+downloading=
+for _ in $(seq 50); do
+  s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "overdue search: movie list request"
+  expect_status 200 "$s" "overdue search: movie list"
+  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"download":{"state":"downloading","progress":42}}' "$dir/b"; then downloading=1; break; fi
+  sleep 0.1
+done
+[ -n "$downloading" ] || fail "the overdue search did not send Movie 13: $(cat "$dir/b")"
 sleep 1
-# Each Episode search makes two indexer requests, by id and by title.
-[ "$(search_requests)" = "$((searches + 6))" ] || fail "the overdue search did not search exactly S01E02, S02E01 and S02E02"
-[ "$(curl -s --max-time 5 "http://$xstub/stub/adds")" = "$adds" ] || fail "the overdue search sent a Release"
+# Each search makes two indexer requests, by id and by title: six for the Episodes, two for the Movie.
+[ "$(search_requests)" = "$((searches + 8))" ] || fail "the overdue search did not search exactly S01E02, S02E01, S02E02 and Movie 13"
+# The 2020 Release is sent, not the 2019 one with more seeders.
+[ "$(curl -s --max-time 5 "http://$xstub/stub/adds")" = "${adds%]}, \"magnet:?xt=urn:btih:$(printf 'e%.0s' $(seq 40))\"]" ] || fail "the overdue search did not send exactly the 2020 Release of Movie 13"
 stop
 config=
 

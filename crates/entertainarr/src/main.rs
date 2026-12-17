@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use entertainarr_core::{
     Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, MovieDownloads,
     Movies, Pause, REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching,
-    hash_password,
+    hash_password, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::DiskLibrary;
@@ -73,7 +73,7 @@ async fn scheduled<S, F, Fut>(schedule: Arc<Schedule<S>>, job: Job, period: Dura
 where
     S: ScheduleStore,
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(), Error>>,
+    Fut: Future<Output = Vec<Error>>,
 {
     let name = job.as_str();
     loop {
@@ -82,7 +82,7 @@ where
             eprintln!("{name}: {e}");
         }
         tokio::time::sleep(delay).await;
-        if let Err(e) = pass().await {
+        for e in pass().await {
             eprintln!("{name}: {e}");
         }
         if let Err(e) = schedule.done(job).await {
@@ -115,6 +115,50 @@ fn new_movie_downloads(
         config.release_rules,
         now,
     )))
+}
+
+fn spawn_schedules(
+    schedule: Arc<Schedule<Sqlite>>,
+    subscriptions: &Arc<Subscriptions<Tmdb, Sqlite, Prowlarr, QBittorrent>>,
+    movies: &Arc<Movies<Tmdb, Sqlite, Prowlarr, QBittorrent>>,
+    downloads: &Arc<Downloads<Sqlite, Prowlarr, QBittorrent>>,
+    movie_downloads: &Arc<MovieDownloads<Sqlite, Prowlarr, QBittorrent>>,
+    search_interval: Duration,
+    spacing: Spacing,
+) {
+    tokio::spawn(scheduled(
+        Arc::clone(&schedule),
+        Job::Refresh,
+        Duration::from_secs(REFRESH_INTERVAL_SECS),
+        {
+            let subscriptions = Arc::clone(subscriptions);
+            move || {
+                let subscriptions = Arc::clone(&subscriptions);
+                async move { subscriptions.refresh().await.err().into_iter().collect() }
+            }
+        },
+    ));
+    tokio::spawn(scheduled(
+        Arc::clone(&schedule),
+        Job::MovieRefresh,
+        Duration::from_secs(REFRESH_INTERVAL_SECS),
+        {
+            let movies = Arc::clone(movies);
+            move || {
+                let movies = Arc::clone(&movies);
+                async move { movies.refresh().await.err().into_iter().collect() }
+            }
+        },
+    ));
+    tokio::spawn(scheduled(schedule, Job::Search, search_interval, {
+        let downloads = Arc::clone(downloads);
+        let movie_downloads = Arc::clone(movie_downloads);
+        move || {
+            let downloads = Arc::clone(&downloads);
+            let movie_downloads = Arc::clone(&movie_downloads);
+            async move { search_wanted(&downloads, &movie_downloads, &spacing).await }
+        }
+    }));
 }
 
 #[expect(
@@ -155,40 +199,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&downloads),
         now,
     ));
-    let movies = Arc::new(Movies::new(tmdb_movies, store.clone()));
+    let movies = Arc::new(Movies::new(
+        tmdb_movies,
+        store.clone(),
+        Arc::clone(&movie_downloads),
+    ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
-    tokio::spawn(scheduled(
-        Arc::clone(&schedule),
-        Job::Refresh,
-        Duration::from_secs(REFRESH_INTERVAL_SECS),
-        {
-            let subscriptions = Arc::clone(&subscriptions);
-            move || {
-                let subscriptions = Arc::clone(&subscriptions);
-                async move { subscriptions.refresh().await }
-            }
-        },
-    ));
-    tokio::spawn(scheduled(
-        Arc::clone(&schedule),
-        Job::MovieRefresh,
-        Duration::from_secs(REFRESH_INTERVAL_SECS),
-        {
-            let movies = Arc::clone(&movies);
-            move || {
-                let movies = Arc::clone(&movies);
-                async move { movies.refresh().await }
-            }
-        },
-    ));
-    tokio::spawn(scheduled(schedule, Job::Search, config.search_interval, {
-        let downloads = Arc::clone(&downloads);
-        let spacing = Spacing(config.search_spacing);
-        move || {
-            let downloads = Arc::clone(&downloads);
-            async move { downloads.search_wanted(&spacing).await }
-        }
-    }));
+    spawn_schedules(
+        schedule,
+        &subscriptions,
+        &movies,
+        &downloads,
+        &movie_downloads,
+        config.search_interval,
+        Spacing(config.search_spacing),
+    );
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(Duration::from_secs(IMPORT_INTERVAL_SECS));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -261,7 +286,7 @@ mod tests {
         }
     }
 
-    async fn records_pass_before_waiting_again(outcome: fn() -> Result<(), Error>) {
+    async fn records_pass_before_waiting_again(outcome: fn() -> Vec<Error>) {
         START.set(Some(tokio::time::Instant::now()));
         let store = Writes::default();
         let passes = Arc::new(AtomicUsize::new(0));
@@ -295,7 +320,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn scheduled_records_successful_pass_before_waiting_again() {
-        records_pass_before_waiting_again(|| Ok(())).await;
+        records_pass_before_waiting_again(Vec::new).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -307,6 +332,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn scheduled_records_failed_pass_before_waiting_again() {
-        records_pass_before_waiting_again(|| Err(Error::Store)).await;
+        records_pass_before_waiting_again(|| vec![Error::Store]).await;
     }
 }

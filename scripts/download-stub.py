@@ -44,15 +44,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def added(self):
         return [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds) if m]
 
-    def releases(self):
+    def releases(self, text):
         port = self.server.server_address[1]
         torrent = f"http://127.0.0.1:{port}/stub/release.torrent?apikey={API_KEY}"
-        title = "Stub.Show.S01E01.{}.WEB"
-        found = [
-            {"title": title.format("2160p"), "size": GIB, "seeders": 9, "magnetUrl": magnet("c")},
-            {"title": title.format("1080p"), "size": GIB, "seeders": 5, "magnetUrl": magnet("a")},
-            {"title": title.format("720p"), "size": GIB, "seeders": 7, "downloadUrl": torrent},
-        ]
+        if "Stub Pending 2020" in text:
+            found = [
+                {"title": "Stub.Pending.2020.1080p.WEB", "size": GIB, "seeders": 5, "magnetUrl": magnet("e")},
+                {"title": "Stub.Pending.2019.1080p.WEB", "size": GIB, "seeders": 9, "magnetUrl": magnet("f")},
+            ]
+        elif "S01E01" in text:
+            title = "Stub.Show.S01E01.{}.WEB"
+            found = [
+                {"title": title.format("2160p"), "size": GIB, "seeders": 9, "magnetUrl": magnet("c")},
+                {"title": title.format("1080p"), "size": GIB, "seeders": 5, "magnetUrl": magnet("a")},
+                {"title": title.format("720p"), "size": GIB, "seeders": 7, "downloadUrl": torrent},
+            ]
+        else:
+            found = []
         return [{**r, "protocol": "torrent"} for r in found]
 
     def do_GET(self):
@@ -61,8 +69,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/v1/search":
             if self.headers.get("X-Api-Key") != API_KEY:
                 return self.reply(401, "{}")
-            found = "S01E01" in query.get("query", [""])[0]
-            return self.reply(200, json.dumps(self.releases() if found else []))
+            return self.reply(200, json.dumps(self.releases(query.get("query", [""])[0])))
         if url.path == "/stub/release.torrent":
             if query.get("apikey") != [API_KEY]:
                 return self.reply(401, "{}")

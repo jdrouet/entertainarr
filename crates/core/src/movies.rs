@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::{
-    AirDate, Download, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName, MovieQuery,
-    Pause, ReleaseRules, SearchOutcome, TmdbId, TorrentClient,
+    AirDate, Download, Downloads, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName,
+    MovieQuery, Pause, ReleaseRules, SearchOutcome, ShowStore, Subscribed, TmdbId, TorrentClient,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -126,14 +126,19 @@ impl MovieStatus {
 
 /// Searches for, subscribes to and refreshes Movies.
 #[derive(Debug)]
-pub struct Movies<M, S> {
+pub struct Movies<M, S, I, C> {
     metadata: M,
     store: S,
+    downloads: Arc<MovieDownloads<S, I, C>>,
 }
 
-impl<M: Metadata, S: MovieStore> Movies<M, S> {
-    pub fn new(metadata: M, store: S) -> Self {
-        Self { metadata, store }
+impl<M: Metadata, S: MovieStore, I: Indexer, C: TorrentClient> Movies<M, S, I, C> {
+    pub fn new(metadata: M, store: S, downloads: Arc<MovieDownloads<S, I, C>>) -> Self {
+        Self {
+            metadata,
+            store,
+            downloads,
+        }
     }
 
     /// Searches the metadata source for Movies matching the trimmed query.
@@ -148,13 +153,26 @@ impl<M: Metadata, S: MovieStore> Movies<M, S> {
         self.metadata.search_movies(query).await
     }
 
-    /// Subscribes to a Movie; `false`, nothing changed, if already subscribed.
+    /// Subscribes to a Movie. A new Subscription also starts the search of a released Movie; if
+    /// that cannot start, the Subscription stands and a later pass retries.
     ///
     /// # Errors
-    /// `UnknownMovie` if the source has no such Movie, or a metadata or store error.
-    pub async fn subscribe(&self, id: TmdbId) -> Result<bool, Error> {
+    /// `UnknownMovie` if the source has no such Movie, or a metadata or store error; nothing is
+    /// stored on error.
+    pub async fn subscribe(
+        &self,
+        id: TmdbId,
+    ) -> Result<
+        Subscribed<impl Future<Output = Result<(), Error>> + Send + 'static + use<M, S, I, C>>,
+        Error,
+    > {
         let movie = self.metadata.movie(id).await?.ok_or(Error::UnknownMovie)?;
-        self.store.insert_movie(&movie).await
+        if !self.store.insert_movie(&movie).await? {
+            return Ok(Subscribed::Existing);
+        }
+        Ok(Subscribed::Created(
+            self.downloads.search(id).await.ok().flatten(),
+        ))
     }
 
     /// Refreshes each subscribed Movie's title, dates and poster from the metadata source.
@@ -177,6 +195,26 @@ impl<M: Metadata, S: MovieStore> Movies<M, S> {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// Runs the Episode pass then the Movie pass, the second even if the first failed, and returns
+/// the errors of both in that order.
+pub async fn search_wanted<S, T, I, C, P>(
+    downloads: &Arc<Downloads<S, I, C>>,
+    movie_downloads: &Arc<MovieDownloads<T, I, C>>,
+    pause: &P,
+) -> Vec<Error>
+where
+    S: ShowStore,
+    T: MovieStore,
+    I: Indexer,
+    C: TorrentClient,
+    P: Pause,
+{
+    let mut errors = Vec::new();
+    errors.extend(downloads.search_wanted(pause).await.err());
+    errors.extend(movie_downloads.search_wanted(pause).await.err());
+    errors
 }
 
 /// Finds and sends Releases for Wanted Movies.
@@ -616,11 +654,18 @@ mod tests {
         }
     }
 
-    fn movies(
-        metadata: &FakeMovieMetadata,
-        store: &FakeMovieStore,
-    ) -> Movies<FakeMovieMetadata, FakeMovieStore> {
-        Movies::new(metadata.clone(), store.clone())
+    type TestMovies = Movies<FakeMovieMetadata, FakeMovieStore, FakeIndexer, FakeClient>;
+
+    fn movies_on(metadata: &FakeMovieMetadata, rig: &Rig) -> TestMovies {
+        Movies::new(
+            metadata.clone(),
+            rig.store.clone(),
+            Arc::clone(&rig.downloads),
+        )
+    }
+
+    fn movies(metadata: &FakeMovieMetadata, store: &FakeMovieStore) -> TestMovies {
+        movies_on(metadata, &rig_with(Vec::new(), store.clone(), fixed))
     }
 
     fn statuses(rig: &Rig) -> Vec<MovieStatus> {
@@ -741,12 +786,56 @@ mod tests {
             movies: vec![movie(None, None, None)],
             ..Default::default()
         };
-        let store = FakeMovieStore::default();
-        let movies = movies(&metadata, &store);
+        let rig = rig_with(Vec::new(), FakeMovieStore::default(), fixed);
+        let movies = movies_on(&metadata, &rig);
         let id = TmdbId::new(1).expect("id");
-        assert!(block_on(movies.subscribe(id)).expect("first"));
-        assert!(!block_on(movies.subscribe(id)).expect("second"));
-        assert_eq!(store.rows.lock().expect("lock").len(), 1);
+        assert!(matches!(
+            block_on(movies.subscribe(id)),
+            Ok(Subscribed::Created(None))
+        ));
+        assert!(matches!(
+            block_on(movies.subscribe(id)),
+            Ok(Subscribed::Existing)
+        ));
+        assert_eq!(rig.store.rows.lock().expect("lock").len(), 1);
+        assert_eq!(queries(&rig), Vec::new());
+    }
+
+    #[test]
+    fn subscribing_to_a_released_movie_returns_its_search() {
+        let rig = rig_with(Vec::new(), FakeMovieStore::default(), fixed);
+        one_offer(&rig);
+        let metadata = FakeMovieMetadata {
+            movies: vec![stub(1)],
+            ..Default::default()
+        };
+        let movies = movies_on(&metadata, &rig);
+        let Ok(Subscribed::Created(Some(task))) = block_on(movies.subscribe(tmdb(1))) else {
+            unreachable!("subscribing started a search");
+        };
+        block_on(task).expect("run");
+        assert_eq!(added(&rig), [hash(1)]);
+        assert!(matches!(
+            block_on(movies.subscribe(tmdb(1))),
+            Ok(Subscribed::Existing)
+        ));
+        assert_eq!(queries(&rig).len(), 1);
+    }
+
+    #[test]
+    fn subscribe_stands_when_its_search_cannot_start() {
+        let store = FakeMovieStore {
+            fail_searches: true,
+            ..Default::default()
+        };
+        let rig = rig_with(Vec::new(), store, fixed);
+        let metadata = FakeMovieMetadata {
+            movies: vec![stub(1)],
+            ..Default::default()
+        };
+        let result = block_on(movies_on(&metadata, &rig).subscribe(tmdb(1)));
+        assert!(matches!(result, Ok(Subscribed::Created(None))));
+        assert!(rig.store.stored(tmdb(1)));
     }
 
     #[test]
@@ -860,7 +949,7 @@ mod tests {
         assert!(metadata.asked.lock().expect("lock").is_empty());
     }
 
-    use crate::fakes::{FakeClient, FakeIndexer, hash};
+    use crate::fakes::{FakeClient, FakeIndexer, FakeStore, hash};
     use crate::{AddError, DownloadLink, Release};
 
     struct Rig {
@@ -1460,5 +1549,45 @@ mod tests {
             block_on(rig.downloads.movies()),
             Err(Error::Clock)
         ));
+    }
+
+    fn episodes(store: FakeStore, rig: &Rig) -> Arc<Downloads<FakeStore, FakeIndexer, FakeClient>> {
+        Arc::new(Downloads::new(
+            store,
+            rig.indexer.clone(),
+            rig.client.clone(),
+            ReleaseRules::default(),
+            fixed,
+        ))
+    }
+
+    fn both(
+        episodes: &Arc<Downloads<FakeStore, FakeIndexer, FakeClient>>,
+        rig: &Rig,
+    ) -> Vec<Error> {
+        block_on(search_wanted(episodes, &rig.downloads, &pause(rig)))
+    }
+
+    #[test]
+    fn episode_failure_does_not_stop_the_movie_pass() {
+        let rig = rig();
+        let failing = FakeStore {
+            fail: true,
+            ..FakeStore::default()
+        };
+        let errors = both(&episodes(failing, &rig), &rig);
+        assert!(matches!(errors.as_slice(), [Error::Store]));
+        assert_eq!(queried(&rig), [tmdb(1)]);
+    }
+
+    #[test]
+    fn both_pass_errors_are_returned() {
+        let rig = rig_with(vec![stub(1)], FakeMovieStore::default(), out_of_range);
+        let failing = FakeStore {
+            fail: true,
+            ..FakeStore::default()
+        };
+        let errors = both(&episodes(failing, &rig), &rig);
+        assert!(matches!(errors.as_slice(), [Error::Store, Error::Clock]));
     }
 }
