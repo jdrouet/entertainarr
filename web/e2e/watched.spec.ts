@@ -29,10 +29,12 @@ async function fakeEpisodes(page: Page, id: number, answers: Answer[]) {
   return { requests: () => requests }
 }
 
-async function fakeWrites(page: Page, id: number, answer: Write) {
+async function fakeWrites(page: Page, id: number, answer: Write, area = 'episodes') {
   const calls: string[] = []
   await page.route(
-    (url) => url.pathname.startsWith(`${episodesPath(id)}/`) && url.pathname.endsWith('/watched'),
+    (url) =>
+      url.pathname.startsWith(`/api/subscriptions/${String(id)}/${area}/`) &&
+      url.pathname.endsWith('/watched'),
     async (route) => {
       calls.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`)
       if (answer === 'abort') return route.abort()
@@ -118,6 +120,7 @@ test('a not-aired row has no checkbox and the Admin sees no Watched controls', a
   await page.goto('/shows/202')
   await expect(page.getByRole('listitem')).toHaveCount(2)
   await expect(page.getByRole('checkbox')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /^Mark Season / })).toHaveCount(0)
   await expect(page.getByText(/^Next to watch:/)).toHaveCount(0)
   await expect(page.getByText('You are caught up.')).toHaveCount(0)
 })
@@ -239,4 +242,176 @@ test('a save on a Show that is gone shows the missing-Show view', async ({ page 
   await fakeWrites(page, 210, 404)
   await checkbox(page).click()
   await expect(missingView(page)).toBeVisible()
+})
+
+const seasonPath = (id: number) => `/api/subscriptions/${String(id)}/seasons/1/watched`
+const fakeSeasons = (page: Page, id: number, answer: Write) =>
+  fakeWrites(page, id, answer, 'seasons')
+const future = { ...episode(1, 'Future', 'not_aired'), season: 2 }
+const season1 = (watched: boolean[], status = 'library') => [
+  ...watched.map((w, i) => episode(i + 1, `Episode ${String(i + 1)}`, status, w)),
+  future,
+]
+const boxes = (page: Page, count: number) =>
+  Array.from({ length: count }, (_, i) =>
+    page.getByRole('checkbox', { name: `Watched Season 1 Episode ${String(i + 1)}` }),
+  )
+const seasonButton = (page: Page, state: 'watched' | 'unwatched') =>
+  page.getByRole('button', { name: `Mark Season 1 ${state}`, exact: true })
+const four = [false, false, false, false]
+const allSeen = [true, true, true, true]
+
+test('marking a season checks its markable Episodes, announces it and becomes the undo', async ({
+  page,
+}, testInfo) => {
+  const fake = await open(page, testInfo, 211, [season1(four), season1(allSeen)])
+  const calls = await fakeSeasons(page, 211, 204)
+  await expect(boxes(page, 4)[0]).not.toBeChecked()
+  await seasonButton(page, 'watched').click()
+  await expect.poll(() => fake.requests()).toBe(2)
+  expect(calls).toEqual([`PUT ${seasonPath(211)}`])
+  await expect(page.getByRole('status')).toHaveText('Season 1 marked as watched.')
+  for (const box of boxes(page, 4)) await expect(box).toBeChecked()
+  await expect(seasonButton(page, 'unwatched')).toBeFocused()
+  await expect(page.getByRole('button', { name: /^Mark Season 2/ })).toHaveCount(0)
+})
+
+test('the season undo clears the season', async ({ page }, testInfo) => {
+  const fake = await open(page, testInfo, 212, [season1(allSeen), season1(four)])
+  const calls = await fakeSeasons(page, 212, 204)
+  await seasonButton(page, 'unwatched').click()
+  await expect.poll(() => fake.requests()).toBe(2)
+  expect(calls).toEqual([`DELETE ${seasonPath(212)}`])
+  await expect(page.getByRole('status')).toHaveText('Season 1 marked as unwatched.')
+  for (const box of boxes(page, 4)) await expect(box).not.toBeChecked()
+  await expect(seasonButton(page, 'watched')).toBeFocused()
+})
+
+for (const [failure, id] of [
+  [500, 213],
+  ['abort', 214],
+] as const) {
+  test(`a failed season update keeps the checkboxes and explains: ${String(failure)}`, async ({
+    page,
+  }, testInfo) => {
+    const start = [true, false, false, false]
+    const fake = await open(page, testInfo, id, [season1(start)])
+    await fakeSeasons(page, id, failure)
+    await expect(seasonButton(page, 'watched')).toBeVisible()
+    await seasonButton(page, 'watched').click()
+    await expect(page.getByRole('alert')).toHaveText('Could not update Season 1. Try again.')
+    await expect.poll(() => fake.requests()).toBe(2)
+    const [first, ...rest] = boxes(page, 4)
+    await expect(first).toBeChecked()
+    for (const box of rest) await expect(box).not.toBeChecked()
+    await expect(seasonButton(page, 'watched')).toBeVisible()
+  })
+}
+
+test('starting a season action clears the previous alert', async ({ page }, testInfo) => {
+  await open(page, testInfo, 215, [season1(four), season1(four), season1(allSeen)])
+  let n = 0
+  await fakeSeasons(page, 215, () => Promise.resolve(n++ === 0 ? 500 : 204))
+  const button = seasonButton(page, 'watched')
+  await button.click()
+  await expect(page.getByRole('alert')).toHaveText('Could not update Season 1. Try again.')
+  await button.click()
+  await expect(page.getByRole('status')).toHaveText('Season 1 marked as watched.')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('a season update on a Show that is gone shows the missing-Show view', async ({
+  page,
+}, testInfo) => {
+  await open(page, testInfo, 216, [season1(four)])
+  await fakeSeasons(page, 216, 404)
+  await seasonButton(page, 'watched').click()
+  await expect(missingView(page)).toBeVisible()
+})
+
+test('a poll during a pending season update keeps its checkboxes', async ({ page }, testInfo) => {
+  const put = heldWrite()
+  const poll = held(season1([true, true], 'wanted'))
+  await open(page, testInfo, 217, [
+    season1([false, false], 'wanted'),
+    poll.answer,
+    season1([true, true], 'wanted'),
+  ])
+  const calls = await fakeSeasons(page, 217, put.answer)
+  const [first, second] = boxes(page, 2)
+  const button = seasonButton(page, 'watched')
+  await button.click()
+  await put.heldHit
+  // Read once: a retrying assertion would pass when a later load fixes the row.
+  expect(await first.isChecked()).toBe(false)
+  await expect(button).toHaveAttribute('aria-disabled', 'true')
+  await expect(first).toHaveAttribute('aria-disabled', 'true')
+  await button.click({ force: true })
+  await page.clock.runFor(5000)
+  await poll.heldHit
+  await releaseAndSettle(page, episodesPath(217), poll.release)
+  expect(await first.isChecked()).toBe(false)
+  expect(await second.isChecked()).toBe(false)
+  expect(calls).toHaveLength(1)
+
+  put.release()
+  await expect(button).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(first).toBeChecked()
+  await expect(second).toBeChecked()
+})
+
+test('a season action waits for an Episode save in that season', async ({ page }, testInfo) => {
+  const put = heldWrite()
+  const fake = await open(page, testInfo, 218, [
+    season1([true, true, true, false]),
+    season1(allSeen),
+  ])
+  await fakeWrites(page, 218, put.answer)
+  const calls = await fakeSeasons(page, 218, 204)
+  await boxes(page, 4)[3].check()
+  await put.heldHit
+  const button = seasonButton(page, 'unwatched')
+  expect(await button.getAttribute('aria-disabled')).toBe('true')
+  await button.click({ force: true })
+  await page.waitForTimeout(200)
+  expect(calls).toHaveLength(0)
+
+  put.release()
+  await expect.poll(() => fake.requests()).toBe(2)
+  await expect(button).not.toHaveAttribute('aria-disabled', 'true')
+})
+
+test.describe('on a phone', () => {
+  test.use({ viewport: { width: 390, height: 844 } })
+
+  test('Watched controls fit a phone and work from the keyboard', async ({ page }, testInfo) => {
+    const rows = [...season1(four), { ...episode(5, long, 'library'), season: 1 }]
+    const fake = await open(page, testInfo, 219, [rows])
+    const episodeCalls = await fakeWrites(page, 219, 204)
+    const seasonCalls = await fakeSeasons(page, 219, 204)
+    await expect(boxes(page, 4)[0]).toBeVisible()
+    expect(
+      await page.evaluate<number>(
+        'document.documentElement.scrollWidth - document.documentElement.clientWidth',
+      ),
+    ).toBeLessThanOrEqual(0)
+    expect((await seasonButton(page, 'watched').boundingBox())?.height).toBeGreaterThanOrEqual(24)
+
+    await page.getByRole('link', { name: 'Back to Shows' }).focus()
+    await page.keyboard.press('Tab')
+    await expect(seasonButton(page, 'watched')).toBeFocused()
+    await page.keyboard.press('Space')
+    await expect.poll(() => seasonCalls.length).toBe(1)
+    await expect.poll(() => fake.requests()).toBe(2)
+
+    await page.keyboard.press('Tab')
+    await expect(boxes(page, 4)[0]).toBeFocused()
+    await page.keyboard.press('Space')
+    await expect.poll(() => episodeCalls.length).toBe(1)
+    await expect.poll(() => fake.requests()).toBe(3)
+
+    await seasonButton(page, 'watched').focus()
+    await page.keyboard.press('Enter')
+    await expect.poll(() => seasonCalls.length).toBe(2)
+  })
 })
