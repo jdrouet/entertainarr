@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 pub use downloads::{Download, Downloads, Pause};
 pub use imports::{DownloadedFile, EpisodeImports, Library, LibraryPath, main_video};
-pub use movies::{Movie, MovieStore, MovieSummary};
+pub use movies::{Movie, MovieStatus, MovieStore, MovieSummary, Movies};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
     ShowName, Torrent, TorrentClient, TorrentSource,
@@ -85,6 +85,9 @@ pub enum Error {
     /// The metadata source has no Show with this id.
     #[error("unknown Show")]
     UnknownShow,
+    /// The metadata source has no Movie with this id.
+    #[error("unknown Movie")]
+    UnknownMovie,
     /// The metadata source failed.
     #[error("metadata source failed")]
     Metadata,
