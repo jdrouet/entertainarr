@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use entertainarr_core::{Admin, Auth, Downloads, Error, Subscriptions, hash_password};
+use entertainarr_core::{Admin, Auth, Downloads, Error, Subscriptions, Watching, hash_password};
 use entertainarr_http::router;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
@@ -79,12 +79,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         config.release_rules,
         now,
     ));
+    let watching = Arc::new(Watching::new(
+        store.clone(),
+        store.clone(),
+        Arc::clone(&downloads),
+        now,
+    ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(
         listener,
-        router(auth, subscriptions, downloads, &config.web_dir),
+        router(auth, subscriptions, downloads, watching, &config.web_dir),
     )
     .await?;
     Ok(())
