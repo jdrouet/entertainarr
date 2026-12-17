@@ -195,18 +195,24 @@ impl MovieStatus {
 
 /// Searches for, subscribes to and refreshes Movies.
 #[derive(Debug)]
-pub struct Movies<M, S, I, C> {
+pub struct Movies<M, S, I, C, P> {
     metadata: M,
     store: S,
     downloads: Arc<MovieDownloads<S, I, C>>,
+    #[expect(
+        dead_code,
+        reason = "awaited between the searches a Person Subscription starts"
+    )]
+    pause: P,
 }
 
-impl<M: Metadata, S: MovieStore, I: Indexer, C: TorrentClient> Movies<M, S, I, C> {
-    pub fn new(metadata: M, store: S, downloads: Arc<MovieDownloads<S, I, C>>) -> Self {
+impl<M: Metadata, S: MovieStore, I: Indexer, C: TorrentClient, P: Pause> Movies<M, S, I, C, P> {
+    pub fn new(metadata: M, store: S, downloads: Arc<MovieDownloads<S, I, C>>, pause: P) -> Self {
         Self {
             metadata,
             store,
             downloads,
+            pause,
         }
     }
 
@@ -232,7 +238,7 @@ impl<M: Metadata, S: MovieStore, I: Indexer, C: TorrentClient> Movies<M, S, I, C
         &self,
         id: TmdbId,
     ) -> Result<
-        Subscribed<impl Future<Output = Result<(), Error>> + Send + 'static + use<M, S, I, C>>,
+        Subscribed<impl Future<Output = Result<(), Error>> + Send + 'static + use<M, S, I, C, P>>,
         Error,
     > {
         let movie = self.metadata.movie(id).await?.ok_or(Error::UnknownMovie)?;
@@ -635,6 +641,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::downloads::NoPause;
     use crate::{DownloadedFile, Show, ShowSummary, block_on};
 
     const MAY_31: i64 = 1_717_156_800;
@@ -869,13 +876,14 @@ mod tests {
         }
     }
 
-    type TestMovies = Movies<FakeMovieMetadata, FakeMovieStore, FakeIndexer, FakeClient>;
+    type TestMovies = Movies<FakeMovieMetadata, FakeMovieStore, FakeIndexer, FakeClient, NoPause>;
 
     fn movies_on(metadata: &FakeMovieMetadata, rig: &Rig) -> TestMovies {
         Movies::new(
             metadata.clone(),
             rig.store.clone(),
             Arc::clone(&rig.downloads),
+            NoPause,
         )
     }
 
