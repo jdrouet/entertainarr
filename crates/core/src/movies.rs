@@ -59,8 +59,7 @@ pub trait MovieStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be read.
     fn list_movies(&self) -> impl Future<Output = Result<Vec<Movie>, Error>> + Send;
-    /// Each Movie's last search, in no set order; never-searched Movies are absent. The import
-    /// error is always `None`.
+    /// Each Movie's last search, in no set order; never-searched Movies are absent.
     ///
     /// # Errors
     /// Returns an error if the store cannot be read or holds an unreadable row.
@@ -79,6 +78,7 @@ pub trait MovieStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Atomically claims the Movie under `hash`; `true` only for the one caller that finds it
     /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Movie.
+    /// A won claim starts without an import error.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -89,7 +89,8 @@ pub trait MovieStore: Send + Sync + 'static {
         at: i64,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Gives up a claim after a failed add: if the Movie is claimed under `hash`, clears it and
-    /// records a `Failed` search at `at`. Any other claim is left as it was.
+    /// records a `Failed` search at `at` and clears its import error. Any other claim is left as
+    /// it was, and so is a Movie already in the Library.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -98,6 +99,32 @@ pub trait MovieStore: Send + Sync + 'static {
         id: TmdbId,
         hash: &InfoHash,
         at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Ids of the Movies in the Library, in no set order.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn library_movies(&self) -> impl Future<Output = Result<Vec<TmdbId>, Error>> + Send;
+    /// Puts the Movie in the Library and clears its import error, only if it is claimed under
+    /// `hash` and not in the Library yet; `true` only then. Otherwise `false`, nothing changed.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn mark_movie_imported(
+        &self,
+        id: TmdbId,
+        hash: &InfoHash,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Stores `error` on the Movie only if it is claimed under `hash` and not in the Library.
+    /// Any other Movie is left as it was, with `Ok`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn record_movie_import_failure(
+        &self,
+        id: TmdbId,
+        hash: &InfoHash,
+        error: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
@@ -650,6 +677,20 @@ mod tests {
             if sent(&searches, id) == Some(hash) {
                 set(&mut searches, id, outcome(at, SearchOutcome::Failed));
             }
+            Ok(())
+        }
+        async fn library_movies(&self) -> Result<Vec<TmdbId>, Error> {
+            Ok(Vec::new())
+        }
+        async fn mark_movie_imported(&self, _: TmdbId, _: &InfoHash) -> Result<bool, Error> {
+            Ok(false)
+        }
+        async fn record_movie_import_failure(
+            &self,
+            _: TmdbId,
+            _: &InfoHash,
+            _: &str,
+        ) -> Result<(), Error> {
             Ok(())
         }
     }
