@@ -13,15 +13,16 @@ use std::task::Poll;
 
 use crate::{
     AddError, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer,
-    InfoHash, Job, LastSearch, Library, LibraryPath, Release, ScheduleStore, SearchOutcome,
-    SeasonNumber, Show, ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource,
-    UserId, WatchedStore,
+    InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery, Release, ScheduleStore,
+    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient,
+    TorrentSource, UserId, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
 type Searches = Arc<Mutex<BTreeMap<(u32, SeasonNumber, EpisodeNumber), LastSearch>>>;
 type Results = Arc<Mutex<BTreeMap<(u16, u16), Vec<Release>>>>;
 type Files = Arc<Mutex<Vec<(InfoHash, Vec<DownloadedFile>)>>>;
+type MovieQueries = Arc<Mutex<Vec<(TmdbId, String, u16)>>>;
 type Queries = Arc<Mutex<Vec<(TmdbId, String, SeasonNumber, EpisodeNumber)>>>;
 /// Names the store writes and client calls in the order they happen.
 pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
@@ -264,6 +265,8 @@ impl ShowStore for FakeStore {
 pub(crate) struct FakeIndexer {
     pub(crate) results: Results,
     pub(crate) queries: Queries,
+    pub(crate) movie_results: Arc<Mutex<Vec<Release>>>,
+    pub(crate) movie_queries: MovieQueries,
     pub(crate) fetched: Arc<Mutex<Vec<String>>>,
     pub(crate) fail_search: bool,
     pub(crate) fail_torrent: bool,
@@ -285,6 +288,17 @@ impl Indexer for FakeIndexer {
             .get(&(query.season.get(), query.number.get()))
             .cloned()
             .unwrap_or_default())
+    }
+    async fn search_movie(&self, query: &MovieQuery<'_>) -> Result<Vec<Release>, Error> {
+        self.movie_queries.lock().expect("lock").push((
+            query.movie,
+            query.title.to_owned(),
+            query.year,
+        ));
+        if self.fail_search {
+            return Err(Error::Indexer);
+        }
+        Ok(self.movie_results.lock().expect("lock").clone())
     }
     async fn torrent(&self, link: &DownloadLink) -> Result<Torrent, Error> {
         self.fetched

@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::Error;
 use crate::imports::DownloadedFile;
+use crate::movies::Movie;
 use crate::shows::{EpisodeNumber, SeasonNumber, ShowSummary, TmdbId};
 
 /// A video resolution such as 1080p, stored as its height.
@@ -122,6 +123,35 @@ impl ShowName {
     }
 }
 
+/// A Movie's title as releases spell it, followed by its release year.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovieName {
+    name: Vec<String>,
+    year: String,
+}
+
+impl MovieName {
+    /// `None` without a release year or a matchable title, which would let any release match.
+    #[must_use]
+    pub fn new(movie: &Movie) -> Option<Self> {
+        let name = normalise(&movie.summary.title);
+        if name.is_empty() {
+            return None;
+        }
+        Some(Self {
+            name,
+            year: format!("{:04}", movie.year()?),
+        })
+    }
+
+    /// The release title starts with the name, immediately followed by the year.
+    fn matches(&self, title: &str) -> bool {
+        let tokens = normalise(title);
+        let n = self.name.len();
+        tokens.get(..n) == Some(&self.name[..]) && tokens.get(n) == Some(&self.year)
+    }
+}
+
 /// A torrent's info hash: 40 hex digits, stored lowercase.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfoHash(String);
@@ -205,6 +235,14 @@ pub struct EpisodeQuery<'a> {
     pub number: EpisodeNumber,
 }
 
+/// The Movie to look for; the indexer adapter builds its own query strings from it.
+#[derive(Debug, Clone, Copy)]
+pub struct MovieQuery<'a> {
+    pub movie: TmdbId,
+    pub title: &'a str,
+    pub year: u16,
+}
+
 /// Which Release to download: sizes up to `max_size` bytes, preferred resolution, then fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseRules {
@@ -235,12 +273,31 @@ impl ReleaseRules {
         number: EpisodeNumber,
         releases: &'a [Release],
     ) -> Option<&'a Release> {
+        self.best(releases, |title| {
+            show.matches(title) && matches_episode(title, season, number)
+        })
+    }
+
+    /// Like [`Self::choose`], for a Movie: the title carries the name, then the year.
+    #[must_use]
+    pub fn choose_movie<'a>(
+        &self,
+        movie: &MovieName,
+        releases: &'a [Release],
+    ) -> Option<&'a Release> {
+        self.best(releases, |title| movie.matches(title))
+    }
+
+    fn best<'a>(
+        &self,
+        releases: &'a [Release],
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<&'a Release> {
         let best_at = |wanted: Resolution| {
             releases
                 .iter()
                 .filter(|r| r.size <= self.max_size)
-                .filter(|r| show.matches(&r.title))
-                .filter(|r| matches_episode(&r.title, season, number))
+                .filter(|r| matches(&r.title))
                 .filter(|r| Resolution::in_title(&r.title) == Some(wanted))
                 .reduce(|best, r| if r.seeders > best.seeders { r } else { best })
         };
@@ -266,6 +323,12 @@ pub trait Indexer: Send + Sync + 'static {
     fn search(
         &self,
         query: &EpisodeQuery<'_>,
+    ) -> impl Future<Output = Result<Vec<Release>, Error>> + Send;
+    /// # Errors
+    /// Returns [`Error::Indexer`] if the indexer cannot be searched.
+    fn search_movie(
+        &self,
+        query: &MovieQuery<'_>,
     ) -> impl Future<Output = Result<Vec<Release>, Error>> + Send;
     /// # Errors
     /// Returns [`Error::Indexer`] if the torrent cannot be fetched or its hash read.
@@ -333,6 +396,131 @@ mod tests {
         rules
             .choose(show, SeasonNumber::new(1), EpisodeNumber::new(2), releases)
             .map(|r| r.title.as_str())
+    }
+
+    fn movie(title: &str, release: Option<&str>, physical: Option<&str>) -> Movie {
+        let date = |d: &str| crate::AirDate::parse(d).expect("date");
+        Movie {
+            summary: crate::MovieSummary {
+                id: TmdbId::new(1).expect("id"),
+                title: title.to_owned(),
+                release_date: release.map(date),
+                poster_url: None,
+            },
+            digital_release: None,
+            physical_release: physical.map(date),
+        }
+    }
+
+    fn pick_movie<'a>(
+        title: &str,
+        year: &str,
+        rules: &ReleaseRules,
+        releases: &'a [Release],
+    ) -> Option<&'a str> {
+        let name = MovieName::new(&movie(title, Some(year), None)).expect("year");
+        rules
+            .choose_movie(&name, releases)
+            .map(|r| r.title.as_str())
+    }
+
+    #[test]
+    fn movie_release_must_carry_the_title_then_the_year() {
+        let rs = [
+            release("Dune.1984.1080p", 1, 9),
+            release("Dune.Part.Two.2024.1080p", 1, 9),
+            release("Dune.1080p", 1, 9),
+            release("Dune.2021.1080p", 1, 1),
+        ];
+        let rules = ReleaseRules::default();
+        assert_eq!(
+            pick_movie("Dune", "2021-10-22", &rules, &rs),
+            Some("Dune.2021.1080p")
+        );
+        assert_eq!(pick_movie("Dune", "2021-10-22", &rules, &rs[..3]), None);
+    }
+
+    #[test]
+    fn movie_year_may_be_parenthesised() {
+        let rs = [release("Dune (2021) [1080p]", 1, 1)];
+        assert_eq!(
+            pick_movie("Dune", "2021-10-22", &ReleaseRules::default(), &rs),
+            Some("Dune (2021) [1080p]")
+        );
+    }
+
+    #[test]
+    fn movie_rules_match_episode_rules() {
+        fn pick(rs: &[Release]) -> Option<&str> {
+            let rules = ReleaseRules {
+                max_size: 100,
+                ..ReleaseRules::default()
+            };
+            pick_movie("Dune", "2021-10-22", &rules, rs)
+        }
+        let hd = release("Dune.2021.1080p.A", 1, 5);
+        let sd = release("Dune.2021.720p", 1, 500);
+        assert_eq!(pick(&[sd.clone(), hd]), Some("Dune.2021.1080p.A"));
+        assert_eq!(pick(&[sd]), Some("Dune.2021.720p"));
+        assert_eq!(pick(&[release("Dune.2021.1080p", 101, 50)]), None);
+        assert_eq!(
+            pick(&[release("Dune.2021.1080p", 100, 1)]),
+            Some("Dune.2021.1080p")
+        );
+        let ties = [
+            release("Dune.2021.1080p.A", 1, 7),
+            release("Dune.2021.1080p.B", 1, 9),
+            release("Dune.2021.1080p.C", 1, 9),
+        ];
+        assert_eq!(pick(&ties), Some("Dune.2021.1080p.B"));
+    }
+
+    #[test]
+    fn movie_name_needs_a_year() {
+        assert_eq!(MovieName::new(&movie("Dune", None, None)), None);
+        assert_eq!(MovieName::new(&movie("…", Some("2021-10-22"), None)), None);
+        let physical = MovieName::new(&movie("Dune", None, Some("2021-11-02"))).expect("year");
+        let rs = [
+            release("Dune.2022.1080p", 1, 9),
+            release("Dune.2021.1080p", 1, 1),
+        ];
+        let chosen = ReleaseRules::default().choose_movie(&physical, &rs);
+        assert_eq!(chosen.map(|r| r.title.as_str()), Some("Dune.2021.1080p"));
+    }
+
+    #[test]
+    fn movie_name_must_be_followed_by_the_year() {
+        let rs = [
+            release("It.Comes.At.Night.2017.1080p", 1, 9),
+            release("Mother.2017.1080p", 1, 9),
+            release("It.2017.1080p", 1, 1),
+        ];
+        let rules = ReleaseRules::default();
+        assert_eq!(
+            pick_movie("It", "2017-09-06", &rules, &rs),
+            Some("It.2017.1080p")
+        );
+        assert_eq!(pick_movie("It", "2017-09-06", &rules, &rs[..2]), None);
+    }
+
+    #[test]
+    fn numeric_titles_keep_their_year() {
+        let rules = ReleaseRules::default();
+        for (title, year, release_title) in [
+            ("1917", "2019-12-10", "1917.2019.1080p"),
+            (
+                "Blade Runner 2049",
+                "2017-10-04",
+                "Blade.Runner.2049.2017.720p",
+            ),
+        ] {
+            let rs = [release(release_title, 1, 1)];
+            assert_eq!(
+                pick_movie(title, year, &rules, &rs),
+                Some(release_title),
+                "{title}"
+            );
+        }
     }
 
     #[test]
