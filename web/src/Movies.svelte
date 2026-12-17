@@ -2,6 +2,7 @@
   import { tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { call, isMovie, isMovieRow, movieLabel, note, type Movie, type MovieRow } from './api'
+  import { isPerson, type Person } from './api'
 
   const failed = 'Something went wrong. Try again.'
   const tmdbDown = 'TMDB is not responding. Try again later.'
@@ -53,6 +54,65 @@
       searching = false
       results = null
       searchError = failed
+    }
+  }
+
+  let personQuery = $state('')
+  let personSearched = $state('')
+  let people = $state<Person[] | null>(null)
+  let searchingPeople = $state(false)
+  let personError = $state('')
+  let personSearches = 0
+
+  async function searchPeople(event: SubmitEvent) {
+    event.preventDefault()
+    const n = ++personSearches
+    const submitted = personQuery
+    searchingPeople = true
+    personError = ''
+    try {
+      const res = await call('GET', `/api/people?query=${encodeURIComponent(submitted)}`)
+      const body: unknown = res.ok ? await res.json() : null
+      if (n !== personSearches) return
+      searchingPeople = false
+      if (Array.isArray(body) && body.every(isPerson)) {
+        people = body
+        personSearched = submitted
+      } else {
+        people = null
+        if (res.status === 400) personError = 'Enter a person name.'
+        else if (res.status === 502) personError = tmdbDown
+        else if (res.status !== 401) personError = failed
+      }
+    } catch {
+      if (n !== personSearches) return
+      searchingPeople = false
+      people = null
+      personError = failed
+    }
+  }
+
+  async function subscribePerson(person: Person, button: HTMLButtonElement) {
+    status = `Subscribing to ${person.name}…`
+    actionError = ''
+    subscribing = true
+    try {
+      const res = await call('POST', '/api/person-subscriptions', { tmdb_id: person.tmdb_id })
+      status = ''
+      if (res.status === 201) {
+        status = `Subscribed to ${person.name}. Their Movies are listed below.`
+        void load()
+      } else if (res.status === 200) status = `${person.name} is already subscribed.`
+      else if (res.status === 404) actionError = 'TMDB no longer knows this Person.'
+      else if (res.status === 502) actionError = tmdbDown
+      else if (res.status !== 401) actionError = failed
+    } catch {
+      status = ''
+      actionError = failed
+    } finally {
+      subscribing = false
+      await tick()
+      button.focus()
     }
   }
 
@@ -120,8 +180,8 @@
 
 <h1>Movies</h1>
 <a href="/">Back to home</a>
-<h2>Find a Movie</h2>
-<form role="search" onsubmit={search}>
+<h2 id="find-movie">Find a Movie</h2>
+<form role="search" aria-labelledby="find-movie" onsubmit={search}>
   <label>
     Movie name
     <input name="query" type="search" autocomplete="off" required bind:value={query} />
@@ -153,6 +213,37 @@
   </ul>
 {/if}
 <p role="status">{status}</p>
+<h2 id="find-person">Find a Person</h2>
+<form role="search" aria-labelledby="find-person" onsubmit={searchPeople}>
+  <label>
+    Person name
+    <input name="person" type="search" autocomplete="off" required bind:value={personQuery} />
+  </label>
+  <button type="submit">Search People</button>
+</form>
+{#if personError}
+  <p role="alert">{personError}</p>
+{:else if searchingPeople}
+  <p>Searching…</p>
+{:else if people !== null && people.length === 0}
+  <p>No People match "{personSearched}".</p>
+{:else if people !== null}
+  <ul>
+    {#each people as p (p.tmdb_id)}
+      <li>
+        {p.name}{p.known_for.length > 0 ? ` · Known for ${p.known_for.join(', ')}` : ''}
+        <button
+          type="button"
+          disabled={subscribing}
+          aria-label="Subscribe to {p.name}"
+          onclick={(e) => subscribePerson(p, e.currentTarget)}
+        >
+          Subscribe
+        </button>
+      </li>
+    {/each}
+  </ul>
+{/if}
 <h2 id="subscribed-movies">Subscribed Movies</h2>
 {#if listError || actionError || refreshFailed}
   <p role="alert">

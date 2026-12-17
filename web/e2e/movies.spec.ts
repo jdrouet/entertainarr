@@ -163,6 +163,26 @@ test('a User subscribes to a searched Movie once', async ({ page }, testInfo) =>
   await expect(items).toContainText('Released')
 })
 
+test('a User subscribes to a Person and gets their Movies', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Movie Subscriptions are household-wide')
+  await openMovies(page, testInfo)
+  await page.getByLabel('Person name').fill('stub')
+  await page.getByRole('button', { name: 'Search People', exact: true }).click()
+  await expect(page.getByRole('listitem').filter({ hasText: 'Stub Director' })).toContainText(
+    'Stub Director · Known for Stub Movie',
+  )
+  const posted = page.waitForResponse(
+    (r) => r.request().method() === 'POST' && r.url().endsWith('/api/person-subscriptions'),
+  )
+  await subscribeButton(page, 'Stub Director').click()
+  expect((await posted).status()).toBe(201)
+
+  const items = subscribed(page).getByRole('listitem')
+  await expect(items).toHaveCount(2)
+  await expect(items.filter({ hasText: 'Stub Credit (2021)' })).toHaveCount(1)
+  await expect(items.filter({ hasText: 'Stub Movie (2021)' })).toHaveCount(1)
+})
+
 test('each subscribed Movie says Released or Not released', async ({ page }, testInfo) => {
   await fakeMovies(page, {
     list: [row(movie(101, 'Out', 2020)), row(movie(102, 'Soon', 2099), false)],
