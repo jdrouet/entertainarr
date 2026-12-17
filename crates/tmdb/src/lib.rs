@@ -115,9 +115,28 @@ fn earliest(countries: &[CountryReleases], kind: u8) -> Option<AirDate> {
         .min()
 }
 
-/// Every Movie the Person acted in or directed, each once, ascending; id 0 skipped.
+/// Whether a cast entry is a role, not the Person as themselves or in archive footage.
+/// TMDB has no flag for it, so this reads the free-text `character`.
+fn plays_a_role(character: &str) -> bool {
+    let lower = character.to_lowercase();
+    if lower.contains("archive footage") {
+        return false;
+    }
+    !lower.split('/').any(|role| {
+        let role = role.split(" - ").next().unwrap_or_default();
+        let role = role.split('(').next().unwrap_or_default().trim();
+        matches!(role, "self" | "himself" | "herself")
+    })
+}
+
+/// Every Movie the Person acted in as a role or directed, each once, ascending; id 0 skipped.
+/// Appearances as themselves or in archive footage are left out.
 fn credited_movies(credits: &MovieCredits) -> Vec<TmdbId> {
-    let acted = credits.cast.iter().map(|c| c.id);
+    let acted = credits
+        .cast
+        .iter()
+        .filter(|c| plays_a_role(c.character.as_deref().unwrap_or_default()))
+        .map(|c| c.id);
     let directed = credits
         .crew
         .iter()
@@ -332,6 +351,7 @@ struct MovieCredits {
 #[derive(Deserialize)]
 struct CastCredit {
     id: u32,
+    character: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1001,6 +1021,73 @@ mod tests {
             }
         );
         stub.finish().await;
+    }
+
+    async fn credited_ids(body: &'static str) -> Vec<TmdbId> {
+        let stub = stub(vec![("/3/person/21", 200, body)]).await;
+        let person = within(stub.tmdb().person(id(21)))
+            .await
+            .expect("person")
+            .expect("some");
+        stub.finish().await;
+        person.movies
+    }
+
+    #[tokio::test]
+    async fn person_credits_leave_out_self_and_archive_footage_appearances() {
+        let movies = credited_ids(
+            r#"{"name":"X","profile_path":null,"movie_credits":{"cast":[
+                {"id":101,"character":"Self"},
+                {"id":102,"character":"Himself"},
+                {"id":103,"character":"Herself"},
+                {"id":104,"character":"himself"},
+                {"id":105,"character":"Self (archive footage)"},
+                {"id":106,"character":"Marty McFly (archive footage)"},
+                {"id":107,"character":"Self - Guest"},
+                {"id":108,"character":"Narrator / Himself"},
+                {"id":109,"character":"Herself (voice)"},
+                {"id":199,"character":"Marty McFly"}],"crew":[]}}"#,
+        )
+        .await;
+        assert_eq!(movies, [id(199)]);
+    }
+
+    #[tokio::test]
+    async fn person_credits_keep_roles_that_only_look_like_self() {
+        let movies = credited_ids(
+            r#"{"name":"X","profile_path":null,"movie_credits":{"cast":[
+                {"id":110,"character":"Selfie"},
+                {"id":111,"character":"Self-Made Man"},
+                {"id":112,"character":"Hero Boy / Father"},
+                {"id":113,"character":""},
+                {"id":114},
+                {"id":115,"character":"Archive Keeper"},
+                {"id":116,"character":null}],"crew":[]}}"#,
+        )
+        .await;
+        assert_eq!(
+            movies,
+            [
+                id(110),
+                id(111),
+                id(112),
+                id(113),
+                id(114),
+                id(115),
+                id(116)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn person_credits_keep_a_directed_movie_whose_cast_entry_is_left_out() {
+        let movies = credited_ids(
+            r#"{"name":"X","profile_path":null,"movie_credits":{
+                "cast":[{"id":120,"character":"Self (archive footage)"}],
+                "crew":[{"id":120,"job":"Director"}]}}"#,
+        )
+        .await;
+        assert_eq!(movies, [id(120)]);
     }
 
     #[tokio::test]
