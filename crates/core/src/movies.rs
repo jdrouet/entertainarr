@@ -1,6 +1,6 @@
 //! Movies and the digital and physical release dates that decide when they are out.
 
-use crate::{AirDate, Error, Metadata, TmdbId};
+use crate::{AirDate, Error, InfoHash, LastSearch, Metadata, TmdbId};
 
 /// What a search lists and a subscription shows for a Movie.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +52,46 @@ pub trait MovieStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be read.
     fn list_movies(&self) -> impl Future<Output = Result<Vec<Movie>, Error>> + Send;
+    /// Each Movie's last search, in no set order; never-searched Movies are absent. The import
+    /// error is always `None`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn movie_searches(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(TmdbId, LastSearch)>, Error>> + Send;
+    /// Records a `NotFound` or `Failed` search. A claimed Movie and an unknown one are left
+    /// as they were, with `Ok`.
+    ///
+    /// # Errors
+    /// `Store` for a `Sent` outcome, because only a claim sets a hash, or if the store fails.
+    fn record_movie_search(
+        &self,
+        id: TmdbId,
+        search: &LastSearch,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Atomically claims the Movie under `hash`; `true` only for the one caller that finds it
+    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Movie.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn claim_movie_download(
+        &self,
+        id: TmdbId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Gives up a claim after a failed add: if the Movie is claimed under `hash`, clears it and
+    /// records a `Failed` search at `at`. Any other claim is left as it was.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn release_movie_download(
+        &self,
+        id: TmdbId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Whether a Movie is out: a digital or physical release date has passed.
@@ -253,6 +293,28 @@ mod tests {
                 return Err(Error::Store);
             }
             Ok(self.rows.lock().expect("lock").clone())
+        }
+        async fn movie_searches(&self) -> Result<Vec<(TmdbId, LastSearch)>, Error> {
+            Ok(Vec::new())
+        }
+        async fn record_movie_search(&self, _: TmdbId, _: &LastSearch) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn claim_movie_download(
+            &self,
+            _: TmdbId,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<bool, Error> {
+            Ok(false)
+        }
+        async fn release_movie_download(
+            &self,
+            _: TmdbId,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<(), Error> {
+            Ok(())
         }
     }
 

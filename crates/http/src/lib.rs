@@ -988,6 +988,28 @@ mod tests {
             });
             Ok(rows)
         }
+        async fn movie_searches(&self) -> Result<Vec<(TmdbId, LastSearch)>, Error> {
+            Ok(Vec::new())
+        }
+        async fn record_movie_search(&self, _: TmdbId, _: &LastSearch) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn claim_movie_download(
+            &self,
+            _: TmdbId,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<bool, Error> {
+            Ok(false)
+        }
+        async fn release_movie_download(
+            &self,
+            _: TmdbId,
+            _: &InfoHash,
+            _: i64,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     struct FakeMetadata {
