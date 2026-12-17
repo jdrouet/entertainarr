@@ -403,6 +403,33 @@ expect_marks "bob after unmarking the season" "$bob_cookie" "$none"
 write PUT episodes/1/1/watched "$cookie" "Admin marks S1E1" 403
 stop
 
+# Movie subscriptions are shared: what bob subscribes to, carol lists. The list year falls back to the
+# earlier digital or physical date when TMDB has no primary one.
+start
+poster='"poster_url":"https://image.tmdb.org/t/p/w342/movie.jpg"'
+s=$(req GET "/api/movies?query=stub" -H "cookie: $bob_cookie") || fail "movie search request"
+expect_status 200 "$s" "movie search"
+[ "$(cat "$dir/b")" = "[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":null,\"poster_url\":null}]" ] || fail "movie search: unexpected body: $(cat "$dir/b")"
+s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":11}') || fail "movie subscribe request"
+expect_status 201 "$s" "movie subscribe"
+s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":11}') || fail "second movie subscribe request"
+expect_status 200 "$s" "second movie subscribe"
+s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":12}') || fail "undated movie subscribe request"
+expect_status 201 "$s" "subscribe to a Movie without a primary date"
+s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":99}') || fail "unknown movie subscribe request"
+expect_status 404 "$s" "subscribe to an unknown Movie"
+[ "$(cat "$dir/b")" = '{"error":"unknown Movie"}' ] || fail "unknown Movie: unexpected body: $(cat "$dir/b")"
+movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false}]"
+s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list request"
+expect_status 200 "$s" "movie list"
+[ "$(cat "$dir/b")" = "$movies" ] || fail "movie list: unexpected body: $(cat "$dir/b")"
+stop
+start
+s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list after restart request"
+expect_status 200 "$s" "movie list after restart"
+[ "$(cat "$dir/b")" = "$movies" ] || fail "movie list after restart: unexpected body: $(cat "$dir/b")"
+stop
+
 # The refresh schedule runs on its own stubs and database. A first start waits a full day and an
 # overdue refresh runs at once, so the TMDB stub's request log shows when each pass happened.
 cp -r scripts/tmdb-fixtures "$dir/tmdb-schedule"
@@ -421,6 +448,13 @@ sed -e "s|^database = .*|database = \"$dir/schedule.sqlite\"|" \
 config="$dir/schedule.toml"
 show_requests() { grep -cF '"GET /3/tv/7 HTTP' "$dir/tmdb-schedule.log" || true; }
 search_requests() { grep -cF 'GET /api/v1/search' "$dir/schedule-download.log" || true; }
+movie_requests() { grep -cF '"GET /3/movie/13?' "$dir/tmdb-schedule.log" || true; }
+# Fails unless the schedule run's list says Movie 13 is "$2" (true or false).
+expect_movie_13() {
+  s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$1: movie list request"
+  expect_status 200 "$s" "$1: movie list"
+  grep -qF "\"tmdb_id\":13,\"title\":\"Stub Pending\",\"year\":null,\"poster_url\":null,\"released\":$2}" "$dir/b" || fail "$1: Movie 13 is not released:$2: $(cat "$dir/b")"
+}
 
 start
 s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "schedule sign-in request"
@@ -430,19 +464,27 @@ cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0
 s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "schedule subscribe request"
 expect_status 201 "$s" "schedule subscribe"
 wait_episodes "schedule subscribe"
+s=$(req POST /api/movie-subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":13}') || fail "schedule movie subscribe request"
+expect_status 201 "$s" "schedule movie subscribe"
+expect_movie_13 "schedule movie subscribe" false
 stop
 
 # A restart one day before the next refresh must not refresh at once.
 baseline=$(show_requests)
 searches=$(search_requests)
+movies_seen=$(movie_requests)
 start
 sleep 1
 [ "$(show_requests)" = "$baseline" ] || fail "a restart refreshed before the day was up"
+[ "$(movie_requests)" = "$movies_seen" ] || fail "a restart refreshed the Movies before the day was up"
+expect_movie_13 "restart before the day was up" false
 [ "$(search_requests)" = "$searches" ] || fail "a restart searched before the interval was up"
 stop
 
 # Backdating the row makes the refresh overdue: the next start runs it once, then waits a day.
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-100000 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" refresh || fail "the first start did not record the refresh schedule"
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-100000 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" movie_refresh || fail "the first start did not record the movie refresh schedule"
+sed -i 's|"release_dates":\[{"type":3|"release_dates":[{"type":4,"release_date":"2020-01-01T00:00:00.000Z"},{"type":3|' "$dir/tmdb-schedule/3_movie_13.json"
 sed -i 's|"name":"Future","air_date":"2099-01-01"|"name":"Future","air_date":"2020-05-08"|' "$dir/tmdb-schedule/3_tv_7_season_1.json"
 sed -i 's|"episodes":\[|"episodes":[{"season_number":2,"episode_number":2,"name":"Second","air_date":"2021-05-08"},|' "$dir/tmdb-schedule/3_tv_7_season_2.json"
 baseline=$(show_requests)
@@ -462,6 +504,14 @@ grep -qF "$future" <<<"$seen" && grep -qF "$second" <<<"$seen" || fail "the over
 sleep 1
 [ "$(show_requests)" = "$((baseline + 1))" ] || fail "the overdue refresh did not run exactly once"
 [ "$(search_requests)" = "$searches" ] || fail "the refresh pass searched"
+released=
+for _ in $(seq 50); do
+  s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "movie refresh: list request"
+  expect_status 200 "$s" "movie refresh: list"
+  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true}' "$dir/b"; then released=1; break; fi
+  sleep 0.1
+done
+[ -n "$released" ] || fail "movie refresh did not run: $(cat "$dir/b")"
 stop
 
 # A search 61 s old is overdue under a 60 s interval, so it runs once at start, without pausing, and skips the Sent S01E01. The refresh

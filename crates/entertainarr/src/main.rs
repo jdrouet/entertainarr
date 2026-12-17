@@ -148,6 +148,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     ));
+    tokio::spawn(scheduled(
+        Arc::clone(&schedule),
+        Job::MovieRefresh,
+        Duration::from_secs(REFRESH_INTERVAL_SECS),
+        {
+            let movies = Arc::clone(&movies);
+            move || {
+                let movies = Arc::clone(&movies);
+                async move { movies.refresh().await }
+            }
+        },
+    ));
     tokio::spawn(scheduled(schedule, Job::Search, config.search_interval, {
         let downloads = Arc::clone(&downloads);
         let spacing = Spacing(config.search_spacing);
