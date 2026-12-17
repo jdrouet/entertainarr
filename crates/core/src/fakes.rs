@@ -7,14 +7,15 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
     AddError, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer,
-    InfoHash, LastSearch, Library, LibraryPath, Release, SearchOutcome, SeasonNumber, Show,
-    ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource, UserId, WatchedStore,
+    InfoHash, Job, LastSearch, Library, LibraryPath, Release, ScheduleStore, SearchOutcome,
+    SeasonNumber, Show, ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource,
+    UserId, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -454,6 +455,31 @@ impl WatchedStore for FakeWatched {
         for (season, number) in episodes {
             marks.remove(&(user.get(), show.get(), *season, *number));
         }
+        Ok(())
+    }
+}
+
+/// Last runs keyed by [`Job::as_str`]. The flags are shared by clones, so a test can flip them
+/// after a `Schedule` owns the store.
+#[derive(Clone, Default)]
+pub(crate) struct FakeScheduleStore {
+    pub(crate) rows: Arc<Mutex<BTreeMap<&'static str, i64>>>,
+    pub(crate) fail_reads: Arc<AtomicBool>,
+    pub(crate) fail_writes: Arc<AtomicBool>,
+}
+
+impl ScheduleStore for FakeScheduleStore {
+    async fn last_run(&self, job: Job) -> Result<Option<i64>, Error> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(Error::Store);
+        }
+        Ok(self.rows.lock().expect("lock").get(job.as_str()).copied())
+    }
+    async fn set_last_run(&self, job: Job, at: i64) -> Result<(), Error> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(Error::Store);
+        }
+        self.rows.lock().expect("lock").insert(job.as_str(), at);
         Ok(())
     }
 }

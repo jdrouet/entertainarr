@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session, user, Show and Watched ports.
+//! SQLite adapter for the core session, user, Show, Watched and schedule ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash, LastSearch,
-    PasswordHash, SearchOutcome, SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary,
-    TmdbId, User, UserId, UserStore, Username, WatchedStore,
+    AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch,
+    PasswordHash, ScheduleStore, SearchOutcome, SeasonNumber, Session, SessionStore, Show,
+    ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -526,6 +526,30 @@ impl WatchedStore for Sqlite {
     }
 }
 
+impl ScheduleStore for Sqlite {
+    async fn last_run(&self, job: Job) -> Result<Option<i64>, CoreError> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT last_run FROM schedule WHERE job = ?1")
+            .bind(job.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(store_err)?;
+        Ok(row.map(|(at,)| at))
+    }
+
+    async fn set_last_run(&self, job: Job, at: i64) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO schedule (job, last_run) VALUES (?1, ?2) \
+             ON CONFLICT(job) DO UPDATE SET last_run = excluded.last_run",
+        )
+        .bind(job.as_str())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
+}
+
 /// `shows` columns: id, title, first air date, poster, origin country.
 type ShowRow = (i64, String, Option<String>, Option<String>, Option<String>);
 
@@ -617,8 +641,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 6);
-        assert_eq!(succeeded, 6);
+        assert_eq!(applied, 7);
+        assert_eq!(succeeded, 7);
     }
 
     #[tokio::test]
@@ -1836,6 +1860,33 @@ mod tests {
         for show in [1, 2] {
             let read = store.watched(alice, tmdb(show)).await;
             assert!(matches!(read, Err(CoreError::Store)), "show {show}");
+        }
+    }
+
+    #[tokio::test]
+    async fn last_run_round_trips_per_job_and_survives_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        store.set_last_run(Job::Search, 10).await.expect("search");
+        store.set_last_run(Job::Refresh, 20).await.expect("refresh");
+        drop(store);
+        let store = open_in(&dir).await;
+        assert_eq!(store.last_run(Job::Search).await.expect("read"), Some(10));
+        assert_eq!(store.last_run(Job::Refresh).await.expect("read"), Some(20));
+        store
+            .set_last_run(Job::Search, 30)
+            .await
+            .expect("overwrite");
+        assert_eq!(store.last_run(Job::Search).await.expect("read"), Some(30));
+        assert_eq!(store.last_run(Job::Refresh).await.expect("read"), Some(20));
+    }
+
+    #[tokio::test]
+    async fn unknown_job_has_no_last_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        for job in [Job::Refresh, Job::Search] {
+            assert_eq!(store.last_run(job).await.expect("read"), None);
         }
     }
 }
