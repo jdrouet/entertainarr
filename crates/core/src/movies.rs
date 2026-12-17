@@ -1,6 +1,13 @@
 //! Movies and the digital and physical release dates that decide when they are out.
 
-use crate::{AirDate, Error, InfoHash, LastSearch, Metadata, TmdbId};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::downloads::{DownloadKey, record_failure, send_release};
+use crate::{
+    AirDate, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName, MovieQuery, ReleaseRules,
+    SearchOutcome, TmdbId, TorrentClient,
+};
 
 /// What a search lists and a subscription shows for a Movie.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +201,166 @@ impl<M: Metadata, S: MovieStore> Movies<M, S> {
     }
 }
 
+/// Finds and sends Releases for Wanted Movies.
+#[derive(Debug)]
+pub struct MovieDownloads<S, I, C> {
+    store: S,
+    indexer: I,
+    client: C,
+    rules: ReleaseRules,
+    now: fn() -> i64,
+    searching: Mutex<BTreeSet<TmdbId>>,
+}
+
+/// Clears a Movie's searching mark when dropped, even before its task is polled.
+struct Searching<S, I, C> {
+    downloads: Arc<MovieDownloads<S, I, C>>,
+    id: TmdbId,
+}
+
+impl<S, I, C> Drop for Searching<S, I, C> {
+    fn drop(&mut self) {
+        self.downloads
+            .searching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MovieKey(TmdbId);
+
+impl<S: MovieStore> DownloadKey<S> for MovieKey {
+    fn record(
+        self,
+        store: &S,
+        search: &LastSearch,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        store.record_movie_search(self.0, search)
+    }
+
+    fn claim(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        store.claim_movie_download(self.0, hash, at)
+    }
+
+    fn release(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        store.release_movie_download(self.0, hash, at)
+    }
+}
+
+impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
+    /// `now` supplies the unix time in seconds.
+    #[must_use]
+    pub fn new(store: S, indexer: I, client: C, rules: ReleaseRules, now: fn() -> i64) -> Self {
+        Self {
+            store,
+            indexer,
+            client,
+            rules,
+            now,
+            searching: Mutex::default(),
+        }
+    }
+
+    /// Marks the Movie as searching and returns the task that searches for it and sends the
+    /// chosen Release. The caller runs it, and the task ends with the store error that stopped
+    /// it, if any. `None` if the Movie is not released, has a sent Release, or is already
+    /// being searched.
+    ///
+    /// # Errors
+    /// `UnknownMovie` if not subscribed, `Clock` if the clock is out of range, or a store error.
+    pub async fn search(
+        self: &Arc<Self>,
+        id: TmdbId,
+    ) -> Result<
+        Option<impl Future<Output = Result<(), Error>> + Send + 'static + use<S, I, C>>,
+        Error,
+    > {
+        Ok(self.mark(id).await?.map(|(searching, movie)| async move {
+            searching.downloads.send(&movie).await.map(|_| ())
+        }))
+    }
+
+    async fn mark(
+        self: &Arc<Self>,
+        id: TmdbId,
+    ) -> Result<Option<(Searching<S, I, C>, Movie)>, Error> {
+        let movie = self
+            .store
+            .list_movies()
+            .await?
+            .into_iter()
+            .find(|m| m.summary.id == id)
+            .ok_or(Error::UnknownMovie)?;
+        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
+        let searches = self.store.movie_searches().await?;
+        let sent = searches
+            .iter()
+            .any(|(m, last)| *m == id && matches!(last.outcome, SearchOutcome::Sent(_)));
+        let status = MovieStatus::of(movie.digital_release, movie.physical_release, today);
+        if status != MovieStatus::Released || sent {
+            return Ok(None);
+        }
+        if !self
+            .searching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id)
+        {
+            return Ok(None);
+        }
+        let searching = Searching {
+            downloads: Arc::clone(self),
+            id,
+        };
+        Ok(Some((searching, movie)))
+    }
+
+    /// Returns whether the ports are still usable.
+    async fn send(&self, movie: &Movie) -> Result<bool, Error> {
+        let id = movie.summary.id;
+        let key = MovieKey(id);
+        let releases;
+        let release = match (MovieName::new(movie), movie.year()) {
+            (Some(name), Some(year)) => {
+                let query = MovieQuery {
+                    movie: id,
+                    title: &movie.summary.title,
+                    year,
+                };
+                let Ok(found) = self.indexer.search_movie(&query).await else {
+                    return record_failure(&self.store, self.now, key)
+                        .await
+                        .map(|()| false);
+                };
+                releases = found;
+                self.rules.choose_movie(&name, &releases)
+            }
+            _ => None,
+        };
+        send_release(
+            &self.store,
+            &self.indexer,
+            &self.client,
+            self.now,
+            key,
+            release,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -252,12 +419,51 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "independent failure switches of a fake"
+    )]
     struct FakeMovieStore {
         rows: Arc<Mutex<Vec<Movie>>>,
         fail_insert: bool,
         fail_list: bool,
         fail_update: bool,
         updated: Arc<Mutex<Vec<TmdbId>>>,
+        searches: Arc<Mutex<Vec<(TmdbId, LastSearch)>>>,
+        fail_searches: bool,
+        fail_writes: bool,
+    }
+
+    impl FakeMovieStore {
+        fn stored(&self, id: TmdbId) -> bool {
+            self.rows
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|m| m.summary.id == id)
+        }
+    }
+
+    type Searches = Vec<(TmdbId, LastSearch)>;
+
+    fn sent(searches: &Searches, id: TmdbId) -> Option<&InfoHash> {
+        searches.iter().find_map(|(m, last)| match &last.outcome {
+            SearchOutcome::Sent(hash) if *m == id => Some(hash),
+            _ => None,
+        })
+    }
+
+    fn set(searches: &mut Searches, id: TmdbId, search: LastSearch) {
+        searches.retain(|(m, _)| *m != id);
+        searches.push((id, search));
+    }
+
+    fn outcome(at: i64, outcome: SearchOutcome) -> LastSearch {
+        LastSearch {
+            at,
+            outcome,
+            import_error: None,
+        }
     }
 
     #[expect(
@@ -295,25 +501,53 @@ mod tests {
             Ok(self.rows.lock().expect("lock").clone())
         }
         async fn movie_searches(&self) -> Result<Vec<(TmdbId, LastSearch)>, Error> {
-            Ok(Vec::new())
+            if self.fail_searches {
+                return Err(Error::Store);
+            }
+            Ok(self.searches.lock().expect("lock").clone())
         }
-        async fn record_movie_search(&self, _: TmdbId, _: &LastSearch) -> Result<(), Error> {
+        async fn record_movie_search(&self, id: TmdbId, search: &LastSearch) -> Result<(), Error> {
+            if self.fail_writes || matches!(search.outcome, SearchOutcome::Sent(_)) {
+                return Err(Error::Store);
+            }
+            let stored = self.stored(id);
+            let mut searches = self.searches.lock().expect("lock");
+            if stored && sent(&searches, id).is_none() {
+                set(&mut searches, id, search.clone());
+            }
             Ok(())
         }
         async fn claim_movie_download(
             &self,
-            _: TmdbId,
-            _: &InfoHash,
-            _: i64,
+            id: TmdbId,
+            hash: &InfoHash,
+            at: i64,
         ) -> Result<bool, Error> {
-            Ok(false)
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let stored = self.stored(id);
+            let mut searches = self.searches.lock().expect("lock");
+            if !stored || sent(&searches, id).is_some() {
+                return Ok(false);
+            }
+            set(
+                &mut searches,
+                id,
+                outcome(at, SearchOutcome::Sent(hash.clone())),
+            );
+            Ok(true)
         }
         async fn release_movie_download(
             &self,
-            _: TmdbId,
-            _: &InfoHash,
-            _: i64,
+            id: TmdbId,
+            hash: &InfoHash,
+            at: i64,
         ) -> Result<(), Error> {
+            let mut searches = self.searches.lock().expect("lock");
+            if sent(&searches, id) == Some(hash) {
+                set(&mut searches, id, outcome(at, SearchOutcome::Failed));
+            }
             Ok(())
         }
     }
@@ -599,5 +833,288 @@ mod tests {
             out_of_range,
         );
         assert!(matches!(block_on(movies.list()), Err(Error::Clock)));
+    }
+
+    use crate::fakes::{FakeClient, FakeIndexer, hash};
+    use crate::{AddError, DownloadLink, Release};
+
+    struct Rig {
+        store: FakeMovieStore,
+        indexer: FakeIndexer,
+        client: FakeClient,
+        downloads: Arc<MovieDownloads<FakeMovieStore, FakeIndexer, FakeClient>>,
+    }
+
+    fn rig_with(movies: Vec<Movie>, store: FakeMovieStore, now: fn() -> i64) -> Rig {
+        rig_using(movies, store, FakeIndexer::default(), now)
+    }
+
+    fn rig_using(
+        movies: Vec<Movie>,
+        store: FakeMovieStore,
+        indexer: FakeIndexer,
+        now: fn() -> i64,
+    ) -> Rig {
+        store.rows.lock().expect("lock").extend(movies);
+        let client = FakeClient::default();
+        let downloads = Arc::new(MovieDownloads::new(
+            store.clone(),
+            indexer.clone(),
+            client.clone(),
+            ReleaseRules::default(),
+            now,
+        ));
+        Rig {
+            store,
+            indexer,
+            client,
+            downloads,
+        }
+    }
+
+    fn rig() -> Rig {
+        rig_with(vec![stub(1)], FakeMovieStore::default(), fixed)
+    }
+
+    fn stub(id: u32) -> Movie {
+        let mut m = movie_with_id(id, Some("2021-06-01"), None);
+        m.summary.title = "Stub Movie".to_owned();
+        m.summary.release_date = Some(date("2021-03-01"));
+        m
+    }
+
+    fn offer(title: &str, link: u32, size: u64, seeders: u32) -> Release {
+        Release {
+            title: title.to_owned(),
+            size,
+            seeders,
+            link: DownloadLink::new(link.to_string()),
+        }
+    }
+
+    fn offers(rig: &Rig, releases: Vec<Release>) {
+        *rig.indexer.movie_results.lock().expect("lock") = releases;
+    }
+
+    fn search(
+        rig: &Rig,
+        id: u32,
+    ) -> Result<Option<impl Future<Output = Result<(), Error>>>, Error> {
+        block_on(rig.downloads.search(tmdb(id)))
+    }
+
+    fn run(rig: &Rig, id: u32) -> bool {
+        let task = search(rig, id).expect("search");
+        task.is_some_and(|task| {
+            block_on(task).expect("run");
+            true
+        })
+    }
+
+    fn last(rig: &Rig, id: u32) -> Option<LastSearch> {
+        let searches = block_on(rig.store.movie_searches()).expect("searches");
+        searches
+            .into_iter()
+            .find_map(|(m, last)| (m == tmdb(id)).then_some(last))
+    }
+
+    fn added(rig: &Rig) -> Vec<InfoHash> {
+        let adds = rig.client.adds.lock().expect("lock");
+        adds.iter().map(|t| t.hash.clone()).collect()
+    }
+
+    fn queries(rig: &Rig) -> Vec<(TmdbId, String, u16)> {
+        rig.indexer.movie_queries.lock().expect("lock").clone()
+    }
+
+    fn at_june_1(kind: SearchOutcome) -> LastSearch {
+        outcome(JUNE_1, kind)
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn released_movie_search_sends_the_best_release() {
+        let rig = rig();
+        offers(
+            &rig,
+            vec![
+                offer("Stub.Movie.2021.720p", 1, GIB, 50),
+                offer("Stub.Movie.2021.1080p", 2, 3 * GIB, 99),
+                offer("Stub.Movie.2021.1080p", 3, GIB, 5),
+            ],
+        );
+        assert!(run(&rig, 1));
+        assert_eq!(added(&rig), [hash(3)]);
+        assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::Sent(hash(3)))));
+    }
+
+    #[test]
+    fn movie_search_queries_title_and_year() {
+        let mut decoy = stub(1);
+        decoy.summary.title = "Decoy".to_owned();
+        decoy.summary.release_date = Some(date("2019-01-01"));
+        let rig = rig_with(vec![decoy, stub(2)], FakeMovieStore::default(), fixed);
+        assert!(run(&rig, 2));
+        assert_eq!(queries(&rig), [(tmdb(2), "Stub Movie".to_owned(), 2021)]);
+    }
+
+    #[test]
+    fn movie_without_tmdb_year_matches_its_digital_year() {
+        let mut m = movie_with_id(1, Some("2024-02-01"), Some("2025-01-01"));
+        m.summary.title = "Stub Movie".to_owned();
+        let rig = rig_with(vec![m], FakeMovieStore::default(), fixed);
+        offers(
+            &rig,
+            vec![
+                offer("Stub.Movie.2025.1080p", 1, GIB, 90),
+                offer("Stub.Movie.2024.1080p", 2, GIB, 5),
+            ],
+        );
+        assert!(run(&rig, 1));
+        assert_eq!(queries(&rig)[0].2, 2024);
+        assert_eq!(added(&rig), [hash(2)]);
+    }
+
+    #[test]
+    fn unreleased_movie_search_starts_nothing() {
+        let mut m = stub(1);
+        m.digital_release = Some(date("2099-01-01"));
+        let rig = rig_with(vec![m], FakeMovieStore::default(), fixed);
+        assert!(!run(&rig, 1));
+        assert_eq!(queries(&rig), Vec::new());
+    }
+
+    #[test]
+    fn sent_movie_search_starts_nothing() {
+        let rig = rig_with(vec![stub(1), stub(2)], FakeMovieStore::default(), fixed);
+        offers(&rig, vec![offer("Stub.Movie.2021.1080p", 1, GIB, 5)]);
+        assert!(run(&rig, 1));
+        assert!(!run(&rig, 1));
+        assert!(run(&rig, 2));
+    }
+
+    #[test]
+    fn no_matching_release_records_not_found() {
+        let rig = rig();
+        assert!(run(&rig, 1));
+        assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::NotFound)));
+    }
+
+    #[test]
+    fn indexer_failure_records_failed() {
+        let indexer = FakeIndexer {
+            fail_search: true,
+            ..FakeIndexer::default()
+        };
+        let rig = rig_using(vec![stub(1)], FakeMovieStore::default(), indexer, fixed);
+        assert!(run(&rig, 1));
+        assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::Failed)));
+        assert_eq!(added(&rig), Vec::new());
+    }
+
+    fn one_offer(rig: &Rig) {
+        offers(rig, vec![offer("Stub.Movie.2021.1080p", 1, GIB, 5)]);
+    }
+
+    #[test]
+    fn rejected_add_releases_the_movie_claim() {
+        let rig = rig();
+        one_offer(&rig);
+        *rig.client.result.lock().expect("lock") = Some(AddError::Rejected);
+        assert!(run(&rig, 1));
+        assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::Failed)));
+        let again = block_on(rig.store.claim_movie_download(tmdb(1), &hash(1), JUNE_1));
+        assert!(again.expect("claim"));
+    }
+
+    #[test]
+    fn two_runners_sharing_a_movie_store_send_one_add() {
+        let a = rig();
+        one_offer(&a);
+        let b = Arc::new(MovieDownloads::new(
+            a.store.clone(),
+            a.indexer.clone(),
+            a.client.clone(),
+            ReleaseRules::default(),
+            fixed,
+        ));
+        let task_a = search(&a, 1).expect("search").expect("started");
+        let task_b = block_on(b.search(tmdb(1)))
+            .expect("search")
+            .expect("started");
+        block_on(task_a).expect("run a");
+        block_on(task_b).expect("run b");
+        assert_eq!(added(&a), [hash(1)]);
+    }
+
+    #[test]
+    fn searching_a_movie_twice_starts_one_task() {
+        let rig = rig();
+        let first = search(&rig, 1).expect("search");
+        assert!(first.is_some());
+        assert!(search(&rig, 1).expect("search").is_none());
+        drop(first);
+        assert!(search(&rig, 1).expect("search").is_some());
+    }
+
+    #[test]
+    fn unknown_movie_search_is_an_error() {
+        let rig = rig();
+        let result = search(&rig, 99);
+        assert!(matches!(result, Err(Error::UnknownMovie)));
+    }
+
+    #[test]
+    fn movie_search_clock_out_of_range_is_clock_error() {
+        let rig = rig_with(vec![stub(1)], FakeMovieStore::default(), out_of_range);
+        let result = search(&rig, 1);
+        assert!(matches!(result, Err(Error::Clock)));
+        assert_eq!(queries(&rig), Vec::new());
+    }
+
+    #[test]
+    fn movie_search_store_failures_are_returned() {
+        let failing_list = FakeMovieStore {
+            fail_list: true,
+            ..FakeMovieStore::default()
+        };
+        let failing_searches = FakeMovieStore {
+            fail_searches: true,
+            ..FakeMovieStore::default()
+        };
+        for store in [failing_list, failing_searches] {
+            let rig = rig_with(vec![stub(1)], store, fixed);
+            let result = search(&rig, 1);
+            assert!(matches!(result, Err(Error::Store)));
+            assert_eq!(queries(&rig), Vec::new());
+        }
+    }
+
+    #[test]
+    fn movie_store_write_failure_ends_the_task_with_it() {
+        for offered in [false, true] {
+            let store = FakeMovieStore {
+                fail_writes: true,
+                ..FakeMovieStore::default()
+            };
+            let rig = rig_with(vec![stub(1)], store, fixed);
+            if offered {
+                one_offer(&rig);
+            }
+            let task = search(&rig, 1).expect("search").expect("started");
+            assert!(matches!(block_on(task), Err(Error::Store)));
+            assert_eq!(added(&rig), Vec::new());
+        }
+    }
+
+    #[test]
+    fn movie_with_unmatchable_title_records_not_found_without_a_query() {
+        let mut m = stub(1);
+        m.summary.title = "???".to_owned();
+        let rig = rig_with(vec![m], FakeMovieStore::default(), fixed);
+        assert!(run(&rig, 1));
+        assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::NotFound)));
+        assert_eq!(queries(&rig), Vec::new());
     }
 }
