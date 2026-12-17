@@ -31,6 +31,10 @@ _Avoid_: film
 Someone credited on Movies as director or actor, identified by their TMDB id.
 _Avoid_: director, realisator, actor (as entity names)
 
+**Credit**:
+A Person's acting or directing role on a Movie.
+_Avoid_: filmography, role
+
 **Artist**:
 A music act, identified by its MusicBrainz id.
 _Avoid_: band, musician

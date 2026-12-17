@@ -4,18 +4,21 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
 use entertainarr_core::{
     AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, Metadata, Movie,
-    MovieSummary, SeasonNumber, Show, ShowSummary, TmdbId,
+    MovieSummary, Person, PersonSummary, SeasonNumber, Show, ShowSummary, TmdbId,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 const POSTER_BASE: &str = "https://image.tmdb.org/t/p/w342";
+const PROFILE_BASE: &str = "https://image.tmdb.org/t/p/w185";
+const DIRECTOR: &str = "Director";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The HTTP client could not be built.
@@ -23,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[error(transparent)]
 pub struct Error(#[from] reqwest::Error);
 
-/// Reads Show and Movie data from TMDB with an API Read Access Token.
+/// Reads Show, Movie and Person data from TMDB with an API Read Access Token.
 pub struct Tmdb {
     client: reqwest::Client,
     base_url: String,
@@ -110,6 +113,22 @@ fn earliest(countries: &[CountryReleases], kind: u8) -> Option<AirDate> {
         .filter(|release| release.kind == kind)
         .filter_map(|release| release.release_date.get(..10).and_then(AirDate::parse))
         .min()
+}
+
+/// Every Movie the Person acted in or directed, each once, ascending; id 0 skipped.
+fn credited_movies(credits: &MovieCredits) -> Vec<TmdbId> {
+    let acted = credits.cast.iter().map(|c| c.id);
+    let directed = credits
+        .crew
+        .iter()
+        .filter(|c| c.job == DIRECTOR)
+        .map(|c| c.id);
+    acted
+        .chain(directed)
+        .filter_map(TmdbId::new)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 impl Metadata for Tmdb {
@@ -225,6 +244,100 @@ impl Metadata for Tmdb {
             physical_release: earliest(countries, PHYSICAL),
         }))
     }
+
+    async fn search_people(&self, query: &str) -> Result<Vec<PersonSummary>, CoreError> {
+        let response = self
+            .get("/3/search/person")
+            .query(&[("query", query)])
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        let page: PersonSearchPage = decode(response).await?;
+        Ok(page
+            .results
+            .into_iter()
+            .filter_map(|r| {
+                Some(PersonSummary {
+                    id: TmdbId::new(r.id)?,
+                    name: r.name,
+                    profile_url: r.profile_path.map(|path| format!("{PROFILE_BASE}{path}")),
+                    known_for: r
+                        .known_for
+                        .into_iter()
+                        .filter_map(|k| k.title.or(k.name))
+                        .filter(|title| !title.is_empty())
+                        .collect(),
+                })
+            })
+            .collect())
+    }
+
+    async fn person(&self, id: TmdbId) -> Result<Option<Person>, CoreError> {
+        let response = self
+            .get(&format!("/3/person/{}", id.get()))
+            .query(&[("append_to_response", "movie_credits")])
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let details: PersonDetails = decode(response).await?;
+        Ok(Some(Person {
+            id,
+            name: details.name,
+            profile_url: details
+                .profile_path
+                .map(|path| format!("{PROFILE_BASE}{path}")),
+            movies: credited_movies(&details.movie_credits),
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct PersonSearchPage {
+    results: Vec<PersonSearchResult>,
+}
+
+#[derive(Deserialize)]
+struct PersonSearchResult {
+    id: u32,
+    name: String,
+    profile_path: Option<String>,
+    #[serde(default)]
+    known_for: Vec<KnownFor>,
+}
+
+#[derive(Deserialize)]
+struct KnownFor {
+    title: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PersonDetails {
+    name: String,
+    profile_path: Option<String>,
+    movie_credits: MovieCredits,
+}
+
+#[derive(Deserialize)]
+struct MovieCredits {
+    #[serde(default)]
+    cast: Vec<CastCredit>,
+    #[serde(default)]
+    crew: Vec<CrewCredit>,
+}
+
+#[derive(Deserialize)]
+struct CastCredit {
+    id: u32,
+}
+
+#[derive(Deserialize)]
+struct CrewCredit {
+    id: u32,
+    job: String,
 }
 
 #[derive(Deserialize)]
@@ -810,6 +923,167 @@ mod tests {
                 )
             } else {
                 matches!(within(tmdb.movie(id(5))).await, Err(CoreError::Metadata))
+            };
+            assert!(failed, "{name}");
+            stub.finish().await;
+        }
+    }
+
+    const PROFILE: &str = "https://image.tmdb.org/t/p/w185";
+
+    #[tokio::test]
+    async fn people_search_maps_name_profile_and_known_for_and_skips_id_zero() {
+        let input = "tarantino&x=1";
+        let stub = stub(vec![(
+            "/3/search/person",
+            200,
+            r#"{"results":[
+                {"id":138,"name":"Quentin Tarantino","profile_path":"/q.jpg","known_for":[
+                    {"media_type":"movie","title":"Pulp Fiction"},
+                    {"media_type":"tv","name":"ER"},
+                    {"media_type":"movie"},
+                    {"media_type":"movie","title":""}]},
+                {"id":0,"name":"Zero","profile_path":null,"known_for":[]},
+                {"id":2,"name":"Bare","profile_path":null}]}"#,
+        )])
+        .await;
+        let found = within(stub.tmdb().search_people(input))
+            .await
+            .expect("search");
+        assert_eq!(
+            found,
+            [
+                PersonSummary {
+                    id: id(138),
+                    name: "Quentin Tarantino".to_owned(),
+                    profile_url: Some(format!("{PROFILE}/q.jpg")),
+                    known_for: vec!["Pulp Fiction".to_owned(), "ER".to_owned()],
+                },
+                PersonSummary {
+                    id: id(2),
+                    name: "Bare".to_owned(),
+                    profile_url: None,
+                    known_for: Vec::new(),
+                },
+            ]
+        );
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 1);
+        let url = Url::parse(&format!("http://stub{}", requests[0])).expect("url");
+        assert_eq!(url.path(), "/3/search/person");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs, [("query".to_owned(), input.to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn person_credits_are_cast_and_directing_crew_each_once() {
+        let stub = stub(vec![(
+            "/3/person/21",
+            200,
+            r#"{"id":99,"name":"Stub Director","profile_path":"/p.jpg","movie_credits":{
+                "cast":[{"id":12,"title":"B"},{"id":11,"title":"A"}],
+                "crew":[{"id":12,"job":"Director"},{"id":13,"job":"Director"},
+                    {"id":14,"job":"Producer"},{"id":0,"job":"Director"},
+                    {"id":15,"job":"Second Unit Director"}]}}"#,
+        )])
+        .await;
+        let person = within(stub.tmdb().person(id(21)))
+            .await
+            .expect("person")
+            .expect("some");
+        assert_eq!(
+            person,
+            Person {
+                id: id(21),
+                name: "Stub Director".to_owned(),
+                profile_url: Some(format!("{PROFILE}/p.jpg")),
+                movies: vec![id(11), id(12), id(13)],
+            }
+        );
+        stub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn person_details_ask_for_movie_credits() {
+        let stub = stub(vec![(
+            "/3/person/21",
+            200,
+            r#"{"name":"X","profile_path":null,"movie_credits":{"cast":[],"crew":[]}}"#,
+        )])
+        .await;
+        let person = within(stub.tmdb().person(id(21)))
+            .await
+            .expect("person")
+            .expect("some");
+        assert_eq!(person.movies, []);
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 1);
+        let url = Url::parse(&format!("http://stub{}", requests[0])).expect("url");
+        assert_eq!(url.path(), "/3/person/21");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            [("append_to_response".to_owned(), "movie_credits".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_person_is_none() {
+        let stub = stub(vec![("/3/person/21", 404, "{}")]).await;
+        assert!(
+            within(stub.tmdb().person(id(21)))
+                .await
+                .expect("person")
+                .is_none()
+        );
+        stub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn person_failures_are_metadata_errors() {
+        enum PeopleCall {
+            Search,
+            Person,
+        }
+        let valid = r#"{"name":"X","profile_path":null,"movie_credits":{"cast":[],"crew":[]}}"#;
+        let rows: [(&str, PeopleCall, Route); 5] = [
+            (
+                "search 500",
+                PeopleCall::Search,
+                ("/3/search/person", 500, r#"{"results":[]}"#),
+            ),
+            (
+                "search body is not JSON",
+                PeopleCall::Search,
+                ("/3/search/person", 200, "not json"),
+            ),
+            (
+                "person 500",
+                PeopleCall::Person,
+                ("/3/person/21", 500, valid),
+            ),
+            (
+                "person body without movie credits",
+                PeopleCall::Person,
+                ("/3/person/21", 200, r#"{"name":"X","profile_path":null}"#),
+            ),
+            (
+                "person 300",
+                PeopleCall::Person,
+                ("/3/person/21", 300, valid),
+            ),
+        ];
+        for (name, call, route) in rows {
+            let stub = stub(vec![route]).await;
+            let tmdb = stub.tmdb();
+            let failed = match call {
+                PeopleCall::Search => matches!(
+                    within(tmdb.search_people("x")).await,
+                    Err(CoreError::Metadata)
+                ),
+                PeopleCall::Person => {
+                    matches!(within(tmdb.person(id(21))).await, Err(CoreError::Metadata))
+                }
             };
             assert!(failed, "{name}");
             stub.finish().await;

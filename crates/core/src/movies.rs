@@ -28,6 +28,24 @@ pub struct Movie {
     pub physical_release: Option<AirDate>,
 }
 
+/// What a People search lists: a Person with the titles of their best-known work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonSummary {
+    pub id: TmdbId,
+    pub name: String,
+    pub profile_url: Option<String>,
+    pub known_for: Vec<String>,
+}
+
+/// A Person with the Movies of their Credits, each id once, ascending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub id: TmdbId,
+    pub name: String,
+    pub profile_url: Option<String>,
+    pub movies: Vec<TmdbId>,
+}
+
 impl Movie {
     /// The primary release year, else the year of the earlier of the digital and physical dates.
     #[must_use]
@@ -646,6 +664,12 @@ mod tests {
                 return Err(Error::Metadata);
             }
             Ok(self.movies.iter().find(|m| m.summary.id == id).cloned())
+        }
+        async fn search_people(&self, _query: &str) -> Result<Vec<PersonSummary>, Error> {
+            Ok(Vec::new())
+        }
+        async fn person(&self, _id: TmdbId) -> Result<Option<Person>, Error> {
+            Ok(None)
         }
     }
 
