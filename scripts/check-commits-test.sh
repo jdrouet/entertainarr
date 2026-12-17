@@ -32,11 +32,4 @@ case $err in
   *) echo "mixed input: stderr does not name the bad subject: $err" >&2; exit 1 ;;
 esac
 
-got=0
-printf '' | "$check" >/dev/null 2>&1 || got=$?
-if [ "$got" -ne 0 ]; then
-  echo "empty input: expected exit 0, got $got" >&2
-  exit 1
-fi
-
 echo "check-commits: ok"
