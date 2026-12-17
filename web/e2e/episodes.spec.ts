@@ -16,7 +16,16 @@ const importFailed = { state: 'import_failed', error: importError } as const
 const alert = 'Could not refresh the Episodes. Retrying.'
 
 function episode(number: number, title: string, status: string, download: unknown = null) {
-  return { season: 1, number, title, air_date: '2005-03-24', status, download }
+  return {
+    season: 1,
+    number,
+    title,
+    air_date: '2005-03-24',
+    status,
+    download,
+    watched: false,
+    next: false,
+  }
 }
 
 function wanted(download: Download | null) {

@@ -91,7 +91,7 @@
   {:else if me !== null && shows}
     <Shows />
   {:else if me !== null && showId !== null}
-    <Episodes id={showId} />
+    <Episodes id={showId} watching={!me.admin} />
   {:else if me !== null}
     <h1>Entertainarr</h1>
     <p>Signed in as {me.username}</p>
