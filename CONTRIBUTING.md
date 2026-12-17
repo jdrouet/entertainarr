@@ -1,5 +1,13 @@
 # Contributing to entertainarr
 
+## Outside contributors
+
+- Open an issue, or pick an accepted one, before you start. Link it in the PR (`Closes #<n>` or `Part of #<n>`). A PR with no linked issue is closed with a pointer to this file.
+- Commit subjects and the PR title use conventional commits: `type(scope): description`. Allowed types are feat, fix, docs, chore, refactor, test, ci, build, perf, style and revert. A `!` before the colon marks a breaking change. CI checks the title and every non-merge commit in the PR, and names any subject that fails. To check locally, pipe `git log --no-merges --format=%s upstream/main..HEAD` into `scripts/check-commits.sh`, where `upstream` is this repository.
+- Sign every commit, with GPG or SSH ([how to sign commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits)). `main` accepts only signed commits.
+- Keep PRs small (see Small PRs below), and run `just check` before you push. It is the CI gate.
+- `main` only changes through pull requests that pass the `check` job.
+
 The glossary is in `CONTEXT.md` and the decisions are in `docs/adr/`. Use the glossary's terms in code, issues and PRs.
 
 ## Architecture
