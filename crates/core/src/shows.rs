@@ -4,9 +4,9 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use crate::{Downloads, Error, Indexer, InfoHash, TorrentClient};
+use crate::{Downloads, Error, Indexer, InfoHash, Movie, MovieSummary, TorrentClient};
 
-/// A Show's TMDB identity; always positive.
+/// A Show's or Movie's TMDB identity; always positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TmdbId(NonZeroU32);
 
@@ -206,7 +206,7 @@ impl EpisodeStatus {
     }
 }
 
-/// Port to the source of Show data.
+/// Port to the source of Show and Movie data.
 pub trait Metadata: Send + Sync + 'static {
     /// The query arrives trimmed and non-empty. No match is `Ok` with an empty list.
     ///
@@ -221,6 +221,19 @@ pub trait Metadata: Send + Sync + 'static {
     /// # Errors
     /// Returns [`Error::Metadata`] if the source fails.
     fn show(&self, id: TmdbId) -> impl Future<Output = Result<Option<Show>, Error>> + Send;
+    /// The query arrives trimmed and non-empty. No match is `Ok` with an empty list.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn search_movies(
+        &self,
+        query: &str,
+    ) -> impl Future<Output = Result<Vec<MovieSummary>, Error>> + Send;
+    /// Returns `None` when the source has no Movie with this id.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn movie(&self, id: TmdbId) -> impl Future<Output = Result<Option<Movie>, Error>> + Send;
 }
 
 /// What the last search for an Episode ended in.
@@ -503,6 +516,12 @@ mod tests {
             }
             let shows = self.shows.lock().expect("lock");
             Ok(shows.iter().find(|s| s.summary.id == id).cloned())
+        }
+        async fn search_movies(&self, _query: &str) -> Result<Vec<MovieSummary>, Error> {
+            Ok(Vec::new())
+        }
+        async fn movie(&self, _id: TmdbId) -> Result<Option<Movie>, Error> {
+            Ok(None)
         }
     }
 

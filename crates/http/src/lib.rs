@@ -579,8 +579,8 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
         AddError, Admin, DownloadLink, DownloadedFile, Episode, EpisodeQuery, InfoHash, LastSearch,
-        PasswordHash, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, Torrent,
-        User, UserId, Username, hash_password,
+        Movie, MovieSummary, PasswordHash, Release, ReleaseRules, SearchOutcome, SeasonNumber,
+        Session, Show, Torrent, User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -901,6 +901,12 @@ mod tests {
                 return Err(Error::Metadata);
             }
             Ok(self.shows.iter().find(|s| s.summary.id == id).cloned())
+        }
+        async fn search_movies(&self, _query: &str) -> Result<Vec<MovieSummary>, Error> {
+            Ok(Vec::new())
+        }
+        async fn movie(&self, _id: TmdbId) -> Result<Option<Movie>, Error> {
+            Ok(None)
         }
     }
 
