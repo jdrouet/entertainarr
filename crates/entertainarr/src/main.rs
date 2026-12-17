@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
     Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, MovieDownloads,
-    Movies, Pause, REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching,
-    hash_password, search_wanted,
+    MovieImports, Movies, Pause, REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions,
+    Watching, hash_password, import_completed, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::DiskLibrary;
@@ -163,7 +163,27 @@ fn spawn_schedules(
 
 #[expect(
     clippy::print_stderr,
-    reason = "the listen address and failed import and scheduled passes are the binary's only log lines"
+    reason = "failed import passes are logged, like the scheduled ones"
+)]
+fn spawn_imports(
+    imports: EpisodeImports<Sqlite, QBittorrent, DiskLibrary>,
+    movie_imports: MovieImports<Sqlite, QBittorrent, DiskLibrary>,
+) {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(IMPORT_INTERVAL_SECS));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            for e in import_completed(&imports, &movie_imports).await {
+                eprintln!("import: {e}");
+            }
+        }
+    });
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "the listen address is the binary's only log line outside the passes"
 )]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
@@ -174,6 +194,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let prowlarr = new_prowlarr(&config)?;
     let qbittorrent = new_torrent(&config)?;
     let import_client = new_torrent(&config)?;
+    let movie_import_client = new_torrent(&config)?;
     let store = Sqlite::open(&config.database).await?;
     let movie_downloads = new_movie_downloads(&config, &store)?;
     let admin = Admin::new(config.admin_username, config.admin_password_hash);
@@ -185,6 +206,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
         import_client,
         DiskLibrary::new(config.library_tv),
+    );
+    let movie_imports = MovieImports::new(
+        store.clone(),
+        movie_import_client,
+        DiskLibrary::new(config.library_movies),
     );
     let downloads = Arc::new(Downloads::new(
         store.clone(),
@@ -214,16 +240,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         config.search_interval,
         Spacing(config.search_spacing),
     );
-    tokio::spawn(async move {
-        let mut ticks = tokio::time::interval(Duration::from_secs(IMPORT_INTERVAL_SECS));
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            if let Err(e) = imports.run().await {
-                eprintln!("import: {e}");
-            }
-        }
-    });
+    spawn_imports(imports, movie_imports);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(

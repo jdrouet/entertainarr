@@ -33,7 +33,7 @@ expect_status() {
 # An env override from the caller must not mask what the config file says.
 app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
   -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD
-  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB -u ENTERTAINARR_LIBRARY_TV
+  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB -u ENTERTAINARR_LIBRARY_TV -u ENTERTAINARR_LIBRARY_MOVIES
   -u ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS -u ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS)
 
 # Extra arguments are env assignments for this start; $config picks the file.
@@ -76,7 +76,7 @@ spid=$!
 stub=$(listen_addr "$dir/stub.out" "$spid" "TMDB stub")
 # One download for the import section: its folder under the downloads root is what the stub lists.
 release="$dir/downloads/Stub.Show.S01E01.1080p.WEB"
-mkdir -p "$release/Sample" "$dir/library"
+mkdir -p "$release/Sample" "$dir/library" "$dir/movies"
 head -c 3000 /dev/urandom >"$release/Stub.Show.S01E01.1080p.WEB.mkv"
 head -c 1000 /dev/urandom >"$release/Stub.Show.S01E01.1080p.WEB.mp4"
 head -c 5000 /dev/urandom >"$release/Sample/stub.show.s01e01.sample.mkv"
@@ -93,7 +93,7 @@ web_dir = "web/dist"
 tmdb = { base_url = "http://$stub", access_token = "e2e-token" }
 prowlarr = { url = "http://$dstub", api_key = "e2e-prowlarr-key" }
 torrent = { url = "http://$dstub", username = "e2e", password = "e2e-torrent-pw" }
-library = { tv = "$dir/library" }
+library = { tv = "$dir/library", movies = "$dir/movies" }
 
 [admin]
 username = "admin"
@@ -327,6 +327,12 @@ status=0
 ENTERTAINARR_CONFIG="$dir/no-library.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/no-library.log" || status=$?
 [ "$status" = 1 ] || fail "missing library.tv: want exit 1, got $status"
 grep -qF 'missing library.tv' "$dir/no-library.log" || fail "missing library.tv: unexpected stderr: $(cat "$dir/no-library.log")"
+
+sed "s|^library = .*|library = { tv = \"$dir/library\" }|" "$dir/config.toml" >"$dir/no-movies-library.toml"
+status=0
+ENTERTAINARR_CONFIG="$dir/no-movies-library.toml" timeout 10 "${app_env[@]}" "$bin" 2>"$dir/no-movies-library.log" || status=$?
+[ "$status" = 1 ] || fail "missing library.movies: want exit 1, got $status"
+grep -qF 'missing library.movies' "$dir/no-movies-library.log" || fail "missing library.movies: unexpected stderr: $(cat "$dir/no-movies-library.log")"
 
 sed '/^prowlarr = /d' "$dir/config.toml" >"$dir/no-prowlarr.toml"
 status=0
@@ -569,7 +575,7 @@ config=
 # because completing the stub's download would change what the earlier sections see.
 sed "s|^database = .*|database = \"$dir/import.sqlite\"|" "$dir/config.toml" >"$dir/import.toml"
 touch "$dir/not-a-folder"
-sed "s|^library = .*|library = { tv = \"$dir/not-a-folder\" }|" "$dir/import.toml" >"$dir/import-failing.toml"
+sed "s|^library = .*|library = { tv = \"$dir/not-a-folder\", movies = \"$dir/movies\" }|" "$dir/import.toml" >"$dir/import-failing.toml"
 config="$dir/import.toml"
 start
 s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "import sign-in request"
@@ -628,6 +634,62 @@ cmp "$release/Stub.Show.S01E01.1080p.WEB.mkv" "$season/Stub Show - S01E01 - Pilo
 [ "$(sha256sum "$release/Stub.Show.S01E01.1080p.WEB.mkv")" = "$source_sum" ] || fail "import changed the source"
 others=$(tail -n +"$((stub_lines + 1))" "$dir/download-stub.log" | grep -vxE 'POST /api/v2/auth/login|GET /api/v2/torrents/info|GET /api/v2/torrents/files' || true)
 [ -z "$others" ] || fail "import sent other requests to the client: $others"
+stop
+
+# Movie 13 is Sent in the schedule run's database and the schedule stub is the only one that has
+# not completed its download. The stub lists every file under its root, so the Sent Episode there
+# imports too, into a throwaway TV root.
+movie_release="$dir/schedule-downloads/Stub.Pending.2020.1080p.WEB"
+mkdir -p "$movie_release/Sample" "$dir/schedule-tv"
+head -c 4000 /dev/urandom >"$movie_release/Stub.Pending.2020.1080p.WEB.mkv"
+head -c 9000 /dev/urandom >"$movie_release/Sample/stub.pending.sample.mkv"
+touch "$dir/not-a-folder"
+movie_sum=$(sha256sum "$movie_release/Stub.Pending.2020.1080p.WEB.mkv") || fail "movie source checksum"
+s=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST "http://$xstub/stub/complete") || fail "movie complete request"
+expect_status 200 "$s" "complete the Movie download"
+sed "s|^library = .*|library = { tv = \"$dir/schedule-tv\", movies = \"$dir/not-a-folder\" }|" "$dir/schedule.toml" >"$dir/movie-failing.toml"
+sed "s|^library = .*|library = { tv = \"$dir/schedule-tv\", movies = \"$dir/movies\" }|" "$dir/schedule.toml" >"$dir/movie-import.toml"
+
+wait_movie_13() {
+  local seen=
+  for _ in $(seq 50); do
+    s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$1: movie list request"
+    expect_status 200 "$s" "$1: movie list"
+    seen=$(cat "$dir/b")
+    ! grep -qF "$2" <<<"$seen" || return 0
+    sleep 0.1
+  done
+  fail "$1: Movie 13 never showed '$2': $seen"
+}
+
+movie_head='"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,'
+config="$dir/movie-failing.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "movie import sign-in request"
+expect_status 204 "$s" "movie import sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the Movie import run"
+wait_movie_13 "failing Movie import" "$movie_head"'"in_library":false,"download":{"state":"import_failed","error":"could not copy into the Library: the Library folder is missing"}}'
+[ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "failing Movie import left a temporary file"
+stop
+
+movie_folder="$dir/movies/Stub Pending (2020)"
+config="$dir/movie-import.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "movie import sign-in request"
+expect_status 204 "$s" "movie import sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the Movie import run"
+for _ in $(seq 50); do
+  [ ! -e "$movie_folder/Stub Pending (2020).mkv" ] || break
+  sleep 0.1
+done
+[ -e "$movie_folder/Stub Pending (2020).mkv" ] || fail "Movie import: the Movie was not copied into the Library"
+wait_movie_13 "Movie import" "$movie_head"'"in_library":true,"download":null}'
+cmp "$movie_release/Stub.Pending.2020.1080p.WEB.mkv" "$movie_folder/Stub Pending (2020).mkv" || fail "Movie import: the copy differs from the source"
+[ "$(ls -A "$movie_folder" | wc -l)" = 1 ] || fail "Movie import: the Movie folder holds more than the Movie: $(ls -A "$movie_folder")"
+[ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "Movie import left a temporary file"
+[ "$(sha256sum "$movie_release/Stub.Pending.2020.1080p.WEB.mkv")" = "$movie_sum" ] || fail "Movie import changed the source"
 stop
 
 echo "e2e: ok"

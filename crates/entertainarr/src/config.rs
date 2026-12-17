@@ -77,6 +77,7 @@ pub(crate) struct Config {
     pub torrent_credentials: Option<(String, Secret)>,
     pub release_rules: ReleaseRules,
     pub library_tv: PathBuf,
+    pub library_movies: PathBuf,
     pub search_interval: Duration,
     pub search_spacing: Duration,
 }
@@ -129,6 +130,7 @@ struct RawTorrent {
 #[serde(deny_unknown_fields)]
 struct RawLibrary {
     tv: Option<String>,
+    movies: Option<String>,
 }
 
 // Any TOML value, so a wrong type or a negative size reaches our check instead of failing the decode.
@@ -364,6 +366,12 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
     )?;
     let torrent_url = non_empty(&env, "ENTERTAINARR_TORRENT_URL", "torrent.url", torrent.url)?;
     let library_tv = absolute_path(&env, "ENTERTAINARR_LIBRARY_TV", "library.tv", library.tv)?;
+    let library_movies = absolute_path(
+        &env,
+        "ENTERTAINARR_LIBRARY_MOVIES",
+        "library.movies",
+        library.movies,
+    )?;
     let listen = required(&env, "ENTERTAINARR_LISTEN", "listen", raw.listen)?;
     let listen = listen.parse().map_err(|source| Error::Listen {
         value: listen,
@@ -396,6 +404,7 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         torrent_credentials: torrent_credentials(&env, torrent.username, torrent.password)?,
         release_rules,
         library_tv,
+        library_movies,
         search_interval,
         search_spacing,
     })
@@ -423,7 +432,7 @@ mod tests {
 listen = "10.0.0.1:8080"
 database = "/file.db"
 web_dir = "/file-web"
-library = { tv = "/file-tv" }
+library = { tv = "/file-tv", movies = "/file-movies" }
 
 [tmdb]
 base_url = "http://file-tmdb"
@@ -451,7 +460,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         }
     }
 
-    fn summary(c: &Config) -> [String; 13] {
+    fn summary(c: &Config) -> [String; 14] {
         let (user, password) = c.torrent_credentials.as_ref().expect("credentials");
         [
             c.listen.to_string(),
@@ -467,10 +476,11 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             user.clone(),
             password.as_str().to_owned(),
             c.library_tv.display().to_string(),
+            c.library_movies.display().to_string(),
         ]
     }
 
-    const FILE_VALUES: [&str; 13] = [
+    const FILE_VALUES: [&str; 14] = [
         "10.0.0.1:8080",
         "/file.db",
         "/file-web",
@@ -484,6 +494,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         "file-user",
         "file-pass-789",
         "/file-tv",
+        "/file-movies",
     ];
 
     #[test]
@@ -519,6 +530,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("ENTERTAINARR_TORRENT_USERNAME", "env-user"),
             ("ENTERTAINARR_TORRENT_PASSWORD", "env-pass"),
             ("ENTERTAINARR_LIBRARY_TV", "/env-tv"),
+            ("ENTERTAINARR_LIBRARY_MOVIES", "/env-movies"),
         ];
         for (i, row) in rows.iter().enumerate() {
             let c = parse(FULL, env_of(&[*row])).expect("parse");
@@ -539,12 +551,14 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("ENTERTAINARR_PROWLARR_API_KEY", "k"),
             ("ENTERTAINARR_TORRENT_URL", "http://t"),
             ("ENTERTAINARR_LIBRARY_TV", "/env-tv"),
+            ("ENTERTAINARR_LIBRARY_MOVIES", "/env-movies"),
         ];
         let c = parse("[admin]\nusername = \"a\"\n", env_of(&env)).expect("parse");
         assert_eq!(c.admin_username.as_str(), "a");
         assert_eq!(c.tmdb_access_token.as_str(), "env-token-456");
         assert_eq!(c.database, PathBuf::from("/env.db"));
         assert_eq!(c.library_tv, PathBuf::from("/env-tv"));
+        assert_eq!(c.library_movies, PathBuf::from("/env-movies"));
     }
 
     #[test]
@@ -556,7 +570,8 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("prowlarr.url", "url = \"http://file-prowlarr\"\n"),
             ("prowlarr.api_key", "api_key = \"file-prowlarr-key\"\n"),
             ("torrent.url", "url = \"http://file-torrent\"\n"),
-            ("library.tv", "library = { tv = \"/file-tv\" }\n"),
+            ("library.tv", "tv = \"/file-tv\", "),
+            ("library.movies", ", movies = \"/file-movies\""),
             ("admin.username", "username = \"fileadmin\"\n"),
             (
                 "admin.password_hash",
@@ -573,14 +588,24 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
 
     #[test]
     fn library_root_must_be_absolute() {
-        let in_file = FULL.replace("/file-tv", "relative/tv");
-        let env = [("ENTERTAINARR_LIBRARY_TV", "relative/tv")];
-        for (text, env) in [(in_file.as_str(), &[][..]), (FULL, &env[..])] {
-            let err = parse(text, env_of(env)).expect_err("relative root");
-            assert!(matches!(err, Error::Invalid { .. }), "{err:?}");
-            assert!(err.to_string().contains("library.tv"), "{err}");
-            for shown in [err.to_string(), format!("{err:?}")] {
-                assert!(!shown.contains("relative/tv"), "{shown}");
+        let rows = [
+            ("library.tv", "ENTERTAINARR_LIBRARY_TV", "/file-tv"),
+            (
+                "library.movies",
+                "ENTERTAINARR_LIBRARY_MOVIES",
+                "/file-movies",
+            ),
+        ];
+        for (name, var, file) in rows {
+            let in_file = FULL.replace(file, "relative/root");
+            let env = [(var, "relative/root")];
+            for (text, env) in [(in_file.as_str(), &[][..]), (FULL, &env[..])] {
+                let err = parse(text, env_of(env)).expect_err("relative root");
+                assert!(matches!(err, Error::Invalid { .. }), "{err:?}");
+                assert!(err.to_string().contains(name), "{err}");
+                for shown in [err.to_string(), format!("{err:?}")] {
+                    assert!(!shown.contains("relative/root"), "{shown}");
+                }
             }
         }
     }
