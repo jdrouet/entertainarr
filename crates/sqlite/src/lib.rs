@@ -1942,10 +1942,18 @@ mod tests {
         let store = open_in(&dir).await;
         store.set_last_run(Job::Search, 10).await.expect("search");
         store.set_last_run(Job::Refresh, 20).await.expect("refresh");
+        store
+            .set_last_run(Job::MovieRefresh, 40)
+            .await
+            .expect("movie refresh");
         drop(store);
         let store = open_in(&dir).await;
         assert_eq!(store.last_run(Job::Search).await.expect("read"), Some(10));
         assert_eq!(store.last_run(Job::Refresh).await.expect("read"), Some(20));
+        assert_eq!(
+            store.last_run(Job::MovieRefresh).await.expect("read"),
+            Some(40)
+        );
         store
             .set_last_run(Job::Search, 30)
             .await
@@ -1958,7 +1966,7 @@ mod tests {
     async fn unknown_job_has_no_last_run() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir).await;
-        for job in [Job::Refresh, Job::Search] {
+        for job in [Job::Refresh, Job::MovieRefresh, Job::Search] {
             assert_eq!(store.last_run(job).await.expect("read"), None);
         }
     }

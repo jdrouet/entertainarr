@@ -11,6 +11,8 @@ use crate::Error;
 pub enum Job {
     /// Refreshing subscribed Shows from the metadata source.
     Refresh,
+    /// Refreshing subscribed Movies from the metadata source.
+    MovieRefresh,
     /// Searching for missing Episodes.
     Search,
 }
@@ -21,6 +23,7 @@ impl Job {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Refresh => "refresh",
+            Self::MovieRefresh => "movie_refresh",
             Self::Search => "search",
         }
     }
@@ -175,6 +178,20 @@ mod tests {
         seed(&store, Job::Refresh, NOW - 30_000);
         let schedule = schedule(&store);
         assert_eq!(block_on(schedule.wait(Job::Search, PERIOD)).0, PERIOD);
+        assert_eq!(stored(&store, Job::Refresh), Some(NOW - 30_000));
+        assert_eq!(
+            block_on(schedule.wait(Job::Refresh, PERIOD)).0,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn movie_refresh_is_scheduled_apart_from_refresh() {
+        let store = FakeScheduleStore::default();
+        seed(&store, Job::Refresh, NOW - 30_000);
+        let schedule = schedule(&store);
+        assert_eq!(block_on(schedule.wait(Job::MovieRefresh, PERIOD)).0, PERIOD);
+        assert_eq!(stored(&store, Job::MovieRefresh), Some(NOW));
         assert_eq!(stored(&store, Job::Refresh), Some(NOW - 30_000));
         assert_eq!(
             block_on(schedule.wait(Job::Refresh, PERIOD)).0,

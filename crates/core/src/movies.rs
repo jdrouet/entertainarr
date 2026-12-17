@@ -116,6 +116,27 @@ impl<M: Metadata, S: MovieStore> Movies<M, S> {
         self.store.insert_movie(&movie).await
     }
 
+    /// Refreshes each subscribed Movie's title, dates and poster from the metadata source.
+    /// A Movie the source fails on or no longer has is skipped; the others are still refreshed.
+    ///
+    /// # Errors
+    /// A store error at once, else the first metadata error after every Movie was tried.
+    pub async fn refresh(&self) -> Result<(), Error> {
+        let mut failure = None;
+        for row in self.store.list_movies().await? {
+            match self.metadata.movie(row.summary.id).await {
+                Ok(Some(movie)) => {
+                    self.store.update_movie(&movie).await?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     /// The subscribed Movies, ordered as the store lists them, each with its release status today.
     ///
     /// # Errors
@@ -162,7 +183,8 @@ mod tests {
     struct FakeMovieMetadata {
         movies: Vec<Movie>,
         queries: Arc<Mutex<Vec<String>>>,
-        fail_movie: bool,
+        failing: Vec<TmdbId>,
+        asked: Arc<Mutex<Vec<TmdbId>>>,
     }
 
     #[expect(
@@ -181,7 +203,8 @@ mod tests {
             Ok(self.movies.iter().map(|m| m.summary.clone()).collect())
         }
         async fn movie(&self, id: TmdbId) -> Result<Option<Movie>, Error> {
-            if self.fail_movie {
+            self.asked.lock().expect("lock").push(id);
+            if self.failing.contains(&id) {
                 return Err(Error::Metadata);
             }
             Ok(self.movies.iter().find(|m| m.summary.id == id).cloned())
@@ -193,6 +216,8 @@ mod tests {
         rows: Arc<Mutex<Vec<Movie>>>,
         fail_insert: bool,
         fail_list: bool,
+        fail_update: bool,
+        updated: Arc<Mutex<Vec<TmdbId>>>,
     }
 
     #[expect(
@@ -212,6 +237,10 @@ mod tests {
             Ok(true)
         }
         async fn update_movie(&self, movie: &Movie) -> Result<bool, Error> {
+            if self.fail_update {
+                return Err(Error::Store);
+            }
+            self.updated.lock().expect("lock").push(movie.summary.id);
             let mut rows = self.rows.lock().expect("lock");
             let Some(row) = rows.iter_mut().find(|m| m.summary.id == movie.summary.id) else {
                 return Ok(false);
@@ -392,7 +421,7 @@ mod tests {
     #[test]
     fn subscribe_metadata_failure_stores_nothing() {
         let metadata = FakeMovieMetadata {
-            fail_movie: true,
+            failing: vec![TmdbId::new(1).expect("id")],
             ..Default::default()
         };
         let store = FakeMovieStore::default();
@@ -425,6 +454,79 @@ mod tests {
         };
         let movies = movies(&FakeMovieMetadata::default(), &store, fixed);
         assert!(matches!(block_on(movies.list()), Err(Error::Store)));
+    }
+
+    fn tmdb(id: u32) -> TmdbId {
+        TmdbId::new(id).expect("id")
+    }
+
+    fn movie_with_id(id: u32, digital: Option<&str>, physical: Option<&str>) -> Movie {
+        let mut m = movie(None, digital.map(date), physical.map(date));
+        m.summary.id = tmdb(id);
+        m
+    }
+
+    fn stored_ids(store: &FakeMovieStore, ids: &[u32]) {
+        let mut rows = store.rows.lock().expect("lock");
+        rows.extend(ids.iter().map(|&id| movie_with_id(id, None, None)));
+    }
+
+    #[test]
+    fn refresh_turns_a_movie_released_once_tmdb_lists_its_date() {
+        let (mut metadata, store) = stored_movies(None, None);
+        metadata.movies = vec![movie(None, None, Some(date("2024-05-01")))];
+        let movies = movies(&metadata, &store, fixed);
+        assert_eq!(statuses(&movies), [MovieStatus::NotReleased]);
+        block_on(movies.refresh()).expect("refresh");
+        assert_eq!(statuses(&movies), [MovieStatus::Released]);
+    }
+
+    #[test]
+    fn refresh_skips_failing_and_vanished_movies_and_reports_the_first_error() {
+        let store = FakeMovieStore::default();
+        stored_ids(&store, &[1, 2, 3]);
+        let metadata = FakeMovieMetadata {
+            movies: vec![movie_with_id(3, Some("2024-07-01"), None)],
+            failing: vec![tmdb(1)],
+            ..Default::default()
+        };
+        let movies = movies(&metadata, &store, fixed);
+        assert!(matches!(block_on(movies.refresh()), Err(Error::Metadata)));
+        assert_eq!(*store.updated.lock().expect("lock"), [tmdb(3)]);
+        let rows = store.rows.lock().expect("lock");
+        assert_eq!(rows[2].digital_release, Some(date("2024-07-01")));
+        assert_eq!(
+            *metadata.asked.lock().expect("lock"),
+            [tmdb(1), tmdb(2), tmdb(3)]
+        );
+    }
+
+    #[test]
+    fn refresh_store_failure_stops_the_pass() {
+        let store = FakeMovieStore {
+            fail_update: true,
+            ..Default::default()
+        };
+        stored_ids(&store, &[1, 2]);
+        let metadata = FakeMovieMetadata {
+            movies: vec![movie_with_id(1, None, None), movie_with_id(2, None, None)],
+            ..Default::default()
+        };
+        let movies = movies(&metadata, &store, fixed);
+        assert!(matches!(block_on(movies.refresh()), Err(Error::Store)));
+        assert_eq!(*metadata.asked.lock().expect("lock"), [tmdb(1)]);
+    }
+
+    #[test]
+    fn refresh_list_failure_is_returned() {
+        let store = FakeMovieStore {
+            fail_list: true,
+            ..Default::default()
+        };
+        let metadata = FakeMovieMetadata::default();
+        let movies = movies(&metadata, &store, fixed);
+        assert!(matches!(block_on(movies.refresh()), Err(Error::Store)));
+        assert!(metadata.asked.lock().expect("lock").is_empty());
     }
 
     #[test]
