@@ -4,9 +4,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::downloads::{DownloadKey, record_failure, send_release};
+use crate::imports::{completed, import_download};
 use crate::{
-    AirDate, Download, Downloads, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName,
-    MovieQuery, Pause, ReleaseRules, SearchOutcome, ShowStore, Subscribed, TmdbId, TorrentClient,
+    AirDate, Download, Downloads, Error, Indexer, InfoHash, LastSearch, Library, LibraryPath,
+    Metadata, MovieName, MovieQuery, Pause, ReleaseRules, SearchOutcome, ShowStore, Subscribed,
+    TmdbId, TorrentClient,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -490,13 +492,78 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
     }
 }
 
+/// Copies the main video of each completed Movie download into the Library.
+#[derive(Debug)]
+pub struct MovieImports<S, C, L> {
+    store: S,
+    client: C,
+    library: L,
+}
+
+impl<S: MovieStore, C: TorrentClient, L: Library> MovieImports<S, C, L> {
+    #[must_use]
+    pub fn new(store: S, client: C, library: L) -> Self {
+        Self {
+            store,
+            client,
+            library,
+        }
+    }
+
+    /// One pass over the Movies with a sent download that are not in the Library. An import that
+    /// fails keeps the Movie claimed with its error, and the next pass tries it again.
+    ///
+    /// # Errors
+    /// Returns an error if the store or the torrent client's progress call fails.
+    pub async fn run(&self) -> Result<(), Error> {
+        let movies = self.store.list_movies().await?;
+        let searches = self.store.movie_searches().await?;
+        let in_library = self.store.library_movies().await?;
+        let candidates: Vec<(Movie, InfoHash)> = movies
+            .into_iter()
+            .filter(|movie| !in_library.contains(&movie.summary.id))
+            .filter_map(|movie| {
+                let hash = searches.iter().find_map(|(id, last)| match &last.outcome {
+                    SearchOutcome::Sent(hash) if *id == movie.summary.id => Some(hash.clone()),
+                    _ => None,
+                })?;
+                Some((movie, hash))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let hashes: Vec<_> = candidates.iter().map(|(_, hash)| hash.clone()).collect();
+        let progress = self.client.progress(&hashes).await?;
+        for (movie, hash) in &candidates {
+            if !completed(&progress, hash) {
+                continue;
+            }
+            let id = movie.summary.id;
+            let destination = LibraryPath::movie(movie);
+            match import_download(&self.client, &self.library, hash, &destination).await {
+                Ok(()) => {
+                    self.store.mark_movie_imported(id, hash).await?;
+                }
+                Err(stored) => {
+                    self.store
+                        .record_movie_import_failure(id, hash, &stored)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::{Show, ShowSummary, block_on};
+    use crate::{DownloadedFile, Show, ShowSummary, block_on};
 
     const MAY_31: i64 = 1_717_156_800;
     const JUNE_1: i64 = 1_717_243_200;
@@ -561,6 +628,8 @@ mod tests {
         searches: Arc<Mutex<Vec<(TmdbId, LastSearch)>>>,
         fail_searches: bool,
         fail_writes: bool,
+        library: Arc<Mutex<Vec<TmdbId>>>,
+        fail_library: bool,
     }
 
     impl FakeMovieStore {
@@ -673,24 +742,51 @@ mod tests {
             hash: &InfoHash,
             at: i64,
         ) -> Result<(), Error> {
+            let in_library = self.library.lock().expect("lock").contains(&id);
             let mut searches = self.searches.lock().expect("lock");
-            if sent(&searches, id) == Some(hash) {
+            if sent(&searches, id) == Some(hash) && !in_library {
                 set(&mut searches, id, outcome(at, SearchOutcome::Failed));
             }
             Ok(())
         }
         async fn library_movies(&self) -> Result<Vec<TmdbId>, Error> {
-            Ok(Vec::new())
+            if self.fail_library {
+                return Err(Error::Store);
+            }
+            Ok(self.library.lock().expect("lock").clone())
         }
-        async fn mark_movie_imported(&self, _: TmdbId, _: &InfoHash) -> Result<bool, Error> {
-            Ok(false)
+        async fn mark_movie_imported(&self, id: TmdbId, hash: &InfoHash) -> Result<bool, Error> {
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let mut library = self.library.lock().expect("lock");
+            let mut searches = self.searches.lock().expect("lock");
+            if sent(&searches, id) != Some(hash) || library.contains(&id) {
+                return Ok(false);
+            }
+            library.push(id);
+            if let Some((_, last)) = searches.iter_mut().find(|(m, _)| *m == id) {
+                last.import_error = None;
+            }
+            Ok(true)
         }
         async fn record_movie_import_failure(
             &self,
-            _: TmdbId,
-            _: &InfoHash,
-            _: &str,
+            id: TmdbId,
+            hash: &InfoHash,
+            error: &str,
         ) -> Result<(), Error> {
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let in_library = self.library.lock().expect("lock").contains(&id);
+            let mut searches = self.searches.lock().expect("lock");
+            if sent(&searches, id) == Some(hash)
+                && !in_library
+                && let Some((_, last)) = searches.iter_mut().find(|(m, _)| *m == id)
+            {
+                last.import_error = Some(error.to_owned());
+            }
             Ok(())
         }
     }
@@ -990,7 +1086,7 @@ mod tests {
         assert!(metadata.asked.lock().expect("lock").is_empty());
     }
 
-    use crate::fakes::{FakeClient, FakeIndexer, FakeStore, hash};
+    use crate::fakes::{FakeClient, FakeIndexer, FakeLibrary, FakeStore, hash};
     use crate::{AddError, DownloadLink, Release};
 
     struct Rig {
@@ -1630,5 +1726,245 @@ mod tests {
         };
         let errors = both(&episodes(failing, &rig), &rig);
         assert!(matches!(errors.as_slice(), [Error::Store, Error::Clock]));
+    }
+
+    struct ImportRig {
+        store: FakeMovieStore,
+        client: FakeClient,
+        library: FakeLibrary,
+    }
+
+    fn import_rig(movies: &[Movie]) -> ImportRig {
+        let store = FakeMovieStore::default();
+        store.rows.lock().expect("lock").extend_from_slice(movies);
+        ImportRig {
+            store,
+            client: FakeClient::default(),
+            library: FakeLibrary::default(),
+        }
+    }
+
+    fn claim(rig: &ImportRig, id: u32, n: u32) {
+        let claimed = block_on(rig.store.claim_movie_download(tmdb(id), &hash(n), JUNE_1));
+        assert!(claimed.expect("claim"));
+    }
+
+    fn complete(rig: &ImportRig, n: u32, percent: u8, files: &[(&str, u64)]) {
+        rig.client
+            .listed
+            .lock()
+            .expect("lock")
+            .push((hash(n), percent));
+        let files = files
+            .iter()
+            .map(|(name, size)| DownloadedFile {
+                name: PathBuf::from(name),
+                path: Path::new("/downloads").join(name),
+                size: *size,
+            })
+            .collect();
+        rig.client
+            .files
+            .lock()
+            .expect("lock")
+            .push((hash(n), files));
+    }
+
+    fn import_pass(rig: &ImportRig) -> Result<(), Error> {
+        let imports = MovieImports::new(rig.store.clone(), rig.client.clone(), rig.library.clone());
+        block_on(imports.run())
+    }
+
+    fn copies(rig: &ImportRig) -> Vec<(String, String)> {
+        let copies = rig.library.copies.lock().expect("lock");
+        copies
+            .iter()
+            .map(|(to, from)| (to.join("/"), from.display().to_string()))
+            .collect()
+    }
+
+    fn error_of(rig: &ImportRig, id: u32) -> Option<String> {
+        let searches = block_on(rig.store.movie_searches()).expect("searches");
+        searches
+            .into_iter()
+            .find(|(m, _)| *m == tmdb(id))
+            .and_then(|(_, last)| last.import_error)
+    }
+
+    fn in_library(rig: &ImportRig) -> Vec<TmdbId> {
+        rig.store.library.lock().expect("lock").clone()
+    }
+
+    fn client_calls(rig: &ImportRig) -> Vec<&'static str> {
+        rig.client.calls.lock().expect("lock").clone()
+    }
+
+    #[test]
+    fn completed_movie_download_is_copied_under_its_library_name_and_marked_in_library() {
+        let rig = import_rig(&[stub(11)]);
+        claim(&rig, 11, 1);
+        complete(
+            &rig,
+            1,
+            100,
+            &[
+                ("Stub.Movie.2021/movie.MKV", 10),
+                ("Stub.Movie.2021/Sample/big.mkv", 50),
+            ],
+        );
+        import_pass(&rig).expect("pass");
+        assert_eq!(
+            copies(&rig),
+            [(
+                "Stub Movie (2021)/Stub Movie (2021).mkv".to_owned(),
+                "/downloads/Stub.Movie.2021/movie.MKV".to_owned()
+            )]
+        );
+        assert_eq!(client_calls(&rig), ["progress", "files"]);
+        assert_eq!(in_library(&rig), [tmdb(11)]);
+    }
+
+    #[test]
+    fn failed_movie_import_is_stored_and_retried() {
+        let rig = import_rig(&[stub(11)]);
+        claim(&rig, 11, 1);
+        complete(&rig, 1, 100, &[("a.mkv", 10)]);
+        let first = ImportRig {
+            library: FakeLibrary {
+                fail: Some("busy".to_owned()),
+                ..rig.library.clone()
+            },
+            store: rig.store.clone(),
+            client: rig.client.clone(),
+        };
+        import_pass(&first).expect("first pass");
+        assert_eq!(
+            error_of(&rig, 11).as_deref(),
+            Some("could not copy into the Library: busy")
+        );
+        assert_eq!(in_library(&rig), []);
+        import_pass(&rig).expect("second pass");
+        assert_eq!(in_library(&rig), [tmdb(11)]);
+        assert_eq!(error_of(&rig, 11), None);
+    }
+
+    #[test]
+    fn unfinished_movie_download_is_not_imported() {
+        let rig = import_rig(&[stub(11)]);
+        claim(&rig, 11, 1);
+        complete(&rig, 1, 99, &[("a.mkv", 10)]);
+        import_pass(&rig).expect("pass");
+        assert_eq!(client_calls(&rig), ["progress"]);
+        assert_eq!(copies(&rig), []);
+        assert_eq!(error_of(&rig, 11), None);
+    }
+
+    #[test]
+    fn each_movie_is_imported_from_its_own_download() {
+        let mut sequel = stub(12);
+        sequel.summary.title = "Stub Sequel".to_owned();
+        sequel.summary.release_date = Some(date("2022-03-01"));
+        let rig = import_rig(&[stub(11), sequel]);
+        claim(&rig, 11, 1);
+        claim(&rig, 12, 2);
+        complete(&rig, 1, 100, &[("a.mkv", 10)]);
+        complete(&rig, 2, 100, &[("b.mkv", 10)]);
+        import_pass(&rig).expect("pass");
+        assert_eq!(
+            copies(&rig),
+            [
+                (
+                    "Stub Movie (2021)/Stub Movie (2021).mkv".to_owned(),
+                    "/downloads/a.mkv".to_owned()
+                ),
+                (
+                    "Stub Sequel (2022)/Stub Sequel (2022).mkv".to_owned(),
+                    "/downloads/b.mkv".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(in_library(&rig), [tmdb(11), tmdb(12)]);
+    }
+
+    #[test]
+    fn movie_in_the_library_or_without_a_sent_download_makes_no_client_call() {
+        for row in ["in the library", "not found", "never searched"] {
+            let rig = import_rig(&[stub(11)]);
+            match row {
+                "in the library" => {
+                    claim(&rig, 11, 1);
+                    rig.store.library.lock().expect("lock").push(tmdb(11));
+                }
+                "not found" => set(
+                    &mut rig.store.searches.lock().expect("lock"),
+                    tmdb(11),
+                    outcome(JUNE_1, SearchOutcome::NotFound),
+                ),
+                _ => {}
+            }
+            complete(&rig, 1, 100, &[("a.mkv", 10)]);
+            import_pass(&rig).expect("pass");
+            assert_eq!(client_calls(&rig), [] as [&str; 0], "{row}");
+            assert_eq!(copies(&rig), [], "{row}");
+        }
+    }
+
+    #[test]
+    fn movie_import_client_down_ends_the_pass_and_stores_nothing() {
+        let rig = import_rig(&[stub(11)]);
+        claim(&rig, 11, 1);
+        complete(&rig, 1, 100, &[("a.mkv", 10)]);
+        *rig.client.progress_down.lock().expect("lock") = true;
+        assert!(matches!(import_pass(&rig), Err(Error::TorrentClient)));
+        assert_eq!(client_calls(&rig), ["progress"]);
+        assert_eq!(in_library(&rig), []);
+        assert_eq!(error_of(&rig, 11), None);
+    }
+
+    #[test]
+    fn movie_import_store_failures_end_the_pass() {
+        let rows = [
+            "list_movies",
+            "movie_searches",
+            "library_movies",
+            "mark_movie_imported",
+            "record_movie_import_failure",
+        ];
+        for call in rows {
+            let record = call == "record_movie_import_failure";
+            let mut sequel = stub(12);
+            sequel.summary.title = "Stub Sequel".to_owned();
+            let rig = import_rig(&[stub(11), sequel]);
+            claim(&rig, 11, 1);
+            claim(&rig, 12, 2);
+            complete(&rig, 1, 100, &[("a.mkv", 10)]);
+            complete(&rig, 2, 100, &[("b.mkv", 10)]);
+            let store = FakeMovieStore {
+                fail_list: call == "list_movies",
+                fail_searches: call == "movie_searches",
+                fail_library: call == "library_movies",
+                fail_writes: record || call == "mark_movie_imported",
+                ..rig.store.clone()
+            };
+            let library = FakeLibrary {
+                fail: record.then(|| "busy".to_owned()),
+                ..rig.library.clone()
+            };
+            let failing = ImportRig {
+                store,
+                library,
+                ..rig
+            };
+            assert!(matches!(import_pass(&failing), Err(Error::Store)), "{call}");
+            let calls = match call {
+                "mark_movie_imported" => {
+                    assert_eq!(copies(&failing).len(), 1, "{call}");
+                    continue;
+                }
+                "record_movie_import_failure" => vec!["progress", "files"],
+                _ => Vec::new(),
+            };
+            assert_eq!(client_calls(&failing), calls, "{call}");
+        }
     }
 }
