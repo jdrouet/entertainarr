@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::{
-    AirDate, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName, MovieQuery, ReleaseRules,
-    SearchOutcome, TmdbId, TorrentClient,
+    AirDate, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName, MovieQuery, Pause,
+    ReleaseRules, SearchOutcome, TmdbId, TorrentClient,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -290,6 +290,27 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
         Ok(self.mark(id).await?.map(|(searching, movie)| async move {
             searching.downloads.send(&movie).await.map(|_| ())
         }))
+    }
+
+    /// Searches each subscribed Wanted Movie (released, no sent Release, `NotFound` and `Failed`
+    /// retried), awaiting `pause` after each search. Skips a Movie already being searched, or
+    /// unsubscribed during the pass. An indexer failure is recorded as `Failed` for that Movie.
+    ///
+    /// # Errors
+    /// A store error, or `Clock` if the clock is out of range.
+    pub async fn search_wanted<P: Pause>(self: &Arc<Self>, pause: &P) -> Result<(), Error> {
+        for movie in self.store.list_movies().await? {
+            match self.mark(movie.summary.id).await {
+                Ok(Some((searching, movie))) => {
+                    // Each Movie is searched on its own: no batch stop when the ports degrade.
+                    searching.downloads.send(&movie).await?;
+                    pause.pause().await;
+                }
+                Ok(None) | Err(Error::UnknownMovie) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     async fn mark(
@@ -1115,6 +1136,191 @@ mod tests {
         let rig = rig_with(vec![m], FakeMovieStore::default(), fixed);
         assert!(run(&rig, 1));
         assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::NotFound)));
+        assert_eq!(queries(&rig), Vec::new());
+    }
+
+    /// Records how many Movie queries had run at each pause, and applies mid-pass changes.
+    struct MoviePause {
+        indexer: FakeIndexer,
+        store: FakeMovieStore,
+        seen: Mutex<Vec<usize>>,
+        claim: Option<TmdbId>,
+        drop: Option<TmdbId>,
+    }
+
+    impl Pause for MoviePause {
+        fn pause(&self) -> impl Future<Output = ()> + Send {
+            let count = self.indexer.movie_queries.lock().expect("lock").len();
+            self.seen.lock().expect("lock").push(count);
+            if let Some(id) = self.claim {
+                let sent = outcome(JUNE_1, SearchOutcome::Sent(hash(9)));
+                set(&mut self.store.searches.lock().expect("lock"), id, sent);
+            }
+            if let Some(id) = self.drop {
+                self.store
+                    .rows
+                    .lock()
+                    .expect("lock")
+                    .retain(|m| m.summary.id != id);
+            }
+            std::future::ready(())
+        }
+    }
+
+    fn pause(rig: &Rig) -> MoviePause {
+        MoviePause {
+            indexer: rig.indexer.clone(),
+            store: rig.store.clone(),
+            seen: Mutex::default(),
+            claim: None,
+            drop: None,
+        }
+    }
+
+    fn pass(rig: &Rig, pause: &MoviePause) -> Result<(), Error> {
+        block_on(rig.downloads.search_wanted(pause))
+    }
+
+    fn queried(rig: &Rig) -> Vec<TmdbId> {
+        queries(rig).into_iter().map(|q| q.0).collect()
+    }
+
+    fn unreleased(id: u32) -> Movie {
+        let mut m = stub(id);
+        m.digital_release = Some(date("2099-01-01"));
+        m
+    }
+
+    #[test]
+    fn periodic_pass_searches_only_wanted_movies() {
+        let store = FakeMovieStore::default();
+        let sent = outcome(JUNE_1, SearchOutcome::Sent(hash(9)));
+        set(&mut store.searches.lock().expect("lock"), tmdb(3), sent);
+        let movies = vec![stub(1), unreleased(2), stub(3)];
+        let rig = rig_with(movies, store, fixed);
+        pass(&rig, &pause(&rig)).expect("pass");
+        assert_eq!(queried(&rig), [tmdb(1)]);
+    }
+
+    #[test]
+    fn not_found_and_failed_movies_are_retried() {
+        let store = FakeMovieStore::default();
+        {
+            let mut searches = store.searches.lock().expect("lock");
+            set(
+                &mut searches,
+                tmdb(1),
+                outcome(JUNE_1, SearchOutcome::NotFound),
+            );
+            set(
+                &mut searches,
+                tmdb(2),
+                outcome(JUNE_1, SearchOutcome::Failed),
+            );
+        }
+        let rig = rig_with(vec![stub(1), stub(2)], store, clock);
+        let later = JUNE_1 + 6 * 3600;
+        CLOCK.set(later);
+        pass(&rig, &pause(&rig)).expect("pass");
+        assert_eq!(queried(&rig), [tmdb(1), tmdb(2)]);
+        for id in [1, 2] {
+            assert_eq!(
+                last(&rig, id),
+                Some(outcome(later, SearchOutcome::NotFound))
+            );
+        }
+    }
+
+    #[test]
+    fn movie_becomes_wanted_when_its_date_passes() {
+        let mut m = stub(1);
+        m.digital_release = Some(date("2024-06-01"));
+        let rig = rig_with(vec![m], FakeMovieStore::default(), clock);
+        one_offer(&rig);
+        CLOCK.set(MAY_31);
+        pass(&rig, &pause(&rig)).expect("pass");
+        assert_eq!(queries(&rig), Vec::new());
+        CLOCK.set(JUNE_1);
+        pass(&rig, &pause(&rig)).expect("pass");
+        assert_eq!(queried(&rig), [tmdb(1)]);
+        assert_eq!(added(&rig), [hash(1)]);
+    }
+
+    #[test]
+    fn indexer_failure_does_not_stop_the_movie_pass() {
+        let indexer = FakeIndexer {
+            fail_search: true,
+            ..FakeIndexer::default()
+        };
+        let movies = vec![stub(1), stub(2)];
+        let rig = rig_using(movies, FakeMovieStore::default(), indexer, fixed);
+        pass(&rig, &pause(&rig)).expect("pass");
+        assert_eq!(queried(&rig), [tmdb(1), tmdb(2)]);
+        for id in [1, 2] {
+            assert_eq!(last(&rig, id), Some(at_june_1(SearchOutcome::Failed)));
+        }
+    }
+
+    #[test]
+    fn movies_changed_during_the_pass_are_skipped() {
+        let movies = vec![stub(1), stub(2), stub(3)];
+        let rig = rig_with(movies, FakeMovieStore::default(), fixed);
+        let changing = MoviePause {
+            claim: Some(tmdb(2)),
+            drop: Some(tmdb(3)),
+            ..pause(&rig)
+        };
+        pass(&rig, &changing).expect("pass");
+        assert_eq!(queried(&rig), [tmdb(1)]);
+    }
+
+    #[test]
+    fn store_failure_stops_the_movie_pass() {
+        let store = FakeMovieStore {
+            fail_list: true,
+            ..FakeMovieStore::default()
+        };
+        let rig = rig_with(vec![stub(1)], store, fixed);
+        assert!(matches!(pass(&rig, &pause(&rig)), Err(Error::Store)));
+        assert_eq!(queries(&rig), Vec::new());
+    }
+
+    #[test]
+    fn movie_searches_failure_stops_the_movie_pass() {
+        let store = FakeMovieStore {
+            fail_searches: true,
+            ..FakeMovieStore::default()
+        };
+        let rig = rig_with(vec![stub(1)], store, fixed);
+        assert!(matches!(pass(&rig, &pause(&rig)), Err(Error::Store)));
+        assert_eq!(queries(&rig), Vec::new());
+    }
+
+    #[test]
+    fn movie_store_write_failure_stops_the_movie_pass() {
+        let store = FakeMovieStore {
+            fail_writes: true,
+            ..FakeMovieStore::default()
+        };
+        let rig = rig_with(vec![stub(1), stub(2)], store, fixed);
+        assert!(matches!(pass(&rig, &pause(&rig)), Err(Error::Store)));
+        assert_eq!(queried(&rig), [tmdb(1)]);
+    }
+
+    #[test]
+    fn movie_pass_pauses_after_each_search() {
+        let movies = vec![stub(1), unreleased(2), stub(3)];
+        let rig = rig_with(movies, FakeMovieStore::default(), fixed);
+        let pause = pause(&rig);
+        pass(&rig, &pause).expect("pass");
+        assert_eq!(*pause.seen.lock().expect("lock"), [1, 2]);
+        assert_eq!(queried(&rig), [tmdb(1), tmdb(3)]);
+    }
+
+    #[test]
+    fn movie_pass_clock_out_of_range_is_clock_error() {
+        let rig = rig_with(vec![stub(1)], FakeMovieStore::default(), out_of_range);
+        assert!(matches!(pass(&rig, &pause(&rig)), Err(Error::Clock)));
         assert_eq!(queries(&rig), Vec::new());
     }
 }
