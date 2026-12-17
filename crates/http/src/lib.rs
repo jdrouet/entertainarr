@@ -16,8 +16,8 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer,
-    Metadata, Movie, MovieDownloads, MovieStatus, MovieStore, MovieSummary, Movies, Principal,
-    SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary, Subscribed,
+    Metadata, Movie, MovieDownloads, MovieStatus, MovieStore, MovieSummary, Movies, Pause,
+    Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary, Subscribed,
     Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
@@ -221,10 +221,11 @@ pub fn router<
     W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
+    P: Pause,
 >(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
-    movies: Arc<Movies<M, V, I, C>>,
+    movies: Arc<Movies<M, V, I, C, P>>,
     movie_downloads: Arc<MovieDownloads<V, I, C>>,
     downloads: Arc<Downloads<T, I, C>>,
     watching: Arc<Watching<T, W, I, C>>,
@@ -261,10 +262,10 @@ pub fn router<
             "/subscriptions/{tmdb_id}/search",
             post(search_now::<T, I, C>),
         )
-        .route("/movies", get(search_movies::<M, V, I, C>))
+        .route("/movies", get(search_movies::<M, V, I, C, P>))
         .route(
             "/movie-subscriptions",
-            get(list_movie_subscriptions::<V, I, C>).post(subscribe_to_movie::<M, V, I, C>),
+            get(list_movie_subscriptions::<V, I, C>).post(subscribe_to_movie::<M, V, I, C, P>),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
@@ -458,8 +459,10 @@ fn movie_id(id: u32) -> Result<TmdbId, Response> {
     TmdbId::new(id).ok_or_else(|| user_error(&Error::UnknownMovie))
 }
 
-async fn search_movies<M: Metadata, V: MovieStore, I: Indexer, C: TorrentClient>(
-    Extension(movies): Extension<Arc<Movies<M, V, I, C>>>,
+type SharedMovies<M, V, I, C, P> = Arc<Movies<M, V, I, C, P>>;
+
+async fn search_movies<M: Metadata, V: MovieStore, I: Indexer, C: TorrentClient, P: Pause>(
+    Extension(movies): Extension<SharedMovies<M, V, I, C, P>>,
     Query(search): Query<Search>,
 ) -> Response {
     match movies.search(&search.query).await {
@@ -482,8 +485,8 @@ async fn list_movie_subscriptions<V: MovieStore, I: Indexer, C: TorrentClient>(
     }
 }
 
-async fn subscribe_to_movie<M: Metadata, V: MovieStore, I: Indexer, C: TorrentClient>(
-    Extension(movies): Extension<Arc<Movies<M, V, I, C>>>,
+async fn subscribe_to_movie<M: Metadata, V: MovieStore, I: Indexer, C: TorrentClient, P: Pause>(
+    Extension(movies): Extension<SharedMovies<M, V, I, C, P>>,
     Json(body): Json<Subscribe>,
 ) -> Response {
     let id = match movie_id(body.tmdb_id) {
@@ -1117,6 +1120,15 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct NoWait;
+
+    impl Pause for NoWait {
+        fn pause(&self) -> impl Future<Output = ()> + Send {
+            std::future::ready(())
+        }
+    }
+
     /// Knows only the torrent `known`, at 42%.
     struct FakeClient {
         known: InfoHash,
@@ -1307,6 +1319,7 @@ mod tests {
             movie_metadata,
             fake_movies.clone(),
             Arc::clone(&movie_downloads),
+            NoWait,
         );
         let downloads = Arc::new(Downloads::new(
             shows.clone(),

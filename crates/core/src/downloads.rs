@@ -50,7 +50,7 @@ pub trait Pause: Send + Sync + 'static {
     fn pause(&self) -> impl Future<Output = ()> + Send;
 }
 
-struct NoPause;
+pub(crate) struct NoPause;
 
 impl Pause for NoPause {
     fn pause(&self) -> impl Future<Output = ()> + Send {

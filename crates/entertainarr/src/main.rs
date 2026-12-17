@@ -120,7 +120,7 @@ fn new_movie_downloads(
 fn spawn_schedules(
     schedule: Arc<Schedule<Sqlite>>,
     subscriptions: &Arc<Subscriptions<Tmdb, Sqlite, Prowlarr, QBittorrent>>,
-    movies: &Arc<Movies<Tmdb, Sqlite, Prowlarr, QBittorrent>>,
+    movies: &Arc<Movies<Tmdb, Sqlite, Prowlarr, QBittorrent, Spacing>>,
     downloads: &Arc<Downloads<Sqlite, Prowlarr, QBittorrent>>,
     movie_downloads: &Arc<MovieDownloads<Sqlite, Prowlarr, QBittorrent>>,
     search_interval: Duration,
@@ -229,6 +229,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tmdb_movies,
         store.clone(),
         Arc::clone(&movie_downloads),
+        Spacing(config.search_spacing),
     ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     spawn_schedules(
