@@ -419,7 +419,7 @@ expect_status 201 "$s" "subscribe to a Movie without a primary date"
 s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":99}') || fail "unknown movie subscribe request"
 expect_status 404 "$s" "subscribe to an unknown Movie"
 [ "$(cat "$dir/b")" = '{"error":"unknown Movie"}' ] || fail "unknown Movie: unexpected body: $(cat "$dir/b")"
-movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true,\"download\":{\"state\":\"not_found\",\"searched_at\":0}},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false,\"download\":null}]"
+movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true,\"in_library\":false,\"download\":{\"state\":\"not_found\",\"searched_at\":0}},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false,\"in_library\":false,\"download\":null}]"
 # Subscribing to released Movie 11 starts its search, which the stub has nothing for; searched_at is a live time.
 seen=
 for _ in $(seq 50); do
@@ -461,7 +461,7 @@ movie_requests() { grep -cF '"GET /3/movie/13?' "$dir/tmdb-schedule.log" || true
 expect_movie_13() {
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$1: movie list request"
   expect_status 200 "$s" "$1: movie list"
-  grep -qF "\"tmdb_id\":13,\"title\":\"Stub Pending\",\"year\":null,\"poster_url\":null,\"released\":$2,\"download\":null}" "$dir/b" || fail "$1: Movie 13 is not released:$2: $(cat "$dir/b")"
+  grep -qF "\"tmdb_id\":13,\"title\":\"Stub Pending\",\"year\":null,\"poster_url\":null,\"released\":$2,\"in_library\":false,\"download\":null}" "$dir/b" || fail "$1: Movie 13 is not released:$2: $(cat "$dir/b")"
 }
 
 start
@@ -519,7 +519,7 @@ released=
 for _ in $(seq 50); do
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "movie refresh: list request"
   expect_status 200 "$s" "movie refresh: list"
-  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"download":null}' "$dir/b"; then released=1; break; fi
+  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"in_library":false,"download":null}' "$dir/b"; then released=1; break; fi
   sleep 0.1
 done
 [ -n "$released" ] || fail "movie refresh did not run: $(cat "$dir/b")"
@@ -552,7 +552,7 @@ downloading=
 for _ in $(seq 50); do
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "overdue search: movie list request"
   expect_status 200 "$s" "overdue search: movie list"
-  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"download":{"state":"downloading","progress":42}}' "$dir/b"; then downloading=1; break; fi
+  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"in_library":false,"download":{"state":"downloading","progress":42}}' "$dir/b"; then downloading=1; break; fi
   sleep 0.1
 done
 [ -n "$downloading" ] || fail "the overdue search did not send Movie 13: $(cat "$dir/b")"
