@@ -73,6 +73,27 @@ impl ShowStore for FakeStore {
         slot.insert((show.summary.clone(), episodes));
         Ok(true)
     }
+    async fn update_episodes(&self, id: TmdbId, episodes: &[Episode]) -> Result<bool, Error> {
+        if self.fail {
+            return Err(Error::Store);
+        }
+        let mut rows = self.rows.lock().expect("lock");
+        let Some((_, stored)) = rows.get_mut(&id.get()) else {
+            return Ok(false);
+        };
+        for episode in episodes {
+            let key = (episode.season, episode.number);
+            match stored.iter_mut().find(|(e, _)| (e.season, e.number) == key) {
+                Some((current, _)) => {
+                    current.title.clone_from(&episode.title);
+                    current.air_date = episode.air_date;
+                }
+                None => stored.push((episode.clone(), false)),
+            }
+        }
+        stored.sort_by_key(|(e, _)| (e.season, e.number));
+        Ok(true)
+    }
     async fn list_shows(&self) -> Result<Vec<ShowSummary>, Error> {
         if self.fail {
             return Err(Error::Store);

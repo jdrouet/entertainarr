@@ -738,6 +738,9 @@ mod tests {
             rows.push((show.summary.clone(), episodes));
             Ok(true)
         }
+        async fn update_episodes(&self, _: TmdbId, _: &[Episode]) -> Result<bool, Error> {
+            Ok(false)
+        }
         async fn list_shows(&self) -> Result<Vec<ShowSummary>, Error> {
             let rows = self.rows.lock().expect("lock");
             let mut shows: Vec<_> = rows.iter().map(|(s, _)| s.clone()).collect();

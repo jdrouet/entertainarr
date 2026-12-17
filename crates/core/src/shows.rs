@@ -250,6 +250,16 @@ pub trait ShowStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be written.
     fn insert_show(&self, show: &Show) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Adds new Episodes and sets title and air date on stored ones, keeping every other state.
+    /// `false`, with nothing changed, for a Show that is not stored. Atomic.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written; nothing is changed then.
+    fn update_episodes(
+        &self,
+        id: TmdbId,
+        episodes: &[Episode],
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Lists Shows ordered by title, then id.
     ///
     /// # Errors
