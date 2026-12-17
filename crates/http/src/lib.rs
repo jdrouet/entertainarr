@@ -1151,6 +1151,12 @@ mod tests {
             }
             Ok(true)
         }
+        async fn people(&self) -> Result<Vec<(TmdbId, Vec<TmdbId>)>, Error> {
+            Ok(Vec::new())
+        }
+        async fn cover_movies(&self, _: TmdbId, _: &[Movie]) -> Result<bool, Error> {
+            Ok(false)
+        }
     }
 
     struct FakeMetadata {

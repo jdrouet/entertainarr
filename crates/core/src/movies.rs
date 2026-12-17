@@ -165,6 +165,23 @@ pub trait PersonStore: Send + Sync + 'static {
         profile_url: Option<&str>,
         movies: &[Movie],
     ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Each stored Person, ascending by id, with the ids of the Movies they cover, ascending.
+    /// A Person covering no Movie is listed with an empty list.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn people(&self) -> impl Future<Output = Result<Vec<(TmdbId, Vec<TmdbId>)>, Error>> + Send;
+    /// In one transaction, records each of `movies` as covered by the stored Person `id`, with the
+    /// same rules as `insert_person`; a Movie this Person already covers is left as it was.
+    /// `false`, nothing changed, if the Person is not stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written; nothing is stored then.
+    fn cover_movies(
+        &self,
+        id: TmdbId,
+        movies: &[Movie],
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
 /// A Movie's state today: in the Library, else whether a digital or physical release date has
@@ -972,6 +989,45 @@ mod tests {
             for movie in movies {
                 if !rows.iter().any(|m| m.summary.id == movie.summary.id) {
                     rows.push(movie.clone());
+                }
+            }
+            Ok(true)
+        }
+        async fn people(&self) -> Result<Vec<(TmdbId, Vec<TmdbId>)>, Error> {
+            if self.fail_list {
+                return Err(Error::Store);
+            }
+            let mut found: Vec<_> = self
+                .people
+                .lock()
+                .expect("lock")
+                .iter()
+                .map(|p| {
+                    let mut movies = p.movies.clone();
+                    movies.sort();
+                    movies.dedup();
+                    (p.id, movies)
+                })
+                .collect();
+            found.sort_by_key(|(id, _)| *id);
+            Ok(found)
+        }
+        async fn cover_movies(&self, id: TmdbId, movies: &[Movie]) -> Result<bool, Error> {
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let mut people = self.people.lock().expect("lock");
+            let Some(person) = people.iter_mut().find(|p| p.id == id) else {
+                return Ok(false);
+            };
+            let mut rows = self.rows.lock().expect("lock");
+            for movie in movies {
+                let movie_id = movie.summary.id;
+                if !rows.iter().any(|m| m.summary.id == movie_id) {
+                    rows.push(movie.clone());
+                }
+                if !person.movies.contains(&movie_id) {
+                    person.movies.push(movie_id);
                 }
             }
             Ok(true)

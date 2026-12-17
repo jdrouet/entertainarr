@@ -688,32 +688,90 @@ impl PersonStore for Sqlite {
         if !created {
             return Ok(false);
         }
-        for movie in movies {
-            let summary = &movie.summary;
-            sqlx::query(
-                "INSERT INTO movies (tmdb_id, title, release_date, poster_url, digital_release, \
-                 physical_release, direct) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \
-                 ON CONFLICT(tmdb_id) DO NOTHING",
-            )
-            .bind(i64::from(summary.id.get()))
-            .bind(&summary.title)
-            .bind(summary.release_date.map(|date| date.to_string()))
-            .bind(summary.poster_url.as_deref())
-            .bind(movie.digital_release.map(|date| date.to_string()))
-            .bind(movie.physical_release.map(|date| date.to_string()))
-            .execute(&mut *tx)
-            .await
-            .map_err(store_err)?;
-            sqlx::query("INSERT INTO person_movies (person_id, movie_id) VALUES (?1, ?2)")
-                .bind(i64::from(id.get()))
-                .bind(i64::from(summary.id.get()))
-                .execute(&mut *tx)
-                .await
-                .map_err(store_err)?;
-        }
+        cover(&mut tx, id, movies).await?;
         tx.commit().await.map_err(store_err)?;
         Ok(true)
     }
+
+    async fn people(&self) -> Result<Vec<(TmdbId, Vec<TmdbId>)>, CoreError> {
+        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT p.tmdb_id, pm.movie_id FROM people p \
+             LEFT JOIN person_movies pm ON pm.person_id = p.tmdb_id \
+             ORDER BY p.tmdb_id, pm.movie_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        let mut people: Vec<(TmdbId, Vec<TmdbId>)> = Vec::new();
+        for (person, movie) in rows {
+            let person = tmdb_id(person)?;
+            if people.last().is_none_or(|(last, _)| *last != person) {
+                people.push((person, Vec::new()));
+            }
+            if let (Some(movie), Some((_, movies))) = (movie, people.last_mut()) {
+                movies.push(tmdb_id(movie)?);
+            }
+        }
+        Ok(people)
+    }
+
+    async fn cover_movies(&self, id: TmdbId, movies: &[Movie]) -> Result<bool, CoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        let stored: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM people WHERE tmdb_id = ?1)")
+                .bind(i64::from(id.get()))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(store_err)?;
+        if !stored {
+            return Ok(false);
+        }
+        cover(&mut tx, id, movies).await?;
+        tx.commit().await.map_err(store_err)?;
+        Ok(true)
+    }
+}
+
+async fn cover(
+    tx: &mut sqlx::SqliteConnection,
+    person: TmdbId,
+    movies: &[Movie],
+) -> Result<(), CoreError> {
+    for movie in movies {
+        let summary = &movie.summary;
+        sqlx::query(
+            "INSERT INTO movies (tmdb_id, title, release_date, poster_url, digital_release, \
+             physical_release, direct) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \
+             ON CONFLICT(tmdb_id) DO NOTHING",
+        )
+        .bind(i64::from(summary.id.get()))
+        .bind(&summary.title)
+        .bind(summary.release_date.map(|date| date.to_string()))
+        .bind(summary.poster_url.as_deref())
+        .bind(movie.digital_release.map(|date| date.to_string()))
+        .bind(movie.physical_release.map(|date| date.to_string()))
+        .execute(&mut *tx)
+        .await
+        .map_err(store_err)?;
+        sqlx::query(
+            "INSERT INTO person_movies (person_id, movie_id) VALUES (?1, ?2) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(i64::from(person.get()))
+        .bind(i64::from(summary.id.get()))
+        .execute(&mut *tx)
+        .await
+        .map_err(store_err)?;
+    }
+    Ok(())
+}
+
+fn tmdb_id(value: i64) -> Result<TmdbId, CoreError> {
+    TmdbId::new(narrow(value)?).ok_or(CoreError::Store)
 }
 
 impl WatchedStore for Sqlite {
@@ -2923,6 +2981,143 @@ mod tests {
             "SELECT COUNT(*) FROM person_movies",
         ] {
             assert_eq!(count(&path, sql).await, 0, "{sql}");
+        }
+    }
+
+    async fn people_of(store: &Sqlite) -> Vec<(u32, Vec<u32>)> {
+        store
+            .people()
+            .await
+            .expect("people")
+            .into_iter()
+            .map(|(id, movies)| (id.get(), movies.iter().map(|m| m.get()).collect()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn people_lists_each_person_with_the_movies_they_cover_ascending() {
+        let (_dir, _path, store) = store_with_movies(&[]).await;
+        let m = |id| movie(id, "M", [None, None, None]);
+        assert!(subscribe_person(&store, 2, &[m(13), m(11)]).await);
+        assert!(subscribe_person(&store, 1, &[m(12)]).await);
+        assert!(subscribe_person(&store, 3, &[]).await);
+        assert_eq!(
+            people_of(&store).await,
+            [(1, vec![12]), (2, vec![11, 13]), (3, vec![])]
+        );
+    }
+
+    #[tokio::test]
+    async fn covering_adds_new_movies_without_a_direct_subscription() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        assert!(subscribe_person(&store, 1, &[movie(11, "A", [None, None, None])]).await);
+        let added = [movie(12, "B", [None, None, None])];
+        assert!(store.cover_movies(tmdb(1), &added).await.expect("cover"));
+        assert_eq!(movie_ids(&store).await, [11, 12]);
+        assert_eq!(direct_flags(&path).await, [(11, 0), (12, 0)]);
+        assert_eq!(person_movies(&path).await, [(1, 11), (1, 12)]);
+    }
+
+    #[tokio::test]
+    async fn covering_keeps_a_stored_movies_data_and_state_and_a_covered_movie_as_it_was() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        assert!(
+            store
+                .insert_movie(&movie(11, "Old", [None, None, None]))
+                .await
+                .expect("insert")
+        );
+        assert!(claim_movie(&store, 11, 'a', 5).await);
+        assert!(subscribe_person(&store, 1, &[movie(12, "Twelve", [None, None, None])]).await);
+        let again = [
+            movie(11, "New", [None, None, None]),
+            movie(12, "New", [None, None, None]),
+        ];
+        assert!(store.cover_movies(tmdb(1), &again).await.expect("cover"));
+        let titles: Vec<_> = store
+            .list_movies()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|m| (m.summary.id.get(), m.summary.title))
+            .collect();
+        assert_eq!(titles, [(11, "Old".to_owned()), (12, "Twelve".to_owned())]);
+        assert_eq!(direct_flags(&path).await, [(11, 1), (12, 0)]);
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(11, at(5, SearchOutcome::Sent(infohash('a'))))]
+        );
+        assert_eq!(person_movies(&path).await, [(1, 11), (1, 12)]);
+    }
+
+    #[tokio::test]
+    async fn covering_for_an_unstored_person_stores_nothing() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        let added = [movie(11, "A", [None, None, None])];
+        assert!(!store.cover_movies(tmdb(9), &added).await.expect("cover"));
+        assert!(!store.cover_movies(tmdb(9), &[]).await.expect("cover"));
+        for sql in [
+            "SELECT COUNT(*) FROM movies",
+            "SELECT COUNT(*) FROM person_movies",
+        ] {
+            assert_eq!(count(&path, sql).await, 0, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_cover_stores_nothing() {
+        let cases = [
+            (
+                "person_movies",
+                "CREATE TRIGGER fail_12 BEFORE INSERT ON person_movies WHEN NEW.movie_id = 12 \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            ),
+            (
+                "movies",
+                "CREATE TRIGGER fail_12 BEFORE INSERT ON movies WHEN NEW.tmdb_id = 12 \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            ),
+        ];
+        for (case, trigger) in cases {
+            let (_dir, path, store) = store_with_movies(&[]).await;
+            assert!(subscribe_person(&store, 1, &[]).await);
+            raw_exec(&path, trigger).await;
+            let credits = [
+                movie(11, "A", [None, None, None]),
+                movie(12, "B", [None, None, None]),
+            ];
+            let result = store.cover_movies(tmdb(1), &credits).await;
+            assert!(matches!(result, Err(CoreError::Store)), "{case}");
+            for sql in [
+                "SELECT COUNT(*) FROM movies",
+                "SELECT COUNT(*) FROM person_movies",
+            ] {
+                assert_eq!(count(&path, sql).await, 0, "{case}: {sql}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn people_with_an_unreadable_id_is_a_store_error() {
+        let cases = [
+            (
+                "person",
+                "INSERT INTO people (tmdb_id, name) VALUES (0, 'Zero')",
+            ),
+            (
+                "movie",
+                "INSERT INTO people (tmdb_id, name) VALUES (1, 'One'); \
+                 INSERT INTO movies (tmdb_id, title) VALUES (0, 'Zero'); \
+                 INSERT INTO person_movies (person_id, movie_id) VALUES (1, 0)",
+            ),
+        ];
+        for (case, sql) in cases {
+            let (_dir, path, store) = store_with_movies(&[]).await;
+            raw_exec(&path, sql).await;
+            assert!(
+                matches!(store.people().await, Err(CoreError::Store)),
+                "{case}"
+            );
         }
     }
 
