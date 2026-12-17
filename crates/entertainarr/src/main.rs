@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Subscriptions, Watching,
-    hash_password,
+    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job,
+    REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching, hash_password,
 };
 use entertainarr_http::router;
 use entertainarr_library::DiskLibrary;
@@ -57,7 +57,33 @@ async fn main() -> Result<(), String> {
 
 #[expect(
     clippy::print_stderr,
-    reason = "the listen address and a failed import pass are the binary's only log lines"
+    reason = "the listen address and failed import and scheduled passes are the binary's only log lines"
+)]
+async fn scheduled<S, F, Fut>(schedule: Arc<Schedule<S>>, job: Job, period: Duration, mut pass: F)
+where
+    S: ScheduleStore,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let name = job.as_str();
+    loop {
+        let (delay, error) = schedule.wait(job, period).await;
+        if let Some(e) = error {
+            eprintln!("{name}: {e}");
+        }
+        tokio::time::sleep(delay).await;
+        if let Err(e) = pass().await {
+            eprintln!("{name}: {e}");
+        }
+        if let Err(e) = schedule.done(job).await {
+            eprintln!("{name}: {e}");
+        }
+    }
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "the listen address and failed import and scheduled passes are the binary's only log lines"
 )]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
@@ -67,6 +93,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::load(&PathBuf::from(path), |k| std::env::var(k).ok())?;
     let admin = Admin::new(config.admin_username, config.admin_password_hash);
     let store = Sqlite::open(&config.database).await?;
+    let schedule = Arc::new(Schedule::new(store.clone(), now));
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let prowlarr = Prowlarr::new(&config.prowlarr_url, config.prowlarr_api_key.as_str())
@@ -98,6 +125,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         now,
     ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
+    tokio::spawn(scheduled(
+        schedule,
+        Job::Refresh,
+        Duration::from_secs(REFRESH_INTERVAL_SECS),
+        {
+            let subscriptions = Arc::clone(&subscriptions);
+            move || {
+                let subscriptions = Arc::clone(&subscriptions);
+                async move { subscriptions.refresh().await }
+            }
+        },
+    ));
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(Duration::from_secs(IMPORT_INTERVAL_SECS));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -116,4 +155,91 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    const BASE: i64 = 1_718_452_800;
+    const PERIOD: Duration = Duration::from_secs(60);
+    const PASS: Duration = Duration::from_secs(10);
+    const EPSILON: Duration = Duration::from_millis(1);
+    const ALMOST_PERIOD: Duration = Duration::from_millis(59_998);
+
+    thread_local!(static START: Cell<Option<tokio::time::Instant>> = const { Cell::new(None) });
+
+    // Follows paused tokio time, so the first-start and done records differ.
+    fn clock() -> i64 {
+        let start = START.get().expect("clock started");
+        BASE + i64::try_from(start.elapsed().as_secs()).expect("small")
+    }
+
+    #[derive(Clone, Default)]
+    struct Writes(Arc<Mutex<Vec<(Job, i64)>>>);
+
+    impl ScheduleStore for Writes {
+        async fn last_run(&self, job: Job) -> Result<Option<i64>, Error> {
+            tokio::task::yield_now().await;
+            let writes = self.0.lock().expect("lock");
+            Ok(writes.iter().rev().find(|w| w.0 == job).map(|w| w.1))
+        }
+        async fn set_last_run(&self, job: Job, at: i64) -> Result<(), Error> {
+            tokio::task::yield_now().await;
+            self.0.lock().expect("lock").push((job, at));
+            Ok(())
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn records_pass_before_waiting_again(outcome: fn() -> Result<(), Error>) {
+        START.set(Some(tokio::time::Instant::now()));
+        let store = Writes::default();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&passes);
+        tokio::spawn(scheduled(
+            Arc::new(Schedule::new(store.clone(), clock)),
+            Job::Refresh,
+            PERIOD,
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    tokio::time::sleep(PASS).await;
+                    outcome()
+                }
+            },
+        ));
+        settle().await;
+        tokio::time::advance(PERIOD + EPSILON).await;
+        settle().await;
+        tokio::time::advance(PASS).await;
+        settle().await;
+        assert_eq!(
+            *store.0.lock().expect("lock"),
+            [(Job::Refresh, BASE), (Job::Refresh, BASE + 70)]
+        );
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        tokio::time::advance(ALMOST_PERIOD).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_records_successful_pass_before_waiting_again() {
+        records_pass_before_waiting_again(|| Ok(())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_records_failed_pass_before_waiting_again() {
+        records_pass_before_waiting_again(|| Err(Error::Store)).await;
+    }
 }
