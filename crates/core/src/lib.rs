@@ -9,6 +9,7 @@ mod downloads;
 mod fakes;
 mod imports;
 mod releases;
+mod schedule;
 mod shows;
 mod watched;
 
@@ -27,6 +28,7 @@ pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
     ShowName, Torrent, TorrentClient, TorrentSource,
 };
+pub use schedule::{Job, Schedule, ScheduleStore};
 pub use shows::{
     AirDate, CountryCode, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata,
     SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
@@ -38,6 +40,9 @@ pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// Seconds between passes of [`EpisodeImports::run`].
 pub const IMPORT_INTERVAL_SECS: u64 = 300;
+
+/// Seconds between Show metadata refreshes.
+pub const REFRESH_INTERVAL_SECS: u64 = 86400;
 
 /// Why a core use case failed.
 #[derive(Debug, thiserror::Error)]
