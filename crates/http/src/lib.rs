@@ -16,9 +16,9 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer,
-    Metadata, Movie, MovieStatus, MovieStore, MovieSummary, Movies, Principal, SESSION_TTL_SECS,
-    SeasonNumber, SessionStore, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
-    TorrentClient, User, UserId, UserStore, WatchedStore, Watching,
+    Metadata, Movie, MovieDownloads, MovieStatus, MovieStore, MovieSummary, Movies, Principal,
+    SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary, Subscribed,
+    Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -110,16 +110,18 @@ struct MovieSubscriptionBody {
     #[serde(flatten)]
     movie: MovieBody,
     released: bool,
+    download: Option<DownloadBody>,
 }
 
-impl From<&(Movie, MovieStatus)> for MovieSubscriptionBody {
-    fn from((movie, status): &(Movie, MovieStatus)) -> Self {
+impl From<&(Movie, MovieStatus, Option<Download>)> for MovieSubscriptionBody {
+    fn from((movie, status, download): &(Movie, MovieStatus, Option<Download>)) -> Self {
         Self {
             movie: MovieBody {
                 year: movie.year(),
                 ..MovieBody::from(&movie.summary)
             },
             released: *status == MovieStatus::Released,
+            download: download.clone().map(DownloadBody::from),
         }
     }
 }
@@ -221,6 +223,7 @@ pub fn router<
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
     movies: Arc<Movies<M, V>>,
+    movie_downloads: Arc<MovieDownloads<V, I, C>>,
     downloads: Arc<Downloads<T, I, C>>,
     watching: Arc<Watching<T, W, I, C>>,
     web_dir: &Path,
@@ -259,11 +262,12 @@ pub fn router<
         .route("/movies", get(search_movies::<M, V>))
         .route(
             "/movie-subscriptions",
-            get(list_movie_subscriptions::<M, V>).post(subscribe_to_movie::<M, V>),
+            get(list_movie_subscriptions::<V, I, C>).post(subscribe_to_movie::<M, V>),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
+        .layer(Extension(movie_downloads))
         .layer(Extension(downloads))
         .layer(Extension(watching));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
@@ -462,10 +466,10 @@ async fn search_movies<M: Metadata, V: MovieStore>(
     }
 }
 
-async fn list_movie_subscriptions<M: Metadata, V: MovieStore>(
-    Extension(movies): Extension<Arc<Movies<M, V>>>,
+async fn list_movie_subscriptions<V: MovieStore, I: Indexer, C: TorrentClient>(
+    Extension(movie_downloads): Extension<Arc<MovieDownloads<V, I, C>>>,
 ) -> Response {
-    match movies.list().await {
+    match movie_downloads.movies().await {
         Ok(rows) => Json(
             rows.iter()
                 .map(MovieSubscriptionBody::from)
@@ -963,6 +967,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeMovies {
         rows: Arc<Mutex<Vec<Movie>>>,
+        searches: Arc<Mutex<Vec<(TmdbId, LastSearch)>>>,
     }
 
     #[expect(
@@ -989,7 +994,7 @@ mod tests {
             Ok(rows)
         }
         async fn movie_searches(&self) -> Result<Vec<(TmdbId, LastSearch)>, Error> {
-            Ok(Vec::new())
+            Ok(self.searches.lock().expect("lock").clone())
         }
         async fn record_movie_search(&self, _: TmdbId, _: &LastSearch) -> Result<(), Error> {
             Ok(())
@@ -1204,6 +1209,7 @@ mod tests {
         app: Router,
         rows: Rows,
         shows: FakeShows,
+        movies: FakeMovies,
         metadata_down: Arc<AtomicBool>,
         web_dir: std::path::PathBuf,
         _dir: tempfile::TempDir,
@@ -1247,7 +1253,17 @@ mod tests {
             movies: movie_catalogue(),
             down: Arc::clone(&metadata_down),
         };
-        let movies = Movies::new(movie_metadata, FakeMovies::default(), || 1_718_409_600);
+        let fake_movies = FakeMovies::default();
+        let movies = Movies::new(movie_metadata, fake_movies.clone());
+        let movie_downloads = MovieDownloads::new(
+            fake_movies.clone(),
+            FakeIndexer,
+            FakeClient {
+                known: info_hash(1),
+            },
+            ReleaseRules::default(),
+            || 1_718_409_600,
+        );
         let downloads = Arc::new(Downloads::new(
             shows.clone(),
             FakeIndexer,
@@ -1269,12 +1285,14 @@ mod tests {
                 Arc::new(auth),
                 Arc::new(subscriptions),
                 Arc::new(movies),
+                Arc::new(movie_downloads),
                 downloads,
                 Arc::new(watching),
                 &web_dir,
             ),
             rows,
             shows,
+            movies: fake_movies,
             metadata_down,
             web_dir,
             _dir: dir,
@@ -2497,9 +2515,48 @@ mod tests {
         subscribe_to_movie_id(&fx, &headers, 12).await;
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
         assert_eq!(r.status, StatusCode::OK);
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false}"#;
-        let zulu = ZULU_MOVIE.replace('}', r#","released":true}"#);
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"download":null}"#;
+        let zulu = ZULU_MOVIE.replace('}', r#","released":true,"download":null}"#);
         assert_eq!(r.body, format!("[{alpha},{zulu}]"));
+    }
+
+    #[tokio::test]
+    async fn movie_list_reports_download_state() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        subscribe_to_movie_id(&fx, &headers, 11).await;
+        subscribe_to_movie_id(&fx, &headers, 12).await;
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"download":null}"#;
+        let search = |outcome| LastSearch {
+            at: 7,
+            outcome,
+            import_error: None,
+        };
+        let tmdb = |n| TmdbId::new(n).expect("id");
+        let stale = (tmdb(12), search(SearchOutcome::Failed));
+        let cases = [
+            (
+                SearchOutcome::NotFound,
+                r#"{"state":"not_found","searched_at":7}"#,
+            ),
+            (
+                SearchOutcome::Failed,
+                r#"{"state":"failed","searched_at":7}"#,
+            ),
+            (
+                SearchOutcome::Sent(info_hash(1)),
+                r#"{"state":"downloading","progress":42}"#,
+            ),
+        ];
+        for (outcome, state) in cases {
+            *fx.movies.searches.lock().expect("lock") =
+                vec![stale.clone(), (tmdb(11), search(outcome))];
+            let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
+            let zulu =
+                ZULU_MOVIE.replace('}', &format!(r#","released":true,"download":{state}}}"#));
+            assert_eq!(r.body, format!("[{alpha},{zulu}]"));
+        }
     }
 
     #[tokio::test]

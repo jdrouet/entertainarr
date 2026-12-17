@@ -419,7 +419,7 @@ expect_status 201 "$s" "subscribe to a Movie without a primary date"
 s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":99}') || fail "unknown movie subscribe request"
 expect_status 404 "$s" "subscribe to an unknown Movie"
 [ "$(cat "$dir/b")" = '{"error":"unknown Movie"}' ] || fail "unknown Movie: unexpected body: $(cat "$dir/b")"
-movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false}]"
+movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true,\"download\":null},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false,\"download\":null}]"
 s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list request"
 expect_status 200 "$s" "movie list"
 [ "$(cat "$dir/b")" = "$movies" ] || fail "movie list: unexpected body: $(cat "$dir/b")"
@@ -453,7 +453,7 @@ movie_requests() { grep -cF '"GET /3/movie/13?' "$dir/tmdb-schedule.log" || true
 expect_movie_13() {
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$1: movie list request"
   expect_status 200 "$s" "$1: movie list"
-  grep -qF "\"tmdb_id\":13,\"title\":\"Stub Pending\",\"year\":null,\"poster_url\":null,\"released\":$2}" "$dir/b" || fail "$1: Movie 13 is not released:$2: $(cat "$dir/b")"
+  grep -qF "\"tmdb_id\":13,\"title\":\"Stub Pending\",\"year\":null,\"poster_url\":null,\"released\":$2,\"download\":null}" "$dir/b" || fail "$1: Movie 13 is not released:$2: $(cat "$dir/b")"
 }
 
 start
@@ -508,7 +508,7 @@ released=
 for _ in $(seq 50); do
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "movie refresh: list request"
   expect_status 200 "$s" "movie refresh: list"
-  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true}' "$dir/b"; then released=1; break; fi
+  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"download":null}' "$dir/b"; then released=1; break; fi
   sleep 0.1
 done
 [ -n "$released" ] || fail "movie refresh did not run: $(cat "$dir/b")"

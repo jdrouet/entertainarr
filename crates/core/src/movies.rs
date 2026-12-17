@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::{
-    AirDate, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName, MovieQuery, Pause,
-    ReleaseRules, SearchOutcome, TmdbId, TorrentClient,
+    AirDate, Download, Error, Indexer, InfoHash, LastSearch, Metadata, MovieName, MovieQuery,
+    Pause, ReleaseRules, SearchOutcome, TmdbId, TorrentClient,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -124,22 +124,16 @@ impl MovieStatus {
     }
 }
 
-/// Searches, subscribes to and lists Movies.
+/// Searches for, subscribes to and refreshes Movies.
 #[derive(Debug)]
 pub struct Movies<M, S> {
     metadata: M,
     store: S,
-    now: fn() -> i64,
 }
 
 impl<M: Metadata, S: MovieStore> Movies<M, S> {
-    /// `now` supplies the unix time in seconds.
-    pub fn new(metadata: M, store: S, now: fn() -> i64) -> Self {
-        Self {
-            metadata,
-            store,
-            now,
-        }
+    pub fn new(metadata: M, store: S) -> Self {
+        Self { metadata, store }
     }
 
     /// Searches the metadata source for Movies matching the trimmed query.
@@ -182,22 +176,6 @@ impl<M: Metadata, S: MovieStore> Movies<M, S> {
             }
         }
         failure.map_or(Ok(()), Err)
-    }
-
-    /// The subscribed Movies, ordered as the store lists them, each with its release status today.
-    ///
-    /// # Errors
-    /// `Clock` if the clock is out of range, or a store error.
-    pub async fn list(&self) -> Result<Vec<(Movie, MovieStatus)>, Error> {
-        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
-        let movies = self.store.list_movies().await?;
-        Ok(movies
-            .into_iter()
-            .map(|movie| {
-                let status = MovieStatus::of(movie.digital_release, movie.physical_release, today);
-                (movie, status)
-            })
-            .collect())
     }
 }
 
@@ -311,6 +289,71 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
             }
         }
         Ok(())
+    }
+
+    /// The subscribed Movies in store order, each with its release status today and, if Released,
+    /// its download state. Progress comes live from the torrent client, `None` if it fails.
+    ///
+    /// # Errors
+    /// `Clock` if the clock is out of range, or a store error.
+    pub async fn movies(&self) -> Result<Vec<(Movie, MovieStatus, Option<Download>)>, Error> {
+        let movies = self.store.list_movies().await?;
+        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
+        // Snapshot before reading the store: a run stores its result before unmarking.
+        let running = self
+            .searching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let searches = self.store.movie_searches().await?;
+        let mut rows = Vec::new();
+        for movie in movies {
+            let id = movie.summary.id;
+            let status = MovieStatus::of(movie.digital_release, movie.physical_release, today);
+            let last = searches
+                .iter()
+                .find(|(m, _)| *m == id)
+                .map(|(_, last)| last);
+            let (download, hash) = match (status, last) {
+                (MovieStatus::Released, _) if running.contains(&id) => {
+                    (Some(Download::Searching), None)
+                }
+                (MovieStatus::Released, Some(last)) => match &last.outcome {
+                    SearchOutcome::Sent(hash) => (None, Some(hash)),
+                    SearchOutcome::Failed => (
+                        Some(Download::Failed {
+                            searched_at: last.at,
+                        }),
+                        None,
+                    ),
+                    SearchOutcome::NotFound => (
+                        Some(Download::NotFound {
+                            searched_at: last.at,
+                        }),
+                        None,
+                    ),
+                },
+                _ => (None, None),
+            };
+            rows.push((movie, status, download, hash));
+        }
+        let sent: Vec<InfoHash> = rows.iter().filter_map(|r| r.3.cloned()).collect();
+        let progress = if sent.is_empty() {
+            Vec::new()
+        } else {
+            self.client.progress(&sent).await.unwrap_or_default()
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(movie, status, download, hash)| {
+                let download = hash.map_or(download, |hash| {
+                    Some(Download::Downloading {
+                        progress: progress.iter().find(|(h, _)| h == hash).map(|(_, p)| *p),
+                    })
+                });
+                (movie, status, download)
+            })
+            .collect())
     }
 
     async fn mark(
@@ -576,17 +619,23 @@ mod tests {
     fn movies(
         metadata: &FakeMovieMetadata,
         store: &FakeMovieStore,
-        now: fn() -> i64,
     ) -> Movies<FakeMovieMetadata, FakeMovieStore> {
-        CLOCK.set(MAY_31);
-        Movies::new(metadata.clone(), store.clone(), now)
+        Movies::new(metadata.clone(), store.clone())
     }
 
-    fn statuses(movies: &Movies<FakeMovieMetadata, FakeMovieStore>) -> Vec<MovieStatus> {
-        block_on(movies.list())
-            .expect("list")
+    fn statuses(rig: &Rig) -> Vec<MovieStatus> {
+        block_on(rig.downloads.movies())
+            .expect("movies")
             .into_iter()
-            .map(|(_, status)| status)
+            .map(|(_, status, _)| status)
+            .collect()
+    }
+
+    fn listed(rig: &Rig) -> Vec<(u32, Option<Download>)> {
+        block_on(rig.downloads.movies())
+            .expect("movies")
+            .into_iter()
+            .map(|(m, _, download)| (m.summary.id.get(), download))
             .collect()
     }
 
@@ -646,53 +695,27 @@ mod tests {
 
     #[test]
     fn movie_released_on_its_digital_release_day_not_before() {
-        let (metadata, store) = stored_movies(Some("2024-06-01"), None);
-        let movies = movies(&metadata, &store, clock);
-        assert_eq!(statuses(&movies), [MovieStatus::NotReleased]);
+        let (_, store) = stored_movies(Some("2024-06-01"), None);
+        let rig = rig_with(Vec::new(), store, clock);
+        assert_eq!(statuses(&rig), [MovieStatus::NotReleased]);
         CLOCK.set(JUNE_1);
-        assert_eq!(statuses(&movies), [MovieStatus::Released]);
+        assert_eq!(statuses(&rig), [MovieStatus::Released]);
     }
 
     #[test]
     fn movie_released_when_only_its_physical_date_has_passed() {
-        let (metadata, store) = stored_movies(Some("2099-01-01"), Some("2024-06-01"));
-        let movies = movies(&metadata, &store, clock);
-        assert_eq!(statuses(&movies), [MovieStatus::NotReleased]);
+        let (_, store) = stored_movies(Some("2099-01-01"), Some("2024-06-01"));
+        let rig = rig_with(Vec::new(), store, clock);
+        assert_eq!(statuses(&rig), [MovieStatus::NotReleased]);
         CLOCK.set(JUNE_1);
-        assert_eq!(statuses(&movies), [MovieStatus::Released]);
+        assert_eq!(statuses(&rig), [MovieStatus::Released]);
     }
 
     #[test]
     fn movie_without_digital_or_physical_date_is_not_released() {
-        let (metadata, store) = stored_movies(None, None);
-        let movies = movies(&metadata, &store, fixed);
-        assert_eq!(statuses(&movies), [MovieStatus::NotReleased]);
-    }
-
-    #[test]
-    fn list_keeps_the_store_order() {
-        let (metadata, store) = stored_movies(None, None);
-        {
-            let mut rows = store.rows.lock().expect("lock");
-            rows[0].summary.id = TmdbId::new(2).expect("id");
-            rows[0].summary.title = "Zulu".to_owned();
-            let mut alpha = movie(None, Some(date("2024-05-01")), None);
-            alpha.summary.title = "Alpha".to_owned();
-            rows.push(alpha);
-        }
-        let movies = movies(&metadata, &store, fixed);
-        let listed: Vec<_> = block_on(movies.list())
-            .expect("list")
-            .into_iter()
-            .map(|(m, status)| (m.summary.id.get(), m.summary.title, status))
-            .collect();
-        assert_eq!(
-            listed,
-            [
-                (2, "Zulu".to_owned(), MovieStatus::NotReleased),
-                (1, "Alpha".to_owned(), MovieStatus::Released),
-            ]
-        );
+        let (_, store) = stored_movies(None, None);
+        let rig = rig_with(Vec::new(), store, fixed);
+        assert_eq!(statuses(&rig), [MovieStatus::NotReleased]);
     }
 
     #[test]
@@ -701,7 +724,7 @@ mod tests {
             movies: vec![movie(None, None, None)],
             ..Default::default()
         };
-        let movies = movies(&metadata, &FakeMovieStore::default(), fixed);
+        let movies = movies(&metadata, &FakeMovieStore::default());
         let found = block_on(movies.search(" dune ")).expect("search");
         assert_eq!(*metadata.queries.lock().expect("lock"), ["dune"]);
         assert!(matches!(
@@ -719,7 +742,7 @@ mod tests {
             ..Default::default()
         };
         let store = FakeMovieStore::default();
-        let movies = movies(&metadata, &store, fixed);
+        let movies = movies(&metadata, &store);
         let id = TmdbId::new(1).expect("id");
         assert!(block_on(movies.subscribe(id)).expect("first"));
         assert!(!block_on(movies.subscribe(id)).expect("second"));
@@ -729,7 +752,7 @@ mod tests {
     #[test]
     fn subscribing_to_an_unknown_movie_fails_and_stores_nothing() {
         let store = FakeMovieStore::default();
-        let movies = movies(&FakeMovieMetadata::default(), &store, fixed);
+        let movies = movies(&FakeMovieMetadata::default(), &store);
         let result = block_on(movies.subscribe(TmdbId::new(1).expect("id")));
         assert!(matches!(result, Err(Error::UnknownMovie)));
         assert!(store.rows.lock().expect("lock").is_empty());
@@ -742,7 +765,7 @@ mod tests {
             ..Default::default()
         };
         let store = FakeMovieStore::default();
-        let movies = movies(&metadata, &store, fixed);
+        let movies = movies(&metadata, &store);
         let result = block_on(movies.subscribe(TmdbId::new(1).expect("id")));
         assert!(matches!(result, Err(Error::Metadata)));
         assert!(store.rows.lock().expect("lock").is_empty());
@@ -758,19 +781,9 @@ mod tests {
             fail_insert: true,
             ..Default::default()
         };
-        let movies = movies(&metadata, &store, fixed);
+        let movies = movies(&metadata, &store);
         let result = block_on(movies.subscribe(TmdbId::new(1).expect("id")));
         assert!(matches!(result, Err(Error::Store)));
-    }
-
-    #[test]
-    fn list_store_failure_is_returned() {
-        let store = FakeMovieStore {
-            fail_list: true,
-            ..Default::default()
-        };
-        let movies = movies(&FakeMovieMetadata::default(), &store, fixed);
-        assert!(matches!(block_on(movies.list()), Err(Error::Store)));
     }
 
     fn tmdb(id: u32) -> TmdbId {
@@ -792,10 +805,11 @@ mod tests {
     fn refresh_turns_a_movie_released_once_tmdb_lists_its_date() {
         let (mut metadata, store) = stored_movies(None, None);
         metadata.movies = vec![movie(None, None, Some(date("2024-05-01")))];
-        let movies = movies(&metadata, &store, fixed);
-        assert_eq!(statuses(&movies), [MovieStatus::NotReleased]);
+        let movies = movies(&metadata, &store);
+        let rig = rig_with(Vec::new(), store, fixed);
+        assert_eq!(statuses(&rig), [MovieStatus::NotReleased]);
         block_on(movies.refresh()).expect("refresh");
-        assert_eq!(statuses(&movies), [MovieStatus::Released]);
+        assert_eq!(statuses(&rig), [MovieStatus::Released]);
     }
 
     #[test]
@@ -807,7 +821,7 @@ mod tests {
             failing: vec![tmdb(1)],
             ..Default::default()
         };
-        let movies = movies(&metadata, &store, fixed);
+        let movies = movies(&metadata, &store);
         assert!(matches!(block_on(movies.refresh()), Err(Error::Metadata)));
         assert_eq!(*store.updated.lock().expect("lock"), [tmdb(3)]);
         let rows = store.rows.lock().expect("lock");
@@ -829,7 +843,7 @@ mod tests {
             movies: vec![movie_with_id(1, None, None), movie_with_id(2, None, None)],
             ..Default::default()
         };
-        let movies = movies(&metadata, &store, fixed);
+        let movies = movies(&metadata, &store);
         assert!(matches!(block_on(movies.refresh()), Err(Error::Store)));
         assert_eq!(*metadata.asked.lock().expect("lock"), [tmdb(1)]);
     }
@@ -841,19 +855,9 @@ mod tests {
             ..Default::default()
         };
         let metadata = FakeMovieMetadata::default();
-        let movies = movies(&metadata, &store, fixed);
+        let movies = movies(&metadata, &store);
         assert!(matches!(block_on(movies.refresh()), Err(Error::Store)));
         assert!(metadata.asked.lock().expect("lock").is_empty());
-    }
-
-    #[test]
-    fn list_clock_out_of_range_is_clock_error() {
-        let movies = movies(
-            &FakeMovieMetadata::default(),
-            &FakeMovieStore::default(),
-            out_of_range,
-        );
-        assert!(matches!(block_on(movies.list()), Err(Error::Clock)));
     }
 
     use crate::fakes::{FakeClient, FakeIndexer, hash};
@@ -1322,5 +1326,139 @@ mod tests {
         let rig = rig_with(vec![stub(1)], FakeMovieStore::default(), out_of_range);
         assert!(matches!(pass(&rig, &pause(&rig)), Err(Error::Clock)));
         assert_eq!(queries(&rig), Vec::new());
+    }
+
+    fn seed(rig: &Rig, id: u32, search: LastSearch) {
+        set(
+            &mut rig.store.searches.lock().expect("lock"),
+            tmdb(id),
+            search,
+        );
+    }
+
+    #[test]
+    fn movie_list_keeps_the_store_order() {
+        let mut zulu = movie_with_id(2, None, None);
+        zulu.summary.title = "Zulu".to_owned();
+        let mut alpha = movie_with_id(1, Some("2024-05-01"), None);
+        alpha.summary.title = "Alpha".to_owned();
+        let rig = rig_with(vec![zulu, alpha], FakeMovieStore::default(), fixed);
+        let rows = block_on(rig.downloads.movies()).expect("movies");
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|(m, status, _)| (m.summary.id.get(), m.summary.title, status))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (2, "Zulu".to_owned(), MovieStatus::NotReleased),
+                (1, "Alpha".to_owned(), MovieStatus::Released),
+            ]
+        );
+    }
+
+    #[test]
+    fn movie_list_shows_each_download_state() {
+        let movies = (1..=5).map(stub).chain([unreleased(6)]).collect();
+        let rig = rig_with(movies, FakeMovieStore::default(), fixed);
+        seed(&rig, 1, outcome(10, SearchOutcome::NotFound));
+        seed(&rig, 2, outcome(20, SearchOutcome::Failed));
+        seed(&rig, 3, outcome(30, SearchOutcome::Sent(hash(1))));
+        seed(&rig, 4, outcome(40, SearchOutcome::Sent(hash(2))));
+        *rig.client.listed.lock().expect("lock") = vec![(hash(9), 99), (hash(1), 42)];
+        let downloading = |progress| Some(Download::Downloading { progress });
+        assert_eq!(
+            listed(&rig),
+            [
+                (1, Some(Download::NotFound { searched_at: 10 })),
+                (2, Some(Download::Failed { searched_at: 20 })),
+                (3, downloading(Some(42))),
+                (4, downloading(None)),
+                (5, None),
+                (6, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn movie_list_maps_states_by_id_not_position() {
+        let rig = rig_with(vec![stub(1), stub(2)], FakeMovieStore::default(), fixed);
+        seed(&rig, 2, outcome(20, SearchOutcome::Failed));
+        seed(&rig, 1, outcome(10, SearchOutcome::NotFound));
+        assert_eq!(
+            listed(&rig),
+            [
+                (1, Some(Download::NotFound { searched_at: 10 })),
+                (2, Some(Download::Failed { searched_at: 20 })),
+            ]
+        );
+    }
+
+    #[test]
+    fn movie_list_shows_searching_while_a_search_runs() {
+        let rig = rig();
+        let task = search(&rig, 1).expect("search").expect("started");
+        assert_eq!(listed(&rig), [(1, Some(Download::Searching))]);
+        block_on(task).expect("run");
+        let not_found = Download::NotFound {
+            searched_at: JUNE_1,
+        };
+        assert_eq!(listed(&rig), [(1, Some(not_found))]);
+    }
+
+    #[test]
+    fn movie_list_progress_needs_one_client_call() {
+        let rig = rig_with(vec![stub(1), stub(2)], FakeMovieStore::default(), fixed);
+        listed(&rig);
+        assert_eq!(rig.client.progress_calls.lock().expect("lock").len(), 0);
+        seed(&rig, 1, outcome(10, SearchOutcome::Sent(hash(1))));
+        seed(&rig, 2, outcome(20, SearchOutcome::Sent(hash(2))));
+        listed(&rig);
+        let calls = rig.client.progress_calls.lock().expect("lock").clone();
+        assert_eq!(calls, [[hash(1), hash(2)]]);
+    }
+
+    #[test]
+    fn movie_list_survives_a_client_failure() {
+        let rig = rig();
+        seed(&rig, 1, outcome(10, SearchOutcome::Sent(hash(1))));
+        *rig.client.progress_down.lock().expect("lock") = true;
+        let downloading = Download::Downloading { progress: None };
+        assert_eq!(listed(&rig), [(1, Some(downloading))]);
+    }
+
+    #[test]
+    fn movie_list_unreleased_movie_has_no_state() {
+        let rig = rig_with(vec![unreleased(1)], FakeMovieStore::default(), fixed);
+        seed(&rig, 1, outcome(10, SearchOutcome::Failed));
+        assert_eq!(listed(&rig), [(1, None)]);
+    }
+
+    #[test]
+    fn movie_list_store_failures_are_returned() {
+        let failing_list = FakeMovieStore {
+            fail_list: true,
+            ..FakeMovieStore::default()
+        };
+        let failing_searches = FakeMovieStore {
+            fail_searches: true,
+            ..FakeMovieStore::default()
+        };
+        for store in [failing_list, failing_searches] {
+            let rig = rig_with(vec![stub(1)], store, fixed);
+            assert!(matches!(
+                block_on(rig.downloads.movies()),
+                Err(Error::Store)
+            ));
+        }
+    }
+
+    #[test]
+    fn movie_list_clock_out_of_range_is_clock_error() {
+        let rig = rig_with(vec![stub(1)], FakeMovieStore::default(), out_of_range);
+        assert!(matches!(
+            block_on(rig.downloads.movies()),
+            Err(Error::Clock)
+        ));
     }
 }
