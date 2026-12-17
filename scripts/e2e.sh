@@ -33,7 +33,8 @@ expect_status() {
 # An env override from the caller must not mask what the config file says.
 app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
   -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD
-  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB -u ENTERTAINARR_LIBRARY_TV)
+  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB -u ENTERTAINARR_LIBRARY_TV
+  -u ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS -u ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS)
 
 # Extra arguments are env assignments for this start; $config picks the file.
 start() {
@@ -419,6 +420,7 @@ sed -e "s|^database = .*|database = \"$dir/schedule.sqlite\"|" \
   "$dir/config.toml" >"$dir/schedule.toml"
 config="$dir/schedule.toml"
 show_requests() { grep -cF '"GET /3/tv/7 HTTP' "$dir/tmdb-schedule.log" || true; }
+search_requests() { grep -cF 'GET /api/v1/search' "$dir/schedule-download.log" || true; }
 
 start
 s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "schedule sign-in request"
@@ -432,9 +434,11 @@ stop
 
 # A restart one day before the next refresh must not refresh at once.
 baseline=$(show_requests)
+searches=$(search_requests)
 start
 sleep 1
 [ "$(show_requests)" = "$baseline" ] || fail "a restart refreshed before the day was up"
+[ "$(search_requests)" = "$searches" ] || fail "a restart searched before the interval was up"
 stop
 
 # Backdating the row makes the refresh overdue: the next start runs it once, then waits a day.
@@ -442,6 +446,7 @@ python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("
 sed -i 's|"name":"Future","air_date":"2099-01-01"|"name":"Future","air_date":"2020-05-08"|' "$dir/tmdb-schedule/3_tv_7_season_1.json"
 sed -i 's|"episodes":\[|"episodes":[{"season_number":2,"episode_number":2,"name":"Second","air_date":"2021-05-08"},|' "$dir/tmdb-schedule/3_tv_7_season_2.json"
 baseline=$(show_requests)
+searches=$(search_requests)
 start
 future='"title":"Future","air_date":"2020-05-08"'
 second='"season":2,"number":2,"title":"Second"'
@@ -456,6 +461,34 @@ done
 grep -qF "$future" <<<"$seen" && grep -qF "$second" <<<"$seen" || fail "the overdue refresh did not run: $seen"
 sleep 1
 [ "$(show_requests)" = "$((baseline + 1))" ] || fail "the overdue refresh did not run exactly once"
+[ "$(search_requests)" = "$searches" ] || fail "the refresh pass searched"
+stop
+
+# A search 61 s old is overdue under a 60 s interval, so it runs once at start, without pausing, and skips the Sent S01E01. The refresh
+# above did not backdate it: each job keeps its own row.
+searched_at() { python3 -I -c 'import json,sys; print(next((e["download"] or {}).get("searched_at", 0) for e in json.loads(sys.argv[1]) if (e["season"], e["number"]) == (2, 1)))' "$1"; }
+before_at=$(searched_at "$seen") || fail "no S02E01 searched_at before the search run"
+searches=$(search_requests)
+adds=$(curl -s --max-time 5 "http://$xstub/stub/adds") || fail "adds request before the search run"
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" search || fail "the first start did not record the search schedule"
+start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
+for _ in $(seq 50); do
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "overdue search: episodes request"
+  expect_status 200 "$s" "overdue search: episodes"
+  seen=$(cat "$dir/b")
+  after_at=$(searched_at "$seen") || fail "no S02E01 searched_at after the search run"
+  if grep -qF '"title":"Future","air_date":"2020-05-08","status":"wanted","download":{"state":"not_found"' <<<"$seen" \
+    && grep -qF '"title":"Second","air_date":"2021-05-08","status":"wanted","download":{"state":"not_found"' <<<"$seen" \
+    && [ "$after_at" -gt "$before_at" ]; then break; fi
+  sleep 0.1
+done
+grep -qF '"title":"Future","air_date":"2020-05-08","status":"wanted","download":{"state":"not_found"' <<<"$seen" \
+  && grep -qF '"title":"Second","air_date":"2021-05-08","status":"wanted","download":{"state":"not_found"' <<<"$seen" \
+  && [ "$after_at" -gt "$before_at" ] || fail "the overdue search did not run: $seen"
+sleep 1
+# Each Episode search makes two indexer requests, by id and by title.
+[ "$(search_requests)" = "$((searches + 6))" ] || fail "the overdue search did not search exactly S01E02, S02E01 and S02E02"
+[ "$(curl -s --max-time 5 "http://$xstub/stub/adds")" = "$adds" ] || fail "the overdue search sent a Release"
 stop
 config=
 

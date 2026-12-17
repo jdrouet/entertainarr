@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job,
+    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, Pause,
     REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching, hash_password,
 };
 use entertainarr_http::router;
@@ -53,6 +53,15 @@ fn print_password_hash() -> Result<(), Box<dyn std::error::Error>> {
 async fn main() -> Result<(), String> {
     // Report the message text, not the error's Debug form.
     run().await.map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy)]
+struct Spacing(Duration);
+
+impl Pause for Spacing {
+    async fn pause(&self) {
+        tokio::time::sleep(self.0).await;
+    }
 }
 
 #[expect(
@@ -126,7 +135,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     tokio::spawn(scheduled(
-        schedule,
+        Arc::clone(&schedule),
         Job::Refresh,
         Duration::from_secs(REFRESH_INTERVAL_SECS),
         {
@@ -137,6 +146,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     ));
+    tokio::spawn(scheduled(schedule, Job::Search, config.search_interval, {
+        let downloads = Arc::clone(&downloads);
+        let spacing = Spacing(config.search_spacing);
+        move || {
+            let downloads = Arc::clone(&downloads);
+            async move { downloads.search_wanted(&spacing).await }
+        }
+    }));
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(Duration::from_secs(IMPORT_INTERVAL_SECS));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -236,6 +253,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn scheduled_records_successful_pass_before_waiting_again() {
         records_pass_before_waiting_again(|| Ok(())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spacing_pauses_for_its_duration() {
+        let start = tokio::time::Instant::now();
+        Spacing(Duration::from_secs(10)).pause().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 
     #[tokio::test(start_paused = true)]

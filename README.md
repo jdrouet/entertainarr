@@ -68,6 +68,8 @@ Each key can be overridden by an environment variable, which takes precedence ov
 | `releases.fallback_resolution`  | `ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION`  | `720p`                       |
 | `releases.max_size_mib`         | `ENTERTAINARR_RELEASES_MAX_SIZE_MIB`         | `2048`                       |
 | `library.tv`                    | `ENTERTAINARR_LIBRARY_TV`                    | required                     |
+| `schedule.search_interval_secs` | `ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS` | `21600`                      |
+| `schedule.search_spacing_secs`  | `ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS`  | `10`                         |
 
 `tmdb.access_token` is a TMDB API Read Access Token. The app refuses to start without it.
 
@@ -76,6 +78,8 @@ Each key can be overridden by an environment variable, which takes precedence ov
 The `[prowlarr]` and `[torrent]` sections are both required, and the app refuses to start without them. The torrent username and password are optional, but set both or neither. The Prowlarr and torrent base URLs must be exact, because the app follows no redirects. Both URLs must be `http` or `https`.
 
 The optional `[releases]` section sets the Release rules: resolutions like `720p`, and the maximum size in MiB. A bad value stops the boot.
+
+The optional `[schedule]` section sets how often the app searches Wanted Episodes and the pause between two Episode searches, in seconds. A bad value stops the boot.
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 

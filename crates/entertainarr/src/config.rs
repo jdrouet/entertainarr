@@ -3,6 +3,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use entertainarr_core::{PasswordHash, ReleaseRules, Resolution, Username};
 use serde::Deserialize;
@@ -76,6 +77,8 @@ pub(crate) struct Config {
     pub torrent_credentials: Option<(String, Secret)>,
     pub release_rules: ReleaseRules,
     pub library_tv: PathBuf,
+    pub search_interval: Duration,
+    pub search_spacing: Duration,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +93,7 @@ struct Raw {
     torrent: Option<RawTorrent>,
     releases: Option<RawReleases>,
     library: Option<RawLibrary>,
+    schedule: Option<RawSchedule>,
 }
 
 #[derive(Default, Deserialize)]
@@ -134,6 +138,14 @@ struct RawReleases {
     preferred_resolution: Option<String>,
     fallback_resolution: Option<String>,
     max_size_mib: Option<toml::Value>,
+}
+
+// Any TOML value, so a wrong type or a negative number reaches our check.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSchedule {
+    search_interval_secs: Option<toml::Value>,
+    search_spacing_secs: Option<toml::Value>,
 }
 
 fn toml_error(text: &str, e: &toml::de::Error) -> Error {
@@ -258,6 +270,27 @@ fn max_size(
         })
 }
 
+fn secs(
+    env: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+    name: &'static str,
+    file: Option<&toml::Value>,
+    default: u64,
+    min: u64,
+) -> Result<Duration, Error> {
+    let secs = match env(var) {
+        Some(value) => value.parse::<u64>().ok(),
+        None => match file {
+            Some(toml::Value::Integer(secs)) => u64::try_from(*secs).ok(),
+            Some(_) => None,
+            None => Some(default),
+        },
+    };
+    secs.filter(|secs| *secs >= min)
+        .map(Duration::from_secs)
+        .ok_or(Error::Invalid { name, var })
+}
+
 fn release_rules(
     env: &impl Fn(&str) -> Option<String>,
     raw: RawReleases,
@@ -294,6 +327,23 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
     let torrent = raw.torrent.unwrap_or_default();
     let library = raw.library.unwrap_or_default();
     let release_rules = release_rules(&env, raw.releases.unwrap_or_default())?;
+    let schedule = raw.schedule.unwrap_or_default();
+    let search_interval = secs(
+        &env,
+        "ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS",
+        "schedule.search_interval_secs",
+        schedule.search_interval_secs.as_ref(),
+        21_600,
+        1,
+    )?;
+    let search_spacing = secs(
+        &env,
+        "ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS",
+        "schedule.search_spacing_secs",
+        schedule.search_spacing_secs.as_ref(),
+        10,
+        0,
+    )?;
     let access_token = secret(
         &env,
         "ENTERTAINARR_TMDB_ACCESS_TOKEN",
@@ -346,6 +396,8 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         torrent_credentials: torrent_credentials(&env, torrent.username, torrent.password)?,
         release_rules,
         library_tv,
+        search_interval,
+        search_spacing,
     })
 }
 
@@ -650,6 +702,62 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
                 assert!(!shown.contains(&value), "{shown}");
             }
         }
+    }
+
+    fn schedule(c: &Config) -> (u64, u64) {
+        (c.search_interval.as_secs(), c.search_spacing.as_secs())
+    }
+
+    #[test]
+    fn schedule_defaults_and_overrides() {
+        let c = parse(FULL, env_of(&[])).expect("parse");
+        assert_eq!(schedule(&c), (21_600, 10));
+        let text =
+            format!("{FULL}\n[schedule]\nsearch_interval_secs = 60\nsearch_spacing_secs = 0\n");
+        let c = parse(&text, env_of(&[])).expect("parse");
+        assert_eq!(schedule(&c), (60, 0));
+        let env = [
+            ("ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS", "120"),
+            ("ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS", "3"),
+        ];
+        let c = parse(&text, env_of(&env)).expect("parse");
+        assert_eq!(schedule(&c), (120, 3));
+    }
+
+    #[test]
+    fn invalid_schedule_values_are_refused() {
+        const INTERVAL: &str = "ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS";
+        const SPACING: &str = "ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS";
+        let interval = "schedule.search_interval_secs";
+        let spacing = "schedule.search_spacing_secs";
+        let file_rows = [
+            (interval, "search_interval_secs = 0"),
+            (interval, "search_interval_secs = -1"),
+            (interval, "search_interval_secs = \"x\""),
+            (interval, "search_interval_secs = 1.5"),
+            (spacing, "search_spacing_secs = -1"),
+        ];
+        let env_rows = [
+            (interval, INTERVAL, "0"),
+            (interval, INTERVAL, "x"),
+            (spacing, SPACING, "-1"),
+        ];
+        let mut cases = Vec::new();
+        for (name, line) in file_rows {
+            cases.push((name, format!("{FULL}\n[schedule]\n{line}\n"), vec![]));
+        }
+        for (name, var, value) in env_rows {
+            cases.push((name, FULL.to_owned(), vec![(var, value)]));
+        }
+        for (name, text, env) in cases {
+            let err = parse(&text, env_of(&env)).expect_err(name);
+            assert!(matches!(err, Error::Invalid { .. }), "{name}: {err:?}");
+            assert!(err.to_string().contains(name), "{err}");
+        }
+        let zero = format!("{FULL}\n[schedule]\nsearch_spacing_secs = 0\n");
+        assert_eq!(schedule(&parse(&zero, env_of(&[])).expect("parse")).1, 0);
+        let env = [(SPACING, "0")];
+        assert_eq!(schedule(&parse(FULL, env_of(&env)).expect("parse")).1, 0);
     }
 
     #[test]
