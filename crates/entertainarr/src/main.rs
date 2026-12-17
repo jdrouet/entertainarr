@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, Pause,
+    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, Movies, Pause,
     REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching, hash_password,
 };
 use entertainarr_http::router;
@@ -105,6 +105,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let schedule = Arc::new(Schedule::new(store.clone(), now));
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
+    let tmdb_movies = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let prowlarr = Prowlarr::new(&config.prowlarr_url, config.prowlarr_api_key.as_str())
         .map_err(|e| format!("prowlarr: {e}"))?;
     let credentials = config
@@ -133,6 +134,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&downloads),
         now,
     ));
+    let movies = Arc::new(Movies::new(tmdb_movies, store.clone(), now));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     tokio::spawn(scheduled(
         Arc::clone(&schedule),
@@ -168,7 +170,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(
         listener,
-        router(auth, subscriptions, downloads, watching, &config.web_dir),
+        router(
+            auth,
+            subscriptions,
+            movies,
+            downloads,
+            watching,
+            &config.web_dir,
+        ),
     )
     .await?;
     Ok(())
