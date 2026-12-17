@@ -47,7 +47,11 @@ export type Download =
   | { state: 'not_found' | 'failed'; searched_at: number }
   | { state: 'import_failed'; error: string }
 
-export type MovieRow = Movie & { released: boolean; download: Download | null }
+export type MovieRow = Movie & {
+  released: boolean
+  in_library: boolean
+  download: Download | null
+}
 
 export function isMovie(v: unknown): v is Movie {
   return (
@@ -96,6 +100,8 @@ export function isMovieRow(v: unknown): v is MovieRow {
     isMovie(v) &&
     'released' in v &&
     typeof v.released === 'boolean' &&
+    'in_library' in v &&
+    typeof v.in_library === 'boolean' &&
     'download' in v &&
     (v.download === null || isDownload(v.download))
   )

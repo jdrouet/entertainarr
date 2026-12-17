@@ -6,7 +6,8 @@ type Download =
   | { state: 'searching' }
   | { state: 'downloading'; progress: number | null }
   | { state: 'not_found' | 'failed'; searched_at: number }
-type Row = Movie & { released: boolean; download: Download | null }
+  | { state: 'import_failed'; error: string }
+type Row = Movie & { released: boolean; in_library: boolean; download: Download | null }
 type Answer<T> = T[] | number | 'abort'
 
 const unexpected: string[] = []
@@ -35,8 +36,8 @@ function movie(
   return { tmdb_id: id, title, year, poster_url: poster } satisfies Movie
 }
 
-function row(m: Movie, released = true, download: Download | null = null): Row {
-  return { ...m, released, download }
+function row(m: Movie, released = true, download: Download | null = null, in_library = false): Row {
+  return { ...m, released, in_library, download }
 }
 
 function answer(route: Parameters<Parameters<Page['route']>[1]>[0], a: Answer<unknown>) {
@@ -387,6 +388,30 @@ test('a Movie row with a malformed download is a list error', async ({ page }, t
   await fakeMovies(page, { list: [bad] as unknown as Row[] })
   await openMovies(page, testInfo)
   await expect(page.getByRole('alert')).toHaveText(failed)
+})
+
+test('a Movie row with a malformed in_library is a list error', async ({ page }, testInfo) => {
+  const bad = { ...row(a), in_library: 'yes' }
+  await fakeMovies(page, { list: [bad] as unknown as Row[] })
+  await openMovies(page, testInfo)
+  await expect(page.getByRole('alert')).toHaveText(failed)
+})
+
+test('a Movie in the Library says In Library and a failed import says why', async ({
+  page,
+}, testInfo) => {
+  const error = 'could not copy into the Library: the Library folder is missing'
+  await fakeMovies(page, {
+    list: [
+      row(movie(1, 'Kept', 2021), true, null, true),
+      row(movie(2, 'Broken', 2021), true, { state: 'import_failed', error }),
+    ],
+  })
+  await openMovies(page, testInfo)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText([
+    'Kept (2021) · In Library',
+    `Broken (2021) · Released · Import failed: ${error}`,
+  ])
 })
 
 test('a Movie that is not released is never polled', async ({ page }, testInfo) => {
