@@ -4,7 +4,9 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use crate::{Downloads, Error, Indexer, InfoHash, Movie, MovieSummary, TorrentClient};
+use crate::{
+    Downloads, Error, Indexer, InfoHash, Movie, MovieSummary, Person, PersonSummary, TorrentClient,
+};
 
 /// A Show's or Movie's TMDB identity; always positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -234,6 +236,19 @@ pub trait Metadata: Send + Sync + 'static {
     /// # Errors
     /// Returns [`Error::Metadata`] if the source fails.
     fn movie(&self, id: TmdbId) -> impl Future<Output = Result<Option<Movie>, Error>> + Send;
+    /// The query arrives trimmed and non-empty. No match is `Ok` with an empty list.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn search_people(
+        &self,
+        query: &str,
+    ) -> impl Future<Output = Result<Vec<PersonSummary>, Error>> + Send;
+    /// Returns `None` when the source has no Person with this id.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn person(&self, id: TmdbId) -> impl Future<Output = Result<Option<Person>, Error>> + Send;
 }
 
 /// What the last search for an Episode ended in.
@@ -521,6 +536,12 @@ mod tests {
             Ok(Vec::new())
         }
         async fn movie(&self, _id: TmdbId) -> Result<Option<Movie>, Error> {
+            Ok(None)
+        }
+        async fn search_people(&self, _query: &str) -> Result<Vec<PersonSummary>, Error> {
+            Ok(Vec::new())
+        }
+        async fn person(&self, _id: TmdbId) -> Result<Option<Person>, Error> {
             Ok(None)
         }
     }
