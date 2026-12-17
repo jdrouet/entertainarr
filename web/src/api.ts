@@ -41,6 +41,29 @@ export type Movie = {
   poster_url: string | null
 }
 
+export type Person = {
+  tmdb_id: number
+  name: string
+  known_for: string[]
+  profile_url: string | null
+}
+
+export function isPerson(v: unknown): v is Person {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    'tmdb_id' in v &&
+    typeof v.tmdb_id === 'number' &&
+    'name' in v &&
+    typeof v.name === 'string' &&
+    'known_for' in v &&
+    Array.isArray(v.known_for) &&
+    v.known_for.every((t) => typeof t === 'string') &&
+    'profile_url' in v &&
+    (v.profile_url === null || typeof v.profile_url === 'string')
+  )
+}
+
 export type Download =
   | { state: 'searching' }
   | { state: 'downloading'; progress: number | null }
