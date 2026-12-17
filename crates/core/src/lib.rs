@@ -27,8 +27,8 @@ pub use downloads::{Download, Downloads, Pause};
 pub use imports::{DownloadedFile, EpisodeImports, Library, LibraryPath, main_video};
 pub use movies::{Movie, MovieStatus, MovieStore, MovieSummary, Movies};
 pub use releases::{
-    AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
-    ShowName, Torrent, TorrentClient, TorrentSource,
+    AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, MovieName, MovieQuery, Release,
+    ReleaseRules, Resolution, ShowName, Torrent, TorrentClient, TorrentSource,
 };
 pub use schedule::{Job, Schedule, ScheduleStore};
 pub use shows::{

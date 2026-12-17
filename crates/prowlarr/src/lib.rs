@@ -10,8 +10,8 @@ use std::fmt;
 use std::time::Duration;
 
 use entertainarr_core::{
-    DownloadLink, EpisodeQuery, Error as CoreError, Indexer, InfoHash, Release, Torrent,
-    TorrentSource,
+    DownloadLink, EpisodeQuery, Error as CoreError, Indexer, InfoHash, MovieQuery, Release,
+    Torrent, TorrentSource,
 };
 use reqwest::Url;
 use reqwest::header::{HeaderValue, LOCATION};
@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const TV_CATEGORY: &str = "5000";
+const MOVIE_CATEGORY: &str = "2000";
 const MAX_REDIRECTS: usize = 5;
 const MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -75,16 +76,17 @@ impl Prowlarr {
         })
     }
 
-    async fn query(&self, query: &str, kind: &str) -> Result<Vec<Release>, CoreError> {
+    async fn query(
+        &self,
+        query: &str,
+        kind: &str,
+        category: &str,
+    ) -> Result<Vec<Release>, CoreError> {
         let response = self
             .client
             .get(format!("{}/api/v1/search", self.base_url))
             .header("x-api-key", self.key.clone())
-            .query(&[
-                ("query", query),
-                ("type", kind),
-                ("categories", TV_CATEGORY),
-            ])
+            .query(&[("query", query), ("type", kind), ("categories", category)])
             .send()
             .await
             .map_err(|_| CoreError::Indexer)?;
@@ -183,9 +185,24 @@ impl Indexer for Prowlarr {
             query.show.get()
         );
         // The id query is best effort: not every indexer supports it.
-        let mut found = self.query(&by_id, "tvsearch").await.unwrap_or_default();
+        let mut found = self
+            .query(&by_id, "tvsearch", TV_CATEGORY)
+            .await
+            .unwrap_or_default();
         let by_title = format!("{} S{season:02}E{number:02}", query.title);
-        found.extend(self.query(&by_title, "search").await?);
+        found.extend(self.query(&by_title, "search", TV_CATEGORY).await?);
+        Ok(found)
+    }
+
+    async fn search_movie(&self, query: &MovieQuery<'_>) -> Result<Vec<Release>, CoreError> {
+        let by_id = format!("{{TmdbId:{}}}", query.movie.get());
+        // The id query is best effort: not every indexer supports it.
+        let mut found = self
+            .query(&by_id, "movie", MOVIE_CATEGORY)
+            .await
+            .unwrap_or_default();
+        let by_title = format!("{} {}", query.title, query.year);
+        found.extend(self.query(&by_title, "search", MOVIE_CATEGORY).await?);
         Ok(found)
     }
 
@@ -456,6 +473,47 @@ mod tests {
             assert_eq!(param(&url, "categories"), "5000");
             assert!(has_key(head), "{head}");
         }
+    }
+
+    async fn search_movie(prowlarr: &Prowlarr) -> Result<Vec<Release>, CoreError> {
+        let query = MovieQuery {
+            movie: TmdbId::new(11).expect("id"),
+            title: "Stub Movie",
+            year: 2021,
+        };
+        within(prowlarr.search_movie(&query)).await
+    }
+
+    #[tokio::test]
+    async fn movie_search_queries_by_id_then_title_in_movie_category() {
+        let stub = stub(vec![(200, BY_ID), (200, BY_TITLE)]).await;
+        let found = search_movie(&stub.prowlarr()).await.expect("search");
+        assert_eq!(titles(&found), ["by id", "by title"]);
+        let heads = stub.finish().await;
+        let expected = [("{TmdbId:11}", "movie"), ("Stub Movie 2021", "search")];
+        assert_eq!(heads.len(), 2);
+        for (head, (query, kind)) in heads.iter().zip(expected) {
+            let url = url(head);
+            assert_eq!(param(&url, "query"), query);
+            assert_eq!(param(&url, "type"), kind);
+            assert_eq!(param(&url, "categories"), "2000");
+        }
+    }
+
+    #[tokio::test]
+    async fn movie_search_by_id_is_best_effort() {
+        let stub = stub(vec![(500, BY_ID), (200, BY_TITLE)]).await;
+        let found = search_movie(&stub.prowlarr()).await.expect("search");
+        assert_eq!(titles(&found), ["by title"]);
+        stub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn failed_movie_title_search_is_indexer_error() {
+        let stub = stub(vec![(200, "[]"), (500, "[]")]).await;
+        let result = search_movie(&stub.prowlarr()).await;
+        assert!(matches!(result, Err(CoreError::Indexer)));
+        stub.finish().await;
     }
 
     #[tokio::test]

@@ -668,8 +668,8 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
         AddError, Admin, DownloadLink, DownloadedFile, Episode, EpisodeQuery, InfoHash, LastSearch,
-        Movie, MovieStore, MovieSummary, PasswordHash, Release, ReleaseRules, SearchOutcome,
-        SeasonNumber, Session, Show, Torrent, User, UserId, Username, hash_password,
+        Movie, MovieQuery, MovieStore, MovieSummary, PasswordHash, Release, ReleaseRules,
+        SearchOutcome, SeasonNumber, Session, Show, Torrent, User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -1043,6 +1043,9 @@ mod tests {
 
     impl Indexer for FakeIndexer {
         async fn search(&self, _: &EpisodeQuery<'_>) -> Result<Vec<Release>, Error> {
+            std::future::pending().await
+        }
+        async fn search_movie(&self, _: &MovieQuery<'_>) -> Result<Vec<Release>, Error> {
             std::future::pending().await
         }
         async fn torrent(&self, _: &DownloadLink) -> Result<Torrent, Error> {
