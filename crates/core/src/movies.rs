@@ -130,11 +130,14 @@ pub trait MovieStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
-/// Whether a Movie is out: a digital or physical release date has passed.
+/// A Movie's state today: in the Library, else whether a digital or physical release date has
+/// passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovieStatus {
     Released,
     NotReleased,
+    /// In the Library; it is never searched again.
+    InLibrary,
 }
 
 impl MovieStatus {
@@ -358,8 +361,9 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
         Ok(())
     }
 
-    /// The subscribed Movies in store order, each with its release status today and, if Released,
-    /// its download state. Progress comes live from the torrent client, `None` if it fails.
+    /// The subscribed Movies in store order, each with its status today (in the Library, else
+    /// released or not) and, if Released, its download state. Progress comes live from the
+    /// torrent client, `None` if it fails.
     ///
     /// # Errors
     /// `Clock` if the clock is out of range, or a store error.
@@ -373,10 +377,15 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let searches = self.store.movie_searches().await?;
+        let in_library = self.store.library_movies().await?;
         let mut rows = Vec::new();
         for movie in movies {
             let id = movie.summary.id;
-            let status = MovieStatus::of(movie.digital_release, movie.physical_release, today);
+            let status = if in_library.contains(&id) {
+                MovieStatus::InLibrary
+            } else {
+                MovieStatus::of(movie.digital_release, movie.physical_release, today)
+            };
             let last = searches
                 .iter()
                 .find(|(m, _)| *m == id)
@@ -386,7 +395,15 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
                     (Some(Download::Searching), None)
                 }
                 (MovieStatus::Released, Some(last)) => match &last.outcome {
-                    SearchOutcome::Sent(hash) => (None, Some(hash)),
+                    SearchOutcome::Sent(hash) => match &last.import_error {
+                        Some(error) => (
+                            Some(Download::ImportFailed {
+                                error: error.clone(),
+                            }),
+                            None,
+                        ),
+                        None => (None, Some(hash)),
+                    },
                     SearchOutcome::Failed => (
                         Some(Download::Failed {
                             searched_at: last.at,
@@ -1618,6 +1635,73 @@ mod tests {
                 (2, Some(Download::Failed { searched_at: 20 })),
             ]
         );
+    }
+
+    #[test]
+    fn movie_list_shows_an_imported_movie_in_the_library_without_a_download() {
+        let rig = rig_with(vec![stub(12), stub(11)], FakeMovieStore::default(), fixed);
+        seed(&rig, 11, outcome(10, SearchOutcome::Sent(hash(1))));
+        seed(&rig, 12, outcome(20, SearchOutcome::Sent(hash(2))));
+        rig.store.library.lock().expect("lock").push(tmdb(11));
+        *rig.client.listed.lock().expect("lock") = vec![(hash(1), 100), (hash(2), 100)];
+        let rows: Vec<_> = block_on(rig.downloads.movies())
+            .expect("movies")
+            .into_iter()
+            .map(|(m, status, download)| (m.summary.id.get(), status, download))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    12,
+                    MovieStatus::Released,
+                    Some(Download::Downloading {
+                        progress: Some(100)
+                    })
+                ),
+                (11, MovieStatus::InLibrary, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn movie_list_shows_an_import_failure() {
+        let rig = rig_with(vec![stub(11), stub(12)], FakeMovieStore::default(), fixed);
+        seed(
+            &rig,
+            11,
+            LastSearch {
+                import_error: Some("disk full".to_owned()),
+                ..outcome(10, SearchOutcome::Sent(hash(1)))
+            },
+        );
+        seed(&rig, 12, outcome(20, SearchOutcome::Sent(hash(2))));
+        *rig.client.listed.lock().expect("lock") = vec![(hash(1), 100), (hash(2), 42)];
+        assert_eq!(
+            listed(&rig),
+            [
+                (
+                    11,
+                    Some(Download::ImportFailed {
+                        error: "disk full".to_owned()
+                    })
+                ),
+                (12, Some(Download::Downloading { progress: Some(42) })),
+            ]
+        );
+    }
+
+    #[test]
+    fn movie_list_library_read_failure_is_returned() {
+        let store = FakeMovieStore {
+            fail_library: true,
+            ..FakeMovieStore::default()
+        };
+        let rig = rig_with(vec![stub(1)], store, fixed);
+        assert!(matches!(
+            block_on(rig.downloads.movies()),
+            Err(Error::Store)
+        ));
     }
 
     #[test]

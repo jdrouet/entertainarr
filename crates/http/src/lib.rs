@@ -110,6 +110,7 @@ struct MovieSubscriptionBody {
     #[serde(flatten)]
     movie: MovieBody,
     released: bool,
+    in_library: bool,
     download: Option<DownloadBody>,
 }
 
@@ -120,7 +121,8 @@ impl From<&(Movie, MovieStatus, Option<Download>)> for MovieSubscriptionBody {
                 year: movie.year(),
                 ..MovieBody::from(&movie.summary)
             },
-            released: *status == MovieStatus::Released,
+            released: *status != MovieStatus::NotReleased,
+            in_library: *status == MovieStatus::InLibrary,
             download: download.clone().map(DownloadBody::from),
         }
     }
@@ -977,6 +979,7 @@ mod tests {
     struct FakeMovies {
         rows: Arc<Mutex<Vec<Movie>>>,
         searches: Arc<Mutex<Vec<(TmdbId, LastSearch)>>>,
+        library: Arc<Mutex<Vec<TmdbId>>>,
     }
 
     #[expect(
@@ -1025,7 +1028,7 @@ mod tests {
             Ok(())
         }
         async fn library_movies(&self) -> Result<Vec<TmdbId>, Error> {
-            Ok(Vec::new())
+            Ok(self.library.lock().expect("lock").clone())
         }
         async fn mark_movie_imported(&self, _: TmdbId, _: &InfoHash) -> Result<bool, Error> {
             Ok(false)
@@ -2563,7 +2566,10 @@ mod tests {
         let r = subscribe_to_movie_id(&fx, &headers, 11).await;
         assert_eq!(r.status, StatusCode::CREATED);
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
-        let zulu = ZULU_MOVIE.replace('}', r#","released":true,"download":{"state":"searching"}}"#);
+        let zulu = ZULU_MOVIE.replace(
+            '}',
+            r#","released":true,"in_library":false,"download":{"state":"searching"}}"#,
+        );
         assert!(r.body.contains(&zulu), "{}", r.body);
         settle().await;
         assert_eq!(fx.movie_searches.load(Ordering::SeqCst), 1);
@@ -2577,7 +2583,7 @@ mod tests {
         let r = subscribe_to_movie_id(&fx, &headers, 12).await;
         assert_eq!(r.status, StatusCode::CREATED);
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"download":null}"#;
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
         assert_eq!(r.body, format!("[{alpha}]"));
         settle().await;
         assert_eq!(fx.movie_searches.load(Ordering::SeqCst), 0);
@@ -2591,8 +2597,36 @@ mod tests {
         seed_movies(&fx);
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
         assert_eq!(r.status, StatusCode::OK);
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"download":null}"#;
-        let zulu = ZULU_MOVIE.replace('}', r#","released":true,"download":null}"#);
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
+        let zulu = ZULU_MOVIE.replace(
+            '}',
+            r#","released":true,"in_library":false,"download":null}"#,
+        );
+        assert_eq!(r.body, format!("[{alpha},{zulu}]"));
+    }
+
+    #[tokio::test]
+    async fn movie_list_reports_an_imported_movie_in_the_library() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_movies(&fx);
+        let tmdb = |n| TmdbId::new(n).expect("id");
+        *fx.movies.searches.lock().expect("lock") = vec![(
+            tmdb(11),
+            LastSearch {
+                at: 7,
+                outcome: SearchOutcome::Sent(info_hash(1)),
+                import_error: None,
+            },
+        )];
+        *fx.movies.library.lock().expect("lock") = vec![tmdb(11)];
+        let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
+        let zulu = ZULU_MOVIE.replace(
+            '}',
+            r#","released":true,"in_library":true,"download":null}"#,
+        );
         assert_eq!(r.body, format!("[{alpha},{zulu}]"));
     }
 
@@ -2602,34 +2636,44 @@ mod tests {
         let cookie = sign_in_with(&fx, ALICE).await;
         let headers = json_headers(&cookie);
         seed_movies(&fx);
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"download":null}"#;
-        let search = |outcome| LastSearch {
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
+        let search = |outcome, import_error: Option<&str>| LastSearch {
             at: 7,
             outcome,
-            import_error: None,
+            import_error: import_error.map(str::to_owned),
         };
         let tmdb = |n| TmdbId::new(n).expect("id");
-        let stale = (tmdb(12), search(SearchOutcome::Failed));
+        let stale = (tmdb(12), search(SearchOutcome::Failed, None));
         let cases = [
             (
                 SearchOutcome::NotFound,
+                None,
                 r#"{"state":"not_found","searched_at":7}"#,
             ),
             (
                 SearchOutcome::Failed,
+                None,
                 r#"{"state":"failed","searched_at":7}"#,
             ),
             (
                 SearchOutcome::Sent(info_hash(1)),
+                None,
                 r#"{"state":"downloading","progress":42}"#,
             ),
+            (
+                SearchOutcome::Sent(info_hash(1)),
+                Some("disk full"),
+                r#"{"state":"import_failed","error":"disk full"}"#,
+            ),
         ];
-        for (outcome, state) in cases {
+        for (outcome, error, state) in cases {
             *fx.movies.searches.lock().expect("lock") =
-                vec![stale.clone(), (tmdb(11), search(outcome))];
+                vec![stale.clone(), (tmdb(11), search(outcome, error))];
             let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
-            let zulu =
-                ZULU_MOVIE.replace('}', &format!(r#","released":true,"download":{state}}}"#));
+            let zulu = ZULU_MOVIE.replace(
+                '}',
+                &format!(r#","released":true,"in_library":false,"download":{state}}}"#),
+            );
             assert_eq!(r.body, format!("[{alpha},{zulu}]"));
         }
     }
