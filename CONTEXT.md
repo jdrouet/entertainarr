@@ -49,6 +49,10 @@ _Avoid_: record, release
 A household-wide request to keep a Show, Movie, Person or Artist complete in the Library; any User may create one.
 _Avoid_: follow, watchlist, monitor
 
+**Person Subscription**:
+A Subscription to a Person; it covers the Movies of the Person's Credits.
+_Avoid_: follow
+
 **Library**:
 The media files the household owns, shared by every User.
 _Avoid_: collection, media folder

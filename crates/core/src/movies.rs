@@ -62,9 +62,11 @@ impl Movie {
     }
 }
 
-/// Persistence port for Movie Subscriptions: a stored Movie is a Subscription.
+/// Persistence port for Movie Subscriptions: a stored Movie is covered by a Subscription.
 pub trait MovieStore: Send + Sync + 'static {
-    /// `false`, nothing changed, if the id is stored. Atomic: of concurrent calls for one id, one returns `true`.
+    /// Records a direct Subscription. `false`, nothing changed, if already directly subscribed.
+    /// A Movie only a Person covers keeps its data and state and becomes directly subscribed.
+    /// Atomic: of concurrent calls for one id, one returns `true`.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -146,6 +148,23 @@ pub trait MovieStore: Send + Sync + 'static {
         hash: &InfoHash,
         error: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+/// Persistence port for Person Subscriptions.
+pub trait PersonStore: Send + Sync + 'static {
+    /// In one transaction, stores the Person and records each of `movies` as covered by it.
+    /// A Movie not stored yet is inserted without a direct Subscription; a stored one keeps
+    /// its data and state. `false`, nothing changed, if the Person is stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn insert_person(
+        &self,
+        id: TmdbId,
+        name: &str,
+        profile_url: Option<&str>,
+        movies: &[Movie],
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
 /// A Movie's state today: in the Library, else whether a digital or physical release date has
