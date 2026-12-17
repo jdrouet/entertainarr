@@ -12,6 +12,10 @@ const password = 'pw for tests'
 
 async function adminCreatesUser(page: Page, username: string, pw: string): Promise<void> {
   await signInAsAdmin(page)
+  await expect(page.getByRole('link', { name: 'Movies', exact: true })).toBeVisible()
+  await page.goto('/movies')
+  await expect(page.getByLabel('Movie name')).toBeVisible()
+  await page.goto('/')
   await page.getByRole('link', { name: 'Manage Users' }).click()
   await expect(page.getByRole('heading', { name: 'Manage Users' })).toBeVisible()
   await page.getByLabel('Username').fill(username)
@@ -48,6 +52,7 @@ test('admin creates a user who can sign in', async ({ page, browser }, testInfo)
     await signIn(user.page, name, password)
     await expect(user.page.getByText(`Signed in as ${name}`)).toBeVisible()
     await expect(user.page.getByRole('link', { name: 'Manage Users' })).toHaveCount(0)
+    await expect(user.page.getByRole('link', { name: 'Movies', exact: true })).toBeVisible()
   } finally {
     await user.context.close()
   }

@@ -1,11 +1,13 @@
 <script lang="ts">
   import Episodes from './Episodes.svelte'
+  import Movies from './Movies.svelte'
   import Shows from './Shows.svelte'
   import Users from './Users.svelte'
 
   const signIn = location.pathname === '/sign-in'
   const users = location.pathname === '/users'
   const shows = location.pathname === '/shows'
+  const movies = location.pathname === '/movies'
   const showId = location.pathname.startsWith('/shows/') ? location.pathname.slice(7) : null
 
   let username = $state('')
@@ -90,12 +92,15 @@
     {/if}
   {:else if me !== null && shows}
     <Shows />
+  {:else if me !== null && movies}
+    <Movies />
   {:else if me !== null && showId !== null}
     <Episodes id={showId} watching={!me.admin} />
   {:else if me !== null}
     <h1>Entertainarr</h1>
     <p>Signed in as {me.username}</p>
     <a href="/shows">Shows</a>
+    <a href="/movies">Movies</a>
     {#if me.admin}<a href="/users">Manage Users</a>{/if}
     <button type="button" onclick={signOut}>Sign out</button>
   {/if}
