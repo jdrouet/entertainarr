@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
-  import { call, isMovie, isMovieRow, movieLabel, type Movie, type MovieRow } from './api'
+  import { call, isMovie, isMovieRow, movieLabel, note, type Movie, type MovieRow } from './api'
 
   const failed = 'Something went wrong. Try again.'
   const tmdbDown = 'TMDB is not responding. Try again later.'
@@ -13,12 +13,20 @@
   let searchError = $state('')
   let subs = $state<MovieRow[] | null>(null)
   let listError = $state('')
+  let refreshFailed = $state(false)
   let actionError = $state('')
   let status = $state('')
   let subscribing = $state(false)
   const broken = new SvelteSet<number>()
   let searches = 0
   let loads = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const active = $derived(
+    (subs ?? []).some(
+      (m) =>
+        m.released && (m.download?.state === 'searching' || m.download?.state === 'downloading'),
+    ),
+  )
 
   async function search(event: SubmitEvent) {
     event.preventDefault()
@@ -48,7 +56,13 @@
     }
   }
 
+  function fail() {
+    if (subs === null || !active) listError = failed
+    else refreshFailed = true
+  }
+
   async function load() {
+    clearTimeout(timer)
     const n = ++loads
     try {
       const res = await call('GET', '/api/movie-subscriptions')
@@ -57,10 +71,13 @@
       if (Array.isArray(body) && body.every(isMovieRow)) {
         subs = body
         listError = ''
-      } else if (res.status !== 401) listError = failed
+        refreshFailed = false
+      } else if (res.status !== 401) fail()
     } catch {
-      if (n === loads) listError = failed
+      if (n !== loads) return
+      fail()
     }
+    if (active) timer = setTimeout(() => void load(), 5000)
   }
 
   async function subscribe(movie: Movie, button: HTMLButtonElement) {
@@ -137,7 +154,11 @@
 {/if}
 <p role="status">{status}</p>
 <h2 id="subscribed-movies">Subscribed Movies</h2>
-{#if listError || actionError}<p role="alert">{listError || actionError}</p>{/if}
+{#if listError || actionError || refreshFailed}
+  <p role="alert">
+    {listError || actionError || 'Could not refresh the Movies. Retrying.'}
+  </p>
+{/if}
 {#if subs === null}
   {#if !listError}<p>Loading Movies…</p>{/if}
 {:else if subs.length === 0}
@@ -147,7 +168,9 @@
     {#each subs as m (m.tmdb_id)}
       <li>
         {@render poster(m)}
-        {movieLabel(m)} · {m.released ? 'Released' : 'Not released'}
+        {movieLabel(m)} · {m.released ? 'Released' : 'Not released'}{m.released && m.download
+          ? ` · ${note(m.download)}`
+          : ''}
       </li>
     {/each}
   </ul>
