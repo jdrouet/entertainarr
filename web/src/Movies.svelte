@@ -168,9 +168,11 @@
     {#each subs as m (m.tmdb_id)}
       <li>
         {@render poster(m)}
-        {movieLabel(m)} · {m.released ? 'Released' : 'Not released'}{m.released && m.download
-          ? ` · ${note(m.download)}`
-          : ''}
+        {movieLabel(m)} · {m.in_library
+          ? 'In Library'
+          : m.released
+            ? 'Released'
+            : 'Not released'}{m.released && m.download ? ` · ${note(m.download)}` : ''}
       </li>
     {/each}
   </ul>
