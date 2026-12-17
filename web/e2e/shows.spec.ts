@@ -1,5 +1,12 @@
 import { expect, test, type Page } from '@playwright/test'
-import { hold, releaseAndSettle, signIn, signInAsAdmin, uniqueName } from './helpers.ts'
+import {
+  hold,
+  releaseAndSettle,
+  signIn,
+  signInAsAdmin,
+  signInAsNewUser,
+  uniqueName,
+} from './helpers.ts'
 
 // Only the desktop-only journey may touch the real Subscriptions or Show 7.
 
@@ -27,6 +34,8 @@ type Episode = {
   air_date: string | null
   status: 'library' | 'wanted' | 'not_aired'
   download: null
+  watched: false
+  next: false
 }
 
 const unexpected: string[] = []
@@ -109,7 +118,16 @@ function episode(
   air: string | null,
   status: Episode['status'],
 ) {
-  return { season, number, title, air_date: air, status, download: null } satisfies Episode
+  return {
+    season,
+    number,
+    title,
+    air_date: air,
+    status,
+    download: null,
+    watched: false,
+    next: false,
+  } satisfies Episode
 }
 
 function overflow(page: Page) {
@@ -283,6 +301,52 @@ test('a User subscribes to a searched Show once, sees its Episodes and unsubscri
   ).toBeVisible()
   await expect(subscription(page, 'Stub Show (2020)')).toHaveCount(0)
   expect(dialogs).toEqual([])
+})
+
+test('two Users keep their own Watched marks', async ({ page, browser }, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'desktop',
+    'Subscriptions are household-wide and the stub has one Show',
+  )
+  const other = await browser.newContext({ baseURL: testInfo.project.use.baseURL })
+  const second = await other.newPage()
+  const box = (p: Page) => p.getByRole('checkbox', { name: 'Watched Season 1 Episode 1' })
+  const next = (p: Page) => p.getByText(/^Next to watch:/)
+  try {
+    await signInAsNewUser(page, testInfo)
+    const subscribed = await page.request.post('/api/subscriptions', {
+      headers: { 'content-type': 'application/json' },
+      data: { tmdb_id: 7 },
+    })
+    expect(subscribed.ok()).toBe(true)
+
+    await page.goto('/shows/7')
+    await expect(next(page)).toHaveText('Next to watch: Season 1 Episode 1 · Pilot')
+    await box(page).check()
+    await expect(next(page)).toHaveText('Next to watch: Season 2 Episode 1 · Return')
+    await page.reload()
+    await expect(box(page)).toBeChecked()
+    await expect(next(page)).toHaveText('Next to watch: Season 2 Episode 1 · Return')
+
+    await signInAsNewUser(second, testInfo)
+    await second.goto('/shows/7')
+    await expect(box(second)).not.toBeChecked()
+    await expect(next(second)).toHaveText('Next to watch: Season 1 Episode 1 · Pilot')
+
+    await box(page).uncheck()
+    await expect(next(page)).toHaveText('Next to watch: Season 1 Episode 1 · Pilot')
+    await page.reload()
+    await expect(box(page)).not.toBeChecked()
+
+    await page.getByRole('button', { name: 'Mark Season 1 watched' }).click()
+    await expect(box(page)).toBeChecked()
+    await expect(page.getByRole('checkbox', { name: 'Watched Season 1 Episode 2' })).toHaveCount(0)
+    await page.getByRole('button', { name: 'Mark Season 1 unwatched' }).click()
+    await expect(box(page)).not.toBeChecked()
+  } finally {
+    await page.request.delete('/api/subscriptions/7')
+    await other.close()
+  }
 })
 
 test('subscribing a Show already in the Subscriptions adds no second row', async ({ page }) => {

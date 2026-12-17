@@ -12,6 +12,23 @@ export async function signInAsAdmin(page: Page) {
   await expect(page.getByText('Signed in as admin')).toBeVisible()
 }
 
+export const password = 'pw for tests'
+
+// The Admin creates a User through the API, then the page signs in as that User.
+export async function signInAsNewUser(page: Page, testInfo: TestInfo): Promise<string> {
+  const name = uniqueName(testInfo)
+  await signInAsAdmin(page)
+  const made = await page.request.post('/api/users', {
+    headers: { 'content-type': 'application/json' },
+    data: { username: name, password },
+  })
+  expect(made.status()).toBe(201)
+  await page.context().clearCookies()
+  await signIn(page, name, password)
+  await expect(page.getByText(`Signed in as ${name}`)).toBeVisible()
+  return name
+}
+
 export function uniqueName(testInfo: TestInfo): string {
   return `${testInfo.project.name}-${Math.random().toString(36).slice(2, 8)}`
 }

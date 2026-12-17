@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { SvelteMap } from 'svelte/reactivity'
   import { call, isShow, label } from './api'
 
-  const { id }: { id: string } = $props()
+  const { id, watching }: { id: string; watching: boolean } = $props()
 
   type Episode = {
     season: number
@@ -10,6 +11,8 @@
     air_date: string | null
     status: 'library' | 'wanted' | 'not_aired'
     download: Download | null
+    watched: boolean
+    next: boolean
   }
 
   type Download =
@@ -55,7 +58,11 @@
       'status' in v &&
       (v.status === 'library' || v.status === 'wanted' || v.status === 'not_aired') &&
       'download' in v &&
-      (v.download === null || isDownload(v.download))
+      (v.download === null || isDownload(v.download)) &&
+      'watched' in v &&
+      typeof v.watched === 'boolean' &&
+      'next' in v &&
+      typeof v.next === 'boolean'
     )
   }
 
@@ -66,7 +73,9 @@
   let refreshFailed = $state(false)
   let status = $state('')
   let searchError = $state('')
+  let watchError = $state('')
   let posting = $state(false)
+  const saving = new SvelteMap<string, boolean>()
   let awaitingResult = false
   let marked: string[] = []
   let loads = 0
@@ -86,6 +95,15 @@
   const hasWanted = $derived((episodes ?? []).some((e) => e.status === 'wanted'))
   const busy = $derived(posting || (episodes ?? []).some(searching))
   const key = (e: Episode) => `${String(e.season)}:${String(e.number)}`
+
+  const markable = (e: Episode) => e.status !== 'not_aired'
+  const nextLine = $derived.by(() => {
+    const list = episodes ?? []
+    const next = list.find((e) => e.next)
+    if (next)
+      return `Next to watch: Season ${String(next.season)} Episode ${String(next.number)} · ${next.title}`
+    return list.some(markable) ? 'You are caught up.' : 'No Episode has aired yet.'
+  })
 
   const lastSearch = ' · last search '
   const stamp = (seconds: number) => new Date(seconds * 1000)
@@ -121,7 +139,9 @@
       if (n !== loads) return
       if ((res.status === 404 || res.status === 400) && episodes === null) missing = true
       else if (Array.isArray(body) && body.every(isEpisode)) {
-        episodes = body
+        episodes = body.map((e) =>
+          saving.has(key(e)) ? { ...e, watched: saving.get(key(e)) === true } : e,
+        )
         refreshFailed = false
         finish(body)
       } else if (res.status !== 401) fail()
@@ -169,6 +189,92 @@
     if (!missing) void loadEpisodes()
   }
 
+  function setWatched(e: Episode, watched: boolean) {
+    episodes = (episodes ?? []).map((x) => (key(x) === key(e) ? { ...x, watched } : x))
+  }
+
+  async function toggle(e: Episode, event: Event) {
+    const k = key(e)
+    if (saving.has(k)) {
+      event.preventDefault()
+      return
+    }
+    const value = !e.watched
+    watchError = ''
+    setWatched(e, value)
+    saving.set(k, value)
+    try {
+      const res = await call(
+        value ? 'PUT' : 'DELETE',
+        `/api/subscriptions/${id}/episodes/${String(e.season)}/${String(e.number)}/watched`,
+      )
+      if (res.status === 204) {
+        saving.delete(k)
+        void loadEpisodes()
+        return
+      }
+      if (res.status === 404) {
+        saving.delete(k)
+        missing = true
+        clearTimeout(timer)
+        loads++
+        return
+      }
+      if (res.status === 401) {
+        saving.delete(k)
+        return
+      }
+    } catch {
+      // Handled like any other failure below.
+    }
+    setWatched(e, !value)
+    watchError = `Could not save Watched for Season ${String(e.season)} Episode ${String(e.number)}. Try again.`
+    saving.delete(k)
+    void loadEpisodes()
+  }
+
+  const markableRows = (season: number) =>
+    (episodes ?? []).filter((e) => e.season === season && markable(e))
+
+  async function toggleSeason(season: number) {
+    const rows = markableRows(season)
+    if (rows.some((e) => saving.has(key(e)))) return
+    const value = !rows.every((e) => e.watched)
+    watchError = ''
+    for (const e of rows) saving.set(key(e), e.watched)
+    const release = () => {
+      for (const e of rows) saving.delete(key(e))
+    }
+    try {
+      const res = await call(
+        value ? 'PUT' : 'DELETE',
+        `/api/subscriptions/${id}/seasons/${String(season)}/watched`,
+      )
+      if (res.status === 204) {
+        release()
+        status = `Season ${String(season)} marked as ${value ? 'watched' : 'unwatched'}.`
+        void loadEpisodes()
+        return
+      }
+      if (res.status === 404) {
+        release()
+        missing = true
+        clearTimeout(timer)
+        loads++
+        return
+      }
+      if (res.status === 401) {
+        release()
+        return
+      }
+    } catch {
+      // Handled like any other failure below.
+    }
+    release()
+    watchError = `Could not update Season ${String(season)}. Try again.`
+    void loadEpisodes()
+  }
+
   async function loadTitle() {
     try {
       const res = await call('GET', '/api/subscriptions')
@@ -210,6 +316,7 @@
   {/if}
   <p role="status">{status}</p>
   {#if searchError}<p role="alert">{searchError}</p>{/if}
+  {#if watchError}<p role="alert">{watchError}</p>{/if}
   {#if error}
     <p role="alert">{error}</p>
   {:else if episodes === null}
@@ -217,14 +324,40 @@
   {:else if episodes.length === 0}
     <p>No Episodes yet.</p>
   {:else}
+    {#if watching}
+      <p>{nextLine}</p>
+    {/if}
     {#if refreshFailed}
       <p role="alert">Could not refresh the Episodes. Retrying.</p>
     {/if}
     {#each seasons as season (season)}
       <h2>Season {season}</h2>
+      {#if watching}
+        {@const rows = markableRows(season)}
+        {#if rows.length > 0}
+          <button
+            type="button"
+            aria-disabled={rows.some((e) => saving.has(key(e))) ? 'true' : undefined}
+            onclick={() => void toggleSeason(season)}
+          >
+            Mark Season {season}
+            {rows.every((e) => e.watched) ? 'unwatched' : 'watched'}
+          </button>
+        {/if}
+      {/if}
       <ol>
         {#each episodes.filter((e) => e.season === season) as e (e.number)}
           <li>
+            {#if watching && markable(e)}<label>
+                <input
+                  type="checkbox"
+                  checked={e.watched}
+                  aria-label="Watched Season {e.season} Episode {e.number}"
+                  aria-disabled={saving.has(key(e)) ? 'true' : undefined}
+                  onclick={(event) => void toggle(e, event)}
+                /> Watched
+              </label>
+            {/if}
             {e.number}. {e.title} · {e.air_date ?? 'Air date unknown'} · {text[
               e.status
             ]}{#if e.status === 'wanted' && e.download}{@const d = e.download}{' · ' +
@@ -248,7 +381,16 @@
     list-style: none;
     padding-left: 0;
   }
+  button {
+    min-height: 24px;
+  }
+  label {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+  }
   h1,
+  p,
   li {
     overflow-wrap: anywhere;
   }
