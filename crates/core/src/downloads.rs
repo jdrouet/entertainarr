@@ -45,6 +45,19 @@ pub enum Download {
     },
 }
 
+/// What the periodic search awaits after each Episode search, to space out indexer requests.
+pub trait Pause: Send + Sync + 'static {
+    fn pause(&self) -> impl Future<Output = ()> + Send;
+}
+
+struct NoPause;
+
+impl Pause for NoPause {
+    fn pause(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+}
+
 /// Clears a Show's running mark when dropped, even before its task is polled.
 struct Running<S, I, C> {
     downloads: Arc<Downloads<S, I, C>>,
@@ -89,6 +102,37 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         Option<impl Future<Output = Result<(), Error>> + Send + 'static + use<S, I, C>>,
         Error,
     > {
+        Ok(self
+            .mark(id)
+            .await?
+            .map(|(running, summary, todo)| async move {
+                running.downloads.run(&summary, &todo, &NoPause).await
+            }))
+    }
+
+    /// Searches each subscribed Show's Wanted Episodes without a sent Release (aired, not in the
+    /// library, `NotFound` and `Failed` retried), awaiting `pause` after each Episode search.
+    /// Skips a Show already being searched, or unsubscribed during the pass.
+    ///
+    /// # Errors
+    /// A store error, or `Clock` if the clock is out of range.
+    pub async fn search_wanted<P: Pause>(self: &Arc<Self>, pause: &P) -> Result<(), Error> {
+        for show in self.store.list_shows().await? {
+            match self.mark(show.id).await {
+                Ok(Some((running, summary, todo))) => {
+                    running.downloads.run(&summary, &todo, pause).await?;
+                }
+                Ok(None) | Err(Error::UnknownShow) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark(
+        self: &Arc<Self>,
+        id: TmdbId,
+    ) -> Result<Option<(Running<S, I, C>, ShowSummary, Vec<Key>)>, Error> {
         let episodes = self
             .store
             .show_episodes(id)
@@ -131,9 +175,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             downloads: Arc::clone(self),
             id,
         };
-        Ok(Some(
-            async move { running.downloads.run(&summary, &todo).await },
-        ))
+        Ok(Some((running, summary, todo)))
     }
 
     /// Each Episode with its status and, if Wanted, its download state. Progress comes live
@@ -220,12 +262,19 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
 
     /// Stops at a store error and returns it. After an indexer or client failure, the remaining
     /// Episodes are stored as `Failed` with no further port calls.
-    async fn run(&self, summary: &ShowSummary, todo: &[Key]) -> Result<(), Error> {
+    async fn run<P: Pause>(
+        &self,
+        summary: &ShowSummary,
+        todo: &[Key],
+        pause: &P,
+    ) -> Result<(), Error> {
         let name = ShowName::new(summary);
         let mut healthy = true;
         for &(season, number) in todo {
             healthy = if healthy {
-                self.send(summary, &name, season, number).await?
+                let healthy = self.send(summary, &name, season, number).await?;
+                pause.pause().await;
+                healthy
             } else {
                 self.fail(summary.id, season, number)
                     .await
@@ -334,8 +383,12 @@ mod tests {
     }
 
     fn summary(title: &str) -> ShowSummary {
+        summary_of(7, title)
+    }
+
+    fn summary_of(id: u32, title: &str) -> ShowSummary {
         ShowSummary {
-            id: show_id(),
+            id: TmdbId::new(id).expect("id"),
             title: title.to_owned(),
             first_air_date: None,
             poster_url: None,
@@ -1122,5 +1175,138 @@ mod tests {
             block_on(broken.episodes(unknown)),
             Err(Error::UnknownShow)
         ));
+    }
+
+    fn add_show(rig: &Rig, id: u32, title: &str, episodes: Vec<(Episode, bool)>) {
+        rig.store
+            .rows
+            .lock()
+            .expect("lock")
+            .insert(id, (summary_of(id, title), episodes));
+    }
+
+    fn search_wanted(rig: &Rig) -> Result<(), Error> {
+        block_on(rig.downloads.search_wanted(&NoPause))
+    }
+
+    fn queried_shows(rig: &Rig) -> Vec<u32> {
+        let queries = rig.indexer.queries.lock().expect("lock");
+        queries.iter().map(|q| q.0.get()).collect()
+    }
+
+    /// Records how many indexer queries had run at each pause.
+    struct FakePause {
+        indexer: FakeIndexer,
+        seen: Mutex<Vec<usize>>,
+    }
+
+    impl Pause for FakePause {
+        fn pause(&self) -> impl Future<Output = ()> + Send {
+            let count = self.indexer.queries.lock().expect("lock").len();
+            self.seen.lock().expect("lock").push(count);
+            std::future::ready(())
+        }
+    }
+
+    #[test]
+    fn periodic_search_searches_episodes_that_have_aired_since() {
+        let episodes = vec![
+            episode(3, Some("2024-06-15")),
+            episode(4, Some("2024-06-16")),
+        ];
+        let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+        search_wanted(&rig).expect("pass");
+        assert_eq!(queried(&rig), [(1, 3)]);
+    }
+
+    #[test]
+    fn periodic_search_retries_not_found_and_failed_episodes() {
+        let rig = rig();
+        offer_both(&rig);
+        store_search(&rig, 1, SearchOutcome::NotFound);
+        store_search(&rig, 2, SearchOutcome::Failed);
+        search_wanted(&rig).expect("pass");
+        assert_eq!(queried(&rig), [(1, 1), (1, 2)]);
+        assert_eq!(
+            last(&rig.store, 1, 1),
+            Some(at_now(SearchOutcome::Sent(hash(1))))
+        );
+        assert_eq!(
+            last(&rig.store, 1, 2),
+            Some(at_now(SearchOutcome::Sent(hash(2))))
+        );
+        assert_eq!(added(&rig), [hash(1), hash(2)]);
+    }
+
+    #[test]
+    fn periodic_search_skips_sent_and_library_episodes() {
+        let indexer = FakeIndexer {
+            fail_search: true,
+            ..FakeIndexer::default()
+        };
+        let mut in_library = episode(2, Some("2024-06-01"));
+        in_library.1 = true;
+        let episodes = vec![episode(1, Some("2024-06-01")), in_library];
+        let rig = rig_with(FakeStore::default(), indexer, episodes);
+        store_search(&rig, 1, SearchOutcome::Sent(hash(1)));
+        search_wanted(&rig).expect("pass");
+        assert_eq!(queried(&rig), Vec::new());
+        assert_eq!(
+            last(&rig.store, 1, 1),
+            Some(LastSearch {
+                at: 10,
+                outcome: SearchOutcome::Sent(hash(1)),
+                import_error: None,
+            })
+        );
+        assert_eq!(last(&rig.store, 1, 2), None);
+    }
+
+    #[test]
+    fn periodic_search_pauses_after_every_episode_search() {
+        let rig = rig();
+        add_show(&rig, 8, "Dexter", vec![episode(1, Some("2024-06-01"))]);
+        let pause = FakePause {
+            indexer: rig.indexer.clone(),
+            seen: Mutex::default(),
+        };
+        block_on(rig.downloads.search_wanted(&pause)).expect("pass");
+        assert_eq!(*pause.seen.lock().expect("lock"), [1, 2, 3]);
+    }
+
+    #[test]
+    fn periodic_search_skips_a_show_already_being_searched() {
+        let rig = rig();
+        add_show(&rig, 8, "Dexter", vec![episode(1, Some("2024-06-01"))]);
+        let held = block_on(rig.downloads.search(show_id()))
+            .expect("search")
+            .expect("started");
+        search_wanted(&rig).expect("pass");
+        assert_eq!(queried_shows(&rig), [8]);
+        block_on(held).expect("run");
+        assert_eq!(queried_shows(&rig), [8, 7, 7]);
+    }
+
+    #[test]
+    fn periodic_search_skips_a_show_unsubscribed_mid_pass() {
+        let store = FakeStore {
+            ghosts: vec![summary_of(5, "Aaa")],
+            ..FakeStore::default()
+        };
+        let rig = rig_with(store, FakeIndexer::default(), two_wanted());
+        search_wanted(&rig).expect("pass");
+        assert_eq!(queried(&rig), [(1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn periodic_search_store_failure_reaches_the_caller() {
+        let store = FakeStore {
+            fail_records: true,
+            ..FakeStore::default()
+        };
+        let rig = rig_with(store, FakeIndexer::default(), two_wanted());
+        add_show(&rig, 8, "Dexter", vec![episode(1, Some("2024-06-01"))]);
+        assert!(matches!(search_wanted(&rig), Err(Error::Store)));
+        assert_eq!(queried_shows(&rig), [7]);
     }
 }
