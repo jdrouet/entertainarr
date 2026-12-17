@@ -162,7 +162,13 @@ impl UserStore for Sqlite {
 
 impl ShowStore for Sqlite {
     async fn insert_show(&self, show: &Show) -> Result<bool, CoreError> {
-        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        // IMMEDIATE takes the write lock at BEGIN: SQLite skips the busy handler when a
+        // read transaction upgrades to a write while another connection writes.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
         let summary = &show.summary;
         let created = sqlx::query(
             "INSERT INTO shows (tmdb_id, title, first_air_date, poster_url, origin_country) \
@@ -201,7 +207,11 @@ impl ShowStore for Sqlite {
 
     async fn update_episodes(&self, id: TmdbId, episodes: &[Episode]) -> Result<bool, CoreError> {
         let id = i64::from(id.get());
-        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
         let stored: Option<i64> = sqlx::query_scalar("SELECT 1 FROM shows WHERE tmdb_id = ?1")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -548,7 +558,11 @@ impl WatchedStore for Sqlite {
         show: TmdbId,
         episodes: &[(SeasonNumber, EpisodeNumber)],
     ) -> Result<(), CoreError> {
-        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
         for (season, number) in episodes {
             sqlx::query(
                 "INSERT INTO watched (user_id, show_id, season, number) VALUES (?1, ?2, ?3, ?4) \
@@ -571,7 +585,11 @@ impl WatchedStore for Sqlite {
         show: TmdbId,
         episodes: &[(SeasonNumber, EpisodeNumber)],
     ) -> Result<(), CoreError> {
-        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
         for (season, number) in episodes {
             sqlx::query(
                 "DELETE FROM watched \
@@ -1118,6 +1136,44 @@ mod tests {
             .zip([true, false, false, false, false])
             .collect();
         assert_eq!(stored, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn episode_update_waits_for_another_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = Arc::new(store_with_episodes(&dir).await);
+        let mut writer = raw(&path).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .expect("begin");
+        sqlx::query("UPDATE shows SET title = 'locked' WHERE tmdb_id = 1")
+            .execute(&mut writer)
+            .await
+            .expect("write");
+
+        let update = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .update_episodes(tmdb(1), &[episode(1, 3, "c", None)])
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        sqlx::query("COMMIT")
+            .execute(&mut writer)
+            .await
+            .expect("commit");
+
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(5), update)
+            .await
+            .expect("update finishes")
+            .expect("join");
+        assert!(matches!(updated, Ok(true)));
+        let stored = episodes_of(&store, 1).await.expect("stored");
+        assert_eq!(stored.len(), 3);
     }
 
     #[tokio::test]
