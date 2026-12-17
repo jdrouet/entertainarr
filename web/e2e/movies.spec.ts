@@ -2,7 +2,11 @@ import { expect, test, type Page } from '@playwright/test'
 import { hold, releaseAndSettle, signInAsNewUser } from './helpers.ts'
 
 type Movie = { tmdb_id: number; title: string; year: number | null; poster_url: string | null }
-type Row = Movie & { released: boolean }
+type Download =
+  | { state: 'searching' }
+  | { state: 'downloading'; progress: number | null }
+  | { state: 'not_found' | 'failed'; searched_at: number }
+type Row = Movie & { released: boolean; download: Download | null }
 type Answer<T> = T[] | number | 'abort'
 
 const unexpected: string[] = []
@@ -31,8 +35,8 @@ function movie(
   return { tmdb_id: id, title, year, poster_url: poster } satisfies Movie
 }
 
-function row(m: Movie, released = true): Row {
-  return { ...m, released }
+function row(m: Movie, released = true, download: Download | null = null): Row {
+  return { ...m, released, download }
 }
 
 function answer(route: Parameters<Parameters<Page['route']>[1]>[0], a: Answer<unknown>) {
@@ -46,12 +50,14 @@ async function fakeMovies(
   o: {
     search?: Answer<Movie> | ((query: string) => Answer<Movie> | Promise<Answer<Movie>>)
     list?: Answer<Row>
+    lists?: Answer<Row>[]
     post?: number | 'abort'
     known?: Movie[]
     beforeGet?: (snapshot: Row[]) => Promise<void>
   } = {},
 ) {
   const rows: Row[] = []
+  let gets = 0
   await page.route(
     (url) => url.pathname === '/api/movies',
     async (route) => {
@@ -70,7 +76,12 @@ async function fakeMovies(
     (url) => url.pathname === '/api/movie-subscriptions',
     async (route) => {
       if (route.request().method() === 'GET') {
-        const snapshot = o.known ? [...rows] : o.list
+        const snapshot = o.lists
+          ? o.lists[Math.min(gets, o.lists.length - 1)]
+          : o.known
+            ? [...rows]
+            : o.list
+        gets++
         if (Array.isArray(snapshot)) await o.beforeGet?.(snapshot)
         return answer(route, snapshot ?? [])
       }
@@ -80,6 +91,7 @@ async function fakeMovies(
       return answer(route, o.post ?? 201)
     },
   )
+  return { gets: () => gets }
 }
 
 function overflow(page: Page) {
@@ -238,11 +250,15 @@ test('long titles wrap and every Movies control is reachable by keyboard', async
   test.skip(testInfo.project.name !== 'phone', 'The 390 px width is the phone project')
   const long = movie(110, 'x'.repeat(120))
   const l = `${long.title} (2021)`
-  await fakeMovies(page, { search: () => [long], list: [row(long)] })
+  await fakeMovies(page, {
+    search: () => [long],
+    list: [row(long, true, { state: 'downloading', progress: 100 })],
+  })
   await openMovies(page, testInfo)
   await search(page, 'long')
   await expect(subscribeButton(page, l)).toBeVisible()
   await expect(subscribed(page).getByRole('listitem')).toContainText(l)
+  await expect(subscribed(page).getByRole('listitem')).toContainText('Downloading 100%')
 
   expect(await overflow(page)).toBeLessThanOrEqual(0)
 
@@ -266,4 +282,132 @@ test('long titles wrap and every Movies control is reachable by keyboard', async
     await expect(target).toBeFocused()
   }
   await expect(subscribed(page).locator('a, button, input, [tabindex]')).toHaveCount(0)
+})
+
+const at = 1_700_000_000
+const a = movie(1, 'A', 2020)
+
+async function openWithClock(page: Page, testInfo: Parameters<typeof openMovies>[1]) {
+  await page.clock.install()
+  await openMovies(page, testInfo)
+}
+
+test('each subscribed Movie shows its download state', async ({ page }, testInfo) => {
+  await fakeMovies(page, {
+    list: [
+      row(movie(1, 'A', 2020), true, { state: 'searching' }),
+      row(movie(2, 'B', 2020), true, { state: 'downloading', progress: 42 }),
+      row(movie(3, 'C', 2020), true, { state: 'downloading', progress: null }),
+      row(movie(4, 'D', 2020), true, { state: 'not_found', searched_at: at }),
+      row(movie(5, 'E', 2020), true, { state: 'failed', searched_at: at }),
+      row(movie(6, 'F', 2020)),
+      row(movie(7, 'Soon', 2099), false, { state: 'searching' }),
+    ],
+  })
+  await openWithClock(page, testInfo)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText([
+    'A (2020) · Released · Searching…',
+    'B (2020) · Released · Downloading 42%',
+    'C (2020) · Released · Downloading',
+    'D (2020) · Released · No release found',
+    'E (2020) · Released · Search failed',
+    'F (2020) · Released',
+    'Soon (2099) · Not released',
+  ])
+})
+
+test('the Movie list refreshes while a Movie is searching', async ({ page }, testInfo) => {
+  await fakeMovies(page, {
+    lists: [
+      [row(a, true, { state: 'searching' })],
+      [row(a, true, { state: 'downloading', progress: 42 })],
+    ],
+  })
+  await openWithClock(page, testInfo)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText(
+    'A (2020) · Released · Searching…',
+  )
+  await page.clock.runFor(6000)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText(
+    'A (2020) · Released · Downloading 42%',
+  )
+})
+
+test('the Movie list stops polling once nothing is searching or downloading', async ({
+  page,
+}, testInfo) => {
+  const fake = await fakeMovies(page, {
+    lists: [
+      [row(a, true, { state: 'searching' })],
+      [row(a, true, { state: 'not_found', searched_at: at })],
+    ],
+  })
+  await openWithClock(page, testInfo)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText(
+    'A (2020) · Released · Searching…',
+  )
+  await page.clock.runFor(6000)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText(
+    'A (2020) · Released · No release found',
+  )
+  const before = fake.gets()
+  await page.clock.runFor(12000)
+  await page.waitForTimeout(200)
+  expect(fake.gets()).toBe(before)
+})
+
+test('a failed poll keeps the rows, shows the alert and the next poll clears it', async ({
+  page,
+}, testInfo) => {
+  await fakeMovies(page, {
+    lists: [
+      [row(a, true, { state: 'searching' })],
+      500,
+      [row(a, true, { state: 'not_found', searched_at: at })],
+    ],
+  })
+  await openWithClock(page, testInfo)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText(
+    'A (2020) · Released · Searching…',
+  )
+  await page.clock.runFor(6000)
+  await expect(page.getByRole('alert')).toHaveText('Could not refresh the Movies. Retrying.')
+  await expect(subscribed(page).getByRole('listitem')).toHaveText(
+    'A (2020) · Released · Searching…',
+  )
+  await page.clock.runFor(6000)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText(
+    'A (2020) · Released · No release found',
+  )
+  await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('a Movie row with a malformed download is a list error', async ({ page }, testInfo) => {
+  const bad = { ...row(a), download: { state: 'nope' } }
+  await fakeMovies(page, { list: [bad] as unknown as Row[] })
+  await openMovies(page, testInfo)
+  await expect(page.getByRole('alert')).toHaveText(failed)
+})
+
+test('a Movie that is not released is never polled', async ({ page }, testInfo) => {
+  const fake = await fakeMovies(page, {
+    list: [row(movie(7, 'Soon', 2099), false, { state: 'searching' })],
+  })
+  await openWithClock(page, testInfo)
+  await expect(subscribed(page).getByRole('listitem')).toHaveText('Soon (2099) · Not released')
+  const before = fake.gets()
+  await page.clock.runFor(12000)
+  await page.waitForTimeout(200)
+  expect(fake.gets()).toBe(before)
+})
+
+test('a failed reload with nothing in progress says Something went wrong', async ({
+  page,
+}, testInfo) => {
+  await fakeMovies(page, { search: [a], lists: [[], 500] })
+  await openMovies(page, testInfo)
+  await search(page, 'a')
+  await subscribeButton(page, 'A (2020)').click()
+  await expect(page.getByRole('alert')).toHaveText(failed)
+  await expect(page.getByText('Retrying.')).toHaveCount(0)
 })

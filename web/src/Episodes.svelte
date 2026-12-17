@@ -1,6 +1,6 @@
 <script lang="ts">
   import { SvelteMap } from 'svelte/reactivity'
-  import { call, isShow, label } from './api'
+  import { call, isDownload, isShow, label, note, type Download } from './api'
 
   const { id, watching }: { id: string; watching: boolean } = $props()
 
@@ -15,33 +15,8 @@
     next: boolean
   }
 
-  type Download =
-    | { state: 'searching' }
-    | { state: 'downloading'; progress: number | null }
-    | { state: 'not_found' | 'failed'; searched_at: number }
-    | { state: 'import_failed'; error: string }
-
   const couldNot = 'Could not start the search. Try again.'
   const text = { library: 'In Library', wanted: 'Wanted', not_aired: 'Not aired yet' }
-
-  function isDownload(v: unknown): v is Download {
-    if (typeof v !== 'object' || v === null || !('state' in v)) return false
-    if (v.state === 'searching') return true
-    if (v.state === 'downloading')
-      return (
-        'progress' in v &&
-        (v.progress === null ||
-          (Number.isInteger(v.progress) && Number(v.progress) >= 0 && Number(v.progress) <= 100))
-      )
-    if (v.state === 'import_failed') return 'error' in v && typeof v.error === 'string'
-    return (
-      (v.state === 'not_found' || v.state === 'failed') &&
-      'searched_at' in v &&
-      typeof v.searched_at === 'number' &&
-      Number.isInteger(v.searched_at) &&
-      Number.isFinite(new Date(v.searched_at * 1000).getTime())
-    )
-  }
 
   function isEpisode(v: unknown): v is Episode {
     return (
@@ -107,14 +82,6 @@
 
   const lastSearch = ' · last search '
   const stamp = (seconds: number) => new Date(seconds * 1000)
-
-  function note(d: Download) {
-    if (d.state === 'searching') return 'Searching…'
-    if (d.state === 'downloading')
-      return d.progress === null ? 'Downloading' : `Downloading ${String(d.progress)}%`
-    if (d.state === 'import_failed') return `Import failed: ${d.error}`
-    return d.state === 'failed' ? 'Search failed' : 'No release found'
-  }
 
   function fail() {
     if (episodes === null) error = 'Something went wrong. Try again.'

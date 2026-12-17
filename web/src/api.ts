@@ -41,7 +41,13 @@ export type Movie = {
   poster_url: string | null
 }
 
-export type MovieRow = Movie & { released: boolean }
+export type Download =
+  | { state: 'searching' }
+  | { state: 'downloading'; progress: number | null }
+  | { state: 'not_found' | 'failed'; searched_at: number }
+  | { state: 'import_failed'; error: string }
+
+export type MovieRow = Movie & { released: boolean; download: Download | null }
 
 export function isMovie(v: unknown): v is Movie {
   return (
@@ -58,8 +64,41 @@ export function isMovie(v: unknown): v is Movie {
   )
 }
 
+export function isDownload(v: unknown): v is Download {
+  if (typeof v !== 'object' || v === null || !('state' in v)) return false
+  if (v.state === 'searching') return true
+  if (v.state === 'downloading')
+    return (
+      'progress' in v &&
+      (v.progress === null ||
+        (Number.isInteger(v.progress) && Number(v.progress) >= 0 && Number(v.progress) <= 100))
+    )
+  if (v.state === 'import_failed') return 'error' in v && typeof v.error === 'string'
+  return (
+    (v.state === 'not_found' || v.state === 'failed') &&
+    'searched_at' in v &&
+    typeof v.searched_at === 'number' &&
+    Number.isInteger(v.searched_at) &&
+    Number.isFinite(new Date(v.searched_at * 1000).getTime())
+  )
+}
+
+export function note(d: Download) {
+  if (d.state === 'searching') return 'Searching…'
+  if (d.state === 'downloading')
+    return d.progress === null ? 'Downloading' : `Downloading ${String(d.progress)}%`
+  if (d.state === 'import_failed') return `Import failed: ${d.error}`
+  return d.state === 'failed' ? 'Search failed' : 'No release found'
+}
+
 export function isMovieRow(v: unknown): v is MovieRow {
-  return isMovie(v) && 'released' in v && typeof v.released === 'boolean'
+  return (
+    isMovie(v) &&
+    'released' in v &&
+    typeof v.released === 'boolean' &&
+    'download' in v &&
+    (v.download === null || isDownload(v.download))
+  )
 }
 
 export function movieLabel(m: Movie): string {
