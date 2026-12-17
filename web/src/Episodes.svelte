@@ -233,6 +233,48 @@
     void loadEpisodes()
   }
 
+  const markableRows = (season: number) =>
+    (episodes ?? []).filter((e) => e.season === season && markable(e))
+
+  async function toggleSeason(season: number) {
+    const rows = markableRows(season)
+    if (rows.some((e) => saving.has(key(e)))) return
+    const value = !rows.every((e) => e.watched)
+    watchError = ''
+    for (const e of rows) saving.set(key(e), e.watched)
+    const release = () => {
+      for (const e of rows) saving.delete(key(e))
+    }
+    try {
+      const res = await call(
+        value ? 'PUT' : 'DELETE',
+        `/api/subscriptions/${id}/seasons/${String(season)}/watched`,
+      )
+      if (res.status === 204) {
+        release()
+        status = `Season ${String(season)} marked as ${value ? 'watched' : 'unwatched'}.`
+        void loadEpisodes()
+        return
+      }
+      if (res.status === 404) {
+        release()
+        missing = true
+        clearTimeout(timer)
+        loads++
+        return
+      }
+      if (res.status === 401) {
+        release()
+        return
+      }
+    } catch {
+      // Handled like any other failure below.
+    }
+    release()
+    watchError = `Could not update Season ${String(season)}. Try again.`
+    void loadEpisodes()
+  }
+
   async function loadTitle() {
     try {
       const res = await call('GET', '/api/subscriptions')
@@ -290,6 +332,19 @@
     {/if}
     {#each seasons as season (season)}
       <h2>Season {season}</h2>
+      {#if watching}
+        {@const rows = markableRows(season)}
+        {#if rows.length > 0}
+          <button
+            type="button"
+            aria-disabled={rows.some((e) => saving.has(key(e))) ? 'true' : undefined}
+            onclick={() => void toggleSeason(season)}
+          >
+            Mark Season {season}
+            {rows.every((e) => e.watched) ? 'unwatched' : 'watched'}
+          </button>
+        {/if}
+      {/if}
       <ol>
         {#each episodes.filter((e) => e.season === season) as e (e.number)}
           <li>
@@ -325,6 +380,9 @@
   ol {
     list-style: none;
     padding-left: 0;
+  }
+  button {
+    min-height: 24px;
   }
   label {
     display: inline-flex;
