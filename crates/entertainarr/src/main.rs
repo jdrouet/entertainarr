@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, Movies, Pause,
-    REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching, hash_password,
+    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, MovieDownloads,
+    Movies, Pause, REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching,
+    hash_password,
 };
 use entertainarr_http::router;
 use entertainarr_library::DiskLibrary;
@@ -90,6 +91,32 @@ where
     }
 }
 
+fn new_prowlarr(config: &config::Config) -> Result<Prowlarr, String> {
+    Prowlarr::new(&config.prowlarr_url, config.prowlarr_api_key.as_str())
+        .map_err(|e| format!("prowlarr: {e}"))
+}
+
+fn new_torrent(config: &config::Config) -> Result<QBittorrent, String> {
+    let credentials = config
+        .torrent_credentials
+        .as_ref()
+        .map(|(user, password)| (user.as_str(), password.as_str()));
+    QBittorrent::new(&config.torrent_url, credentials).map_err(|e| format!("torrent: {e}"))
+}
+
+fn new_movie_downloads(
+    config: &config::Config,
+    store: &Sqlite,
+) -> Result<Arc<MovieDownloads<Sqlite, Prowlarr, QBittorrent>>, String> {
+    Ok(Arc::new(MovieDownloads::new(
+        store.clone(),
+        new_prowlarr(config)?,
+        new_torrent(config)?,
+        config.release_rules,
+        now,
+    )))
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "the listen address and failed import and scheduled passes are the binary's only log lines"
@@ -100,22 +127,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = std::env::var("ENTERTAINARR_CONFIG").unwrap_or_else(|_| "entertainarr.toml".into());
     let config = config::load(&PathBuf::from(path), |k| std::env::var(k).ok())?;
-    let admin = Admin::new(config.admin_username, config.admin_password_hash);
+    let prowlarr = new_prowlarr(&config)?;
+    let qbittorrent = new_torrent(&config)?;
+    let import_client = new_torrent(&config)?;
     let store = Sqlite::open(&config.database).await?;
+    let movie_downloads = new_movie_downloads(&config, &store)?;
+    let admin = Admin::new(config.admin_username, config.admin_password_hash);
     let schedule = Arc::new(Schedule::new(store.clone(), now));
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let tmdb_movies = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
-    let prowlarr = Prowlarr::new(&config.prowlarr_url, config.prowlarr_api_key.as_str())
-        .map_err(|e| format!("prowlarr: {e}"))?;
-    let credentials = config
-        .torrent_credentials
-        .as_ref()
-        .map(|(user, password)| (user.as_str(), password.as_str()));
-    let qbittorrent =
-        QBittorrent::new(&config.torrent_url, credentials).map_err(|e| format!("torrent: {e}"))?;
-    let import_client =
-        QBittorrent::new(&config.torrent_url, credentials).map_err(|e| format!("torrent: {e}"))?;
     let imports = EpisodeImports::new(
         store.clone(),
         import_client,
@@ -134,7 +155,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&downloads),
         now,
     ));
-    let movies = Arc::new(Movies::new(tmdb_movies, store.clone(), now));
+    let movies = Arc::new(Movies::new(tmdb_movies, store.clone()));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     tokio::spawn(scheduled(
         Arc::clone(&schedule),
@@ -186,6 +207,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             auth,
             subscriptions,
             movies,
+            movie_downloads,
             downloads,
             watching,
             &config.web_dir,

@@ -25,7 +25,7 @@ pub struct Downloads<S, I, C> {
     searching: Mutex<BTreeMap<TmdbId, BTreeSet<Key>>>,
 }
 
-/// Where a Wanted Episode stands in its download.
+/// Where a Wanted Episode or Movie stands in its download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Download {
     Searching,
