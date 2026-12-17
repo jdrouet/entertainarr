@@ -17,6 +17,16 @@ jobs:
       RUSTFLAGS: -Dwarnings
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # A PR's own commits only: GitHub's merge commits on main are outside base..head.
+      - if: github.event_name == 'pull_request'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          { printf '%s\n' "$TITLE"; git log --no-merges --format=%s "$BASE..$HEAD"; } | scripts/check-commits.sh
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v7

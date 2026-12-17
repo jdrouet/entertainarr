@@ -3,7 +3,10 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # Minimum Rust line coverage, in percent. It only goes up.
 coverage_min := "80"
 
-check: fmt clippy doc test web e2e e2e-web
+check: fmt clippy doc test commits web e2e e2e-web
+
+commits:
+    scripts/check-commits-test.sh
 
 fmt:
     cargo fmt --all --check
