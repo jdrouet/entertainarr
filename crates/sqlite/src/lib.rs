@@ -529,14 +529,14 @@ impl MovieStore for Sqlite {
 
     async fn movie_searches(&self) -> Result<Vec<(TmdbId, LastSearch)>, CoreError> {
         let rows: Vec<MovieSearchRow> = sqlx::query_as(
-            "SELECT tmdb_id, searched_at, search_failed, torrent_hash FROM movies \
+            "SELECT tmdb_id, searched_at, search_failed, torrent_hash, import_error FROM movies \
              WHERE searched_at IS NOT NULL",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(store_err)?;
         rows.into_iter()
-            .map(|(id, at, failed, hash)| {
+            .map(|(id, at, failed, hash, import_error)| {
                 let outcome = match (hash, failed) {
                     (Some(hash), 0) => {
                         SearchOutcome::Sent(InfoHash::parse(&hash).ok_or(CoreError::Store)?)
@@ -550,7 +550,7 @@ impl MovieStore for Sqlite {
                     LastSearch {
                         at,
                         outcome,
-                        import_error: None,
+                        import_error,
                     },
                 ))
             })
@@ -583,7 +583,8 @@ impl MovieStore for Sqlite {
         at: i64,
     ) -> Result<bool, CoreError> {
         sqlx::query(
-            "UPDATE movies SET torrent_hash = ?1, searched_at = ?2, search_failed = 0 \
+            "UPDATE movies SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
+             import_error = NULL \
              WHERE tmdb_id = ?3 AND torrent_hash IS NULL",
         )
         .bind(hash.as_str())
@@ -602,10 +603,53 @@ impl MovieStore for Sqlite {
         at: i64,
     ) -> Result<(), CoreError> {
         sqlx::query(
-            "UPDATE movies SET torrent_hash = NULL, search_failed = 1, searched_at = ?1 \
-             WHERE tmdb_id = ?2 AND torrent_hash = ?3",
+            "UPDATE movies SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
+             import_error = NULL \
+             WHERE tmdb_id = ?2 AND torrent_hash = ?3 AND in_library = 0",
         )
         .bind(at)
+        .bind(i64::from(id.get()))
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
+
+    async fn library_movies(&self) -> Result<Vec<TmdbId>, CoreError> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT tmdb_id FROM movies WHERE in_library = 1")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(store_err)?;
+        ids.into_iter()
+            .map(|id| TmdbId::new(narrow(id)?).ok_or(CoreError::Store))
+            .collect()
+    }
+
+    async fn mark_movie_imported(&self, id: TmdbId, hash: &InfoHash) -> Result<bool, CoreError> {
+        sqlx::query(
+            "UPDATE movies SET in_library = 1, import_error = NULL \
+             WHERE tmdb_id = ?1 AND torrent_hash = ?2 AND in_library = 0",
+        )
+        .bind(i64::from(id.get()))
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() > 0)
+        .map_err(store_err)
+    }
+
+    async fn record_movie_import_failure(
+        &self,
+        id: TmdbId,
+        hash: &InfoHash,
+        error: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE movies SET import_error = ?1 \
+             WHERE tmdb_id = ?2 AND torrent_hash = ?3 AND in_library = 0",
+        )
+        .bind(error)
         .bind(i64::from(id.get()))
         .bind(hash.as_str())
         .execute(&self.pool)
@@ -731,8 +775,8 @@ type MovieRow = (
     Option<String>,
 );
 
-/// `movies` search columns: id, searched at, search failed, hash.
-type MovieSearchRow = (i64, i64, i64, Option<String>);
+/// `movies` search columns: id, searched at, search failed, hash, import error.
+type MovieSearchRow = (i64, i64, i64, Option<String>, Option<String>);
 
 /// `episodes` columns: season, number, searched at, search failed, hash, import error.
 type SearchRow = (i64, i64, i64, i64, Option<String>, Option<String>);
@@ -822,8 +866,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 9);
-        assert_eq!(succeeded, 9);
+        assert_eq!(applied, 10);
+        assert_eq!(succeeded, 10);
     }
 
     #[tokio::test]
@@ -2514,5 +2558,169 @@ mod tests {
             store.movie_searches().await,
             Err(CoreError::Store)
         ));
+        raw_exec(
+            &path,
+            "INSERT INTO movies (tmdb_id, title, in_library) VALUES (0, 'Zero', 1)",
+        )
+        .await;
+        assert!(matches!(
+            store.library_movies().await,
+            Err(CoreError::Store)
+        ));
+    }
+
+    fn sent_movie(at_seconds: i64, hash: char, error: Option<&str>) -> LastSearch {
+        LastSearch {
+            import_error: error.map(str::to_owned),
+            ..at(at_seconds, SearchOutcome::Sent(infohash(hash)))
+        }
+    }
+
+    async fn mark_movie(store: &Sqlite, id: u32, hash: char) -> bool {
+        store
+            .mark_movie_imported(tmdb(id), &infohash(hash))
+            .await
+            .expect("mark")
+    }
+
+    async fn fail_movie_import(store: &Sqlite, id: u32, hash: char, error: &str) {
+        store
+            .record_movie_import_failure(tmdb(id), &infohash(hash), error)
+            .await
+            .expect("record");
+    }
+
+    async fn library_ids(store: &Sqlite) -> Vec<u32> {
+        let mut ids: Vec<_> = store
+            .library_movies()
+            .await
+            .expect("library")
+            .into_iter()
+            .map(TmdbId::get)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[tokio::test]
+    async fn movie_imports_migration_keeps_existing_movies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0010").await;
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO movies (tmdb_id, title, searched_at, torrent_hash) \
+                 VALUES (11, 'Old', 5, '{}')",
+                "a".repeat(40)
+            ),
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+        assert_eq!(
+            store.list_movies().await.expect("list"),
+            [movie(11, "Old", [None, None, None])]
+        );
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(11, sent_movie(5, 'a', None))]
+        );
+        assert_eq!(library_ids(&store).await, Vec::<u32>::new());
+        let outside = count(&path, "SELECT COUNT(*) FROM movies WHERE in_library = 0").await;
+        assert_eq!(outside, 1);
+    }
+
+    #[tokio::test]
+    async fn imported_movie_is_in_the_library_and_its_error_cleared() {
+        let (_dir, _path, store) = store_with_movies(&[11, 12]).await;
+        assert!(claim_movie(&store, 11, 'a', 5).await);
+        assert!(claim_movie(&store, 12, 'b', 6).await);
+        fail_movie_import(&store, 11, 'a', "disk full").await;
+        fail_movie_import(&store, 12, 'b', "disk full").await;
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [
+                (11, sent_movie(5, 'a', Some("disk full"))),
+                (12, sent_movie(6, 'b', Some("disk full"))),
+            ]
+        );
+
+        assert!(mark_movie(&store, 11, 'a').await);
+        assert_eq!(library_ids(&store).await, [11]);
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [
+                (11, sent_movie(5, 'a', None)),
+                (12, sent_movie(6, 'b', Some("disk full"))),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn movie_import_under_another_hash_or_of_an_imported_movie_changes_nothing() {
+        let (_dir, _path, store) = store_with_movies(&[11, 12]).await;
+        assert!(claim_movie(&store, 11, 'a', 5).await);
+        assert!(!mark_movie(&store, 11, 'b').await);
+        assert!(!mark_movie(&store, 12, 'a').await);
+        assert_eq!(library_ids(&store).await, Vec::<u32>::new());
+        assert!(mark_movie(&store, 11, 'a').await);
+        assert!(!mark_movie(&store, 11, 'a').await);
+    }
+
+    #[tokio::test]
+    async fn movie_import_failure_under_another_hash_or_in_the_library_is_ignored() {
+        let (_dir, _path, store) = store_with_movies(&[11]).await;
+        assert!(claim_movie(&store, 11, 'a', 5).await);
+        fail_movie_import(&store, 11, 'b', "x").await;
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(11, sent_movie(5, 'a', None))]
+        );
+        assert!(mark_movie(&store, 11, 'a').await);
+        fail_movie_import(&store, 11, 'a', "late").await;
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(11, sent_movie(5, 'a', None))]
+        );
+    }
+
+    #[tokio::test]
+    async fn release_leaves_an_imported_movie_alone() {
+        let (_dir, _path, store) = store_with_movies(&[11]).await;
+        assert!(claim_movie(&store, 11, 'a', 5).await);
+        assert!(mark_movie(&store, 11, 'a').await);
+        store
+            .release_movie_download(tmdb(11), &infohash('a'), 99)
+            .await
+            .expect("release");
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(11, sent_movie(5, 'a', None))]
+        );
+        assert_eq!(library_ids(&store).await, [11]);
+    }
+
+    #[tokio::test]
+    async fn release_and_new_movie_claim_start_without_the_old_error() {
+        let (_dir, path, store) = store_with_movies(&[11, 12]).await;
+        assert!(claim_movie(&store, 11, 'a', 5).await);
+        fail_movie_import(&store, 11, 'a', "disk full").await;
+        store
+            .release_movie_download(tmdb(11), &infohash('a'), 9)
+            .await
+            .expect("release");
+        raw_exec(
+            &path,
+            "UPDATE movies SET import_error = 'stale' WHERE tmdb_id = 12",
+        )
+        .await;
+        assert!(claim_movie(&store, 12, 'b', 7).await);
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [
+                (11, at(9, SearchOutcome::Failed)),
+                (12, sent_movie(7, 'b', None)),
+            ]
+        );
     }
 }

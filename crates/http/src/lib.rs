@@ -1024,6 +1024,20 @@ mod tests {
         ) -> Result<(), Error> {
             Ok(())
         }
+        async fn library_movies(&self) -> Result<Vec<TmdbId>, Error> {
+            Ok(Vec::new())
+        }
+        async fn mark_movie_imported(&self, _: TmdbId, _: &InfoHash) -> Result<bool, Error> {
+            Ok(false)
+        }
+        async fn record_movie_import_failure(
+            &self,
+            _: TmdbId,
+            _: &InfoHash,
+            _: &str,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     struct FakeMetadata {
