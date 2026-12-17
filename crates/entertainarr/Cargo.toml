@@ -12,8 +12,9 @@ entertainarr-http.workspace = true
 entertainarr-tmdb.workspace = true
 entertainarr-prowlarr.workspace = true
 entertainarr-qbittorrent.workspace = true
+entertainarr-library.workspace = true
 axum.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 serde.workspace = true
 toml.workspace = true
 getrandom.workspace = true

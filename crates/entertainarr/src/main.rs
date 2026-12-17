@@ -8,14 +8,19 @@ mod config;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use entertainarr_core::{Admin, Auth, Downloads, Error, Subscriptions, Watching, hash_password};
+use entertainarr_core::{
+    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Subscriptions, Watching,
+    hash_password,
+};
 use entertainarr_http::router;
+use entertainarr_library::DiskLibrary;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
 use entertainarr_sqlite::Sqlite;
 use entertainarr_tmdb::Tmdb;
+use tokio::time::MissedTickBehavior;
 
 fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
     getrandom::fill(buf).map_err(|_| Error::Entropy)
@@ -52,7 +57,7 @@ async fn main() -> Result<(), String> {
 
 #[expect(
     clippy::print_stderr,
-    reason = "the listen address is the binary's only log line"
+    reason = "the listen address and a failed import pass are the binary's only log lines"
 )]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
@@ -72,6 +77,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(user, password)| (user.as_str(), password.as_str()));
     let qbittorrent =
         QBittorrent::new(&config.torrent_url, credentials).map_err(|e| format!("torrent: {e}"))?;
+    let import_client =
+        QBittorrent::new(&config.torrent_url, credentials).map_err(|e| format!("torrent: {e}"))?;
+    let imports = EpisodeImports::new(
+        store.clone(),
+        import_client,
+        DiskLibrary::new(config.library_tv),
+    );
     let downloads = Arc::new(Downloads::new(
         store.clone(),
         prowlarr,
@@ -86,6 +98,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         now,
     ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(IMPORT_INTERVAL_SECS));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Err(e) = imports.run().await {
+                eprintln!("import: {e}");
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(

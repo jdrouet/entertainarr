@@ -65,4 +65,5 @@ entertainarr-http = { path = "crates/http" }
 entertainarr-tmdb = { path = "crates/tmdb" }
 entertainarr-prowlarr = { path = "crates/prowlarr" }
 entertainarr-qbittorrent = { path = "crates/qbittorrent" }
+entertainarr-library = { path = "crates/library" }
 
