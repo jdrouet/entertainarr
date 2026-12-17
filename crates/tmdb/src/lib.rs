@@ -8,8 +8,8 @@ use std::fmt;
 use std::time::Duration;
 
 use entertainarr_core::{
-    AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, Metadata, SeasonNumber, Show,
-    ShowSummary, TmdbId,
+    AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, Metadata, Movie,
+    MovieSummary, SeasonNumber, Show, ShowSummary, TmdbId,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[error(transparent)]
 pub struct Error(#[from] reqwest::Error);
 
-/// Reads Show data from TMDB with an API Read Access Token.
+/// Reads Show and Movie data from TMDB with an API Read Access Token.
 pub struct Tmdb {
     client: reqwest::Client,
     base_url: String,
@@ -83,6 +83,33 @@ fn summary(
         poster_url: poster_path.map(|path| format!("{POSTER_BASE}{path}")),
         origin_country,
     }
+}
+
+fn movie_summary(
+    id: TmdbId,
+    title: String,
+    release_date: Option<&str>,
+    poster_path: Option<String>,
+) -> MovieSummary {
+    MovieSummary {
+        id,
+        title,
+        release_date: release_date.and_then(AirDate::parse),
+        poster_url: poster_path.map(|path| format!("{POSTER_BASE}{path}")),
+    }
+}
+
+const DIGITAL: u8 = 4;
+const PHYSICAL: u8 = 5;
+
+/// The earliest date of a TMDB release type in any country. Unreadable dates are skipped.
+fn earliest(countries: &[CountryReleases], kind: u8) -> Option<AirDate> {
+    countries
+        .iter()
+        .flat_map(|country| &country.release_dates)
+        .filter(|release| release.kind == kind)
+        .filter_map(|release| release.release_date.get(..10).and_then(AirDate::parse))
+        .min()
 }
 
 impl Metadata for Tmdb {
@@ -152,6 +179,91 @@ impl Metadata for Tmdb {
             episodes,
         }))
     }
+
+    async fn search_movies(&self, query: &str) -> Result<Vec<MovieSummary>, CoreError> {
+        let response = self
+            .get("/3/search/movie")
+            .query(&[("query", query)])
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        let page: MovieSearchPage = decode(response).await?;
+        Ok(page
+            .results
+            .into_iter()
+            .filter_map(|r| {
+                Some(movie_summary(
+                    TmdbId::new(r.id)?,
+                    r.title,
+                    r.release_date.as_deref(),
+                    r.poster_path,
+                ))
+            })
+            .collect())
+    }
+
+    async fn movie(&self, id: TmdbId) -> Result<Option<Movie>, CoreError> {
+        let response = self
+            .get(&format!("/3/movie/{}", id.get()))
+            .query(&[("append_to_response", "release_dates")])
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let details: MovieDetails = decode(response).await?;
+        let countries = &details.release_dates.results;
+        Ok(Some(Movie {
+            summary: movie_summary(
+                id,
+                details.title,
+                details.release_date.as_deref(),
+                details.poster_path,
+            ),
+            digital_release: earliest(countries, DIGITAL),
+            physical_release: earliest(countries, PHYSICAL),
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct MovieSearchPage {
+    results: Vec<MovieSearchResult>,
+}
+
+#[derive(Deserialize)]
+struct MovieSearchResult {
+    id: u32,
+    title: String,
+    release_date: Option<String>,
+    poster_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MovieDetails {
+    title: String,
+    release_date: Option<String>,
+    poster_path: Option<String>,
+    #[serde(default)]
+    release_dates: ReleaseDates,
+}
+
+#[derive(Default, Deserialize)]
+struct ReleaseDates {
+    results: Vec<CountryReleases>,
+}
+
+#[derive(Deserialize)]
+struct CountryReleases {
+    release_dates: Vec<Release>,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    #[serde(rename = "type")]
+    kind: u8,
+    release_date: String,
 }
 
 #[derive(Deserialize)]
@@ -542,5 +654,165 @@ mod tests {
             Err(CoreError::Metadata)
         ));
         hold.abort();
+    }
+
+    #[tokio::test]
+    async fn movie_search_maps_results_and_skips_id_zero() {
+        let input = "dune&x=1";
+        let stub = stub(vec![(
+            "/3/search/movie",
+            200,
+            r#"{"results":[
+                {"id":1,"title":"One","release_date":"2021-10-22","poster_path":"/a.jpg"},
+                {"id":0,"title":"Zero","release_date":null,"poster_path":null},
+                {"id":2,"title":"Two","release_date":"","poster_path":null}]}"#,
+        )])
+        .await;
+        let found = within(stub.tmdb().search_movies(input))
+            .await
+            .expect("search");
+        assert_eq!(
+            found,
+            [
+                MovieSummary {
+                    id: id(1),
+                    title: "One".to_owned(),
+                    release_date: Some(date("2021-10-22")),
+                    poster_url: Some("https://image.tmdb.org/t/p/w342/a.jpg".to_owned()),
+                },
+                MovieSummary {
+                    id: id(2),
+                    title: "Two".to_owned(),
+                    release_date: None,
+                    poster_url: None,
+                },
+            ]
+        );
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 1);
+        let url = Url::parse(&format!("http://stub{}", requests[0])).expect("url");
+        assert_eq!(url.path(), "/3/search/movie");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs, [("query".to_owned(), input.to_owned())]);
+    }
+
+    async fn movie_with(body: &'static str) -> Movie {
+        let stub = stub(vec![("/3/movie/7", 200, body)]).await;
+        within(stub.tmdb().movie(id(7)))
+            .await
+            .expect("movie")
+            .expect("some")
+    }
+
+    #[tokio::test]
+    async fn digital_and_physical_dates_are_each_the_earliest_of_their_type_in_any_country() {
+        let movie = movie_with(
+            r#"{"title":"M","release_dates":{"results":[
+                {"iso_3166_1":"US","release_dates":[
+                    {"type":3,"release_date":"2021-01-01T00:00:00.000Z"},
+                    {"type":4,"release_date":"2021-06-01T00:00:00.000Z"},
+                    {"type":5,"release_date":"2021-07-01T00:00:00.000Z"}]},
+                {"iso_3166_1":"FR","release_dates":[
+                    {"type":4,"release_date":"2021-04-01T00:00:00.000Z"}]},
+                {"iso_3166_1":"GB","release_dates":[
+                    {"type":5,"release_date":"2021-05-01T00:00:00.000Z"}]}]}}"#,
+        )
+        .await;
+        assert_eq!(movie.digital_release, Some(date("2021-04-01")));
+        assert_eq!(movie.physical_release, Some(date("2021-05-01")));
+    }
+
+    #[tokio::test]
+    async fn movie_with_only_theatrical_dates_has_no_digital_or_physical_date() {
+        for body in [
+            r#"{"title":"M","release_date":"2020-01-01","release_dates":{"results":[
+                {"iso_3166_1":"US","release_dates":[
+                    {"type":1,"release_date":"2020-01-01T00:00:00.000Z"},
+                    {"type":2,"release_date":"2020-01-02T00:00:00.000Z"},
+                    {"type":3,"release_date":"2020-01-03T00:00:00.000Z"}]}]}}"#,
+            r#"{"title":"M","release_date":"2020-01-01"}"#,
+        ] {
+            let movie = movie_with(body).await;
+            assert_eq!(movie.digital_release, None, "{body}");
+            assert_eq!(movie.physical_release, None, "{body}");
+            assert_eq!(movie.summary.release_date, Some(date("2020-01-01")));
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_release_date_is_skipped() {
+        let movie = movie_with(
+            r#"{"title":"M","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[
+                {"type":4,"release_date":"soon"},
+                {"type":5,"release_date":"2021-07-01T00:00:00.000Z"}]}]}}"#,
+        )
+        .await;
+        assert_eq!(movie.digital_release, None);
+        assert_eq!(movie.physical_release, Some(date("2021-07-01")));
+    }
+
+    #[tokio::test]
+    async fn movie_details_ask_for_release_dates() {
+        let stub = stub(vec![("/3/movie/7", 200, r#"{"title":"M"}"#)]).await;
+        within(stub.tmdb().movie(id(7))).await.expect("movie");
+        let requests = stub.finish().await;
+        let url = Url::parse(&format!("http://stub{}", requests[0])).expect("url");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            [("append_to_response".to_owned(), "release_dates".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_movie_is_none() {
+        let stub = stub(vec![("/3/movie/9", 404, r#"{"success":false}"#)]).await;
+        assert!(
+            within(stub.tmdb().movie(id(9)))
+                .await
+                .expect("movie")
+                .is_none()
+        );
+        stub.finish().await;
+    }
+
+    #[tokio::test]
+    async fn movie_failures_are_metadata_errors() {
+        let rows: [(&str, bool, Route); 4] = [
+            (
+                "search 500",
+                true,
+                ("/3/search/movie", 500, r#"{"results":[]}"#),
+            ),
+            (
+                "search body is not JSON",
+                true,
+                ("/3/search/movie", 200, "not json"),
+            ),
+            (
+                "details 500",
+                false,
+                ("/3/movie/5", 500, r#"{"title":"M"}"#),
+            ),
+            (
+                "details body is not JSON",
+                false,
+                ("/3/movie/5", 200, "not json"),
+            ),
+        ];
+        for (name, search, route) in rows {
+            let stub = stub(vec![route]).await;
+            let tmdb = stub.tmdb();
+            let failed = if search {
+                matches!(
+                    within(tmdb.search_movies("x")).await,
+                    Err(CoreError::Metadata)
+                )
+            } else {
+                matches!(within(tmdb.movie(id(5))).await, Err(CoreError::Metadata))
+            };
+            assert!(failed, "{name}");
+            stub.finish().await;
+        }
     }
 }
