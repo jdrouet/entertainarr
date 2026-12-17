@@ -17,8 +17,9 @@ use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer,
     Metadata, Movie, MovieDownloads, MovieStatus, MovieStore, MovieSummary, Movies, Pause,
-    Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary, Subscribed,
-    Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore, WatchedStore, Watching,
+    PersonStore, PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore,
+    ShowSummary, Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore,
+    WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -101,6 +102,25 @@ impl From<&MovieSummary> for MovieBody {
             title: movie.title.clone(),
             year: movie.release_date.map(AirDate::year),
             poster_url: movie.poster_url.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PersonBody {
+    tmdb_id: u32,
+    name: String,
+    known_for: Vec<String>,
+    profile_url: Option<String>,
+}
+
+impl From<&PersonSummary> for PersonBody {
+    fn from(person: &PersonSummary) -> Self {
+        Self {
+            tmdb_id: person.id.get(),
+            name: person.name.clone(),
+            known_for: person.known_for.clone(),
+            profile_url: person.profile_url.clone(),
         }
     }
 }
@@ -204,9 +224,11 @@ fn user_error(e: &Error) -> Response {
         }
         Error::UsernameTaken | Error::NotMarkable => error(StatusCode::CONFLICT, &e.to_string()),
         Error::EmptyQuery => error(StatusCode::BAD_REQUEST, &e.to_string()),
-        Error::UnknownUser | Error::UnknownShow | Error::UnknownMovie | Error::UnknownEpisode => {
-            error(StatusCode::NOT_FOUND, &e.to_string())
-        }
+        Error::UnknownUser
+        | Error::UnknownShow
+        | Error::UnknownMovie
+        | Error::UnknownPerson
+        | Error::UnknownEpisode => error(StatusCode::NOT_FOUND, &e.to_string()),
         Error::Metadata => error(StatusCode::BAD_GATEWAY, &e.to_string()),
         _ => internal_error(),
     }
@@ -217,11 +239,11 @@ pub fn router<
     S: SessionStore + UserStore,
     M: Metadata,
     T: ShowStore,
-    V: MovieStore,
+    V: MovieStore + PersonStore,
     W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
-    P: Pause,
+    P: Pause + Clone,
 >(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
@@ -266,6 +288,11 @@ pub fn router<
         .route(
             "/movie-subscriptions",
             get(list_movie_subscriptions::<V, I, C>).post(subscribe_to_movie::<M, V, I, C, P>),
+        )
+        .route("/people", get(search_people::<M, V, I, C, P>))
+        .route(
+            "/person-subscriptions",
+            post(subscribe_to_person::<M, V, I, C, P>),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
@@ -459,6 +486,10 @@ fn movie_id(id: u32) -> Result<TmdbId, Response> {
     TmdbId::new(id).ok_or_else(|| user_error(&Error::UnknownMovie))
 }
 
+fn person_id(id: u32) -> Result<TmdbId, Response> {
+    TmdbId::new(id).ok_or_else(|| user_error(&Error::UnknownPerson))
+}
+
 type SharedMovies<M, V, I, C, P> = Arc<Movies<M, V, I, C, P>>;
 
 async fn search_movies<M: Metadata, V: MovieStore, I: Indexer, C: TorrentClient, P: Pause>(
@@ -497,6 +528,48 @@ async fn subscribe_to_movie<M: Metadata, V: MovieStore, I: Indexer, C: TorrentCl
         Ok(Subscribed::Created(task)) => {
             if let Some(task) = task {
                 spawn_search("Movie", body.tmdb_id, task);
+            }
+            StatusCode::CREATED.into_response()
+        }
+        Ok(Subscribed::Existing) => StatusCode::OK.into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn search_people<
+    M: Metadata,
+    V: MovieStore + PersonStore,
+    I: Indexer,
+    C: TorrentClient,
+    P: Pause + Clone,
+>(
+    Extension(movies): Extension<SharedMovies<M, V, I, C, P>>,
+    Query(search): Query<Search>,
+) -> Response {
+    match movies.search_people(&search.query).await {
+        Ok(found) => Json(found.iter().map(PersonBody::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn subscribe_to_person<
+    M: Metadata,
+    V: MovieStore + PersonStore,
+    I: Indexer,
+    C: TorrentClient,
+    P: Pause + Clone,
+>(
+    Extension(movies): Extension<SharedMovies<M, V, I, C, P>>,
+    Json(body): Json<Subscribe>,
+) -> Response {
+    let id = match person_id(body.tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    match movies.subscribe_person(id).await {
+        Ok(Subscribed::Created(task)) => {
+            if let Some(task) = task {
+                spawn_search("Person", body.tmdb_id, task);
             }
             StatusCode::CREATED.into_response()
         }
@@ -984,6 +1057,8 @@ mod tests {
         rows: Arc<Mutex<Vec<Movie>>>,
         searches: Arc<Mutex<Vec<(TmdbId, LastSearch)>>>,
         library: Arc<Mutex<Vec<TmdbId>>>,
+        people: Arc<Mutex<Vec<TmdbId>>>,
+        direct: Arc<Mutex<Vec<TmdbId>>>,
     }
 
     #[expect(
@@ -992,11 +1067,15 @@ mod tests {
     )]
     impl MovieStore for FakeMovies {
         async fn insert_movie(&self, movie: &Movie) -> Result<bool, Error> {
-            let mut rows = self.rows.lock().expect("lock");
-            if rows.iter().any(|m| m.summary.id == movie.summary.id) {
+            let mut direct = self.direct.lock().expect("lock");
+            if direct.contains(&movie.summary.id) {
                 return Ok(false);
             }
-            rows.push(movie.clone());
+            direct.push(movie.summary.id);
+            let mut rows = self.rows.lock().expect("lock");
+            if !rows.iter().any(|m| m.summary.id == movie.summary.id) {
+                rows.push(movie.clone());
+            }
             Ok(true)
         }
         async fn update_movie(&self, _: &Movie) -> Result<bool, Error> {
@@ -1047,9 +1126,38 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl PersonStore for FakeMovies {
+        async fn insert_person(
+            &self,
+            id: TmdbId,
+            _: &str,
+            _: Option<&str>,
+            movies: &[Movie],
+        ) -> Result<bool, Error> {
+            let mut people = self.people.lock().expect("lock");
+            if people.contains(&id) {
+                return Ok(false);
+            }
+            people.push(id);
+            let mut rows = self.rows.lock().expect("lock");
+            for movie in movies {
+                if !rows.iter().any(|m| m.summary.id == movie.summary.id) {
+                    rows.push(movie.clone());
+                }
+            }
+            Ok(true)
+        }
+    }
+
     struct FakeMetadata {
         shows: Vec<Show>,
         movies: Vec<Movie>,
+        people: Vec<PersonSummary>,
+        persons: Vec<Person>,
         down: Arc<AtomicBool>,
     }
 
@@ -1094,11 +1202,20 @@ mod tests {
             }
             Ok(self.movies.iter().find(|m| m.summary.id == id).cloned())
         }
-        async fn search_people(&self, _query: &str) -> Result<Vec<PersonSummary>, Error> {
-            Ok(Vec::new())
+        async fn search_people(&self, query: &str) -> Result<Vec<PersonSummary>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Metadata);
+            }
+            if query != "person" {
+                return Ok(vec![]);
+            }
+            Ok(self.people.clone())
         }
-        async fn person(&self, _id: TmdbId) -> Result<Option<Person>, Error> {
-            Ok(None)
+        async fn person(&self, id: TmdbId) -> Result<Option<Person>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Metadata);
+            }
+            Ok(self.persons.iter().find(|p| p.id == id).cloned())
         }
     }
 
@@ -1248,6 +1365,40 @@ mod tests {
         ]
     }
 
+    // Id order (21, 22) differs from the search order (22, 21).
+    fn people_catalogue() -> Vec<PersonSummary> {
+        let tmdb = |n| TmdbId::new(n).expect("id");
+        vec![
+            PersonSummary {
+                id: tmdb(22),
+                name: "Zed Actor".to_owned(),
+                profile_url: None,
+                known_for: vec![],
+            },
+            PersonSummary {
+                id: tmdb(21),
+                name: "Stub Director".to_owned(),
+                profile_url: Some("https://img/p.jpg".to_owned()),
+                known_for: vec!["Zulu Movie".to_owned(), "Alpha Movie".to_owned()],
+            },
+        ]
+    }
+
+    // Movie 13 is unknown to the movie catalogue, so subscribing skips it.
+    fn persons() -> Vec<Person> {
+        let tmdb = |n| TmdbId::new(n).expect("id");
+        let person = |id, name: &str, movies: &[u32]| Person {
+            id: tmdb(id),
+            name: name.to_owned(),
+            profile_url: None,
+            movies: movies.iter().copied().map(tmdb).collect(),
+        };
+        vec![
+            person(21, "Stub Director", &[11, 12, 13]),
+            person(22, "Zed Actor", &[11]),
+        ]
+    }
+
     struct Reply {
         status: StatusCode,
         headers: HeaderMap,
@@ -1296,11 +1447,15 @@ mod tests {
         let metadata = FakeMetadata {
             shows: catalogue(),
             movies: Vec::new(),
+            people: Vec::new(),
+            persons: Vec::new(),
             down: Arc::clone(&metadata_down),
         };
         let movie_metadata = FakeMetadata {
             shows: Vec::new(),
             movies: movie_catalogue(),
+            people: people_catalogue(),
+            persons: persons(),
             down: Arc::clone(&metadata_down),
         };
         let fake_movies = FakeMovies::default();
@@ -1546,6 +1701,8 @@ mod tests {
             "/api/subscriptions/1/seasons/1/watched",
             "/api/movies",
             "/api/movie-subscriptions",
+            "/api/people",
+            "/api/person-subscriptions",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -1732,6 +1889,7 @@ mod tests {
         assert_eq!(r.status, StatusCode::CREATED);
         for (method, path, body) in [
             ("POST", "/api/subscriptions", r#"{"tmdb_id":3}"#),
+            ("POST", "/api/person-subscriptions", r#"{"tmdb_id":21}"#),
             ("DELETE", "/api/subscriptions/1", ""),
         ] {
             for content_type in [
@@ -2709,5 +2867,129 @@ mod tests {
         assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
         let r = subscribe_to_movie_id(&fx, &headers, 11).await;
         assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
+    }
+
+    async fn subscribe_to_person_id(fx: &Fixture, headers: &[(&str, &str)], id: u32) -> Reply {
+        let body = format!(r#"{{"tmdb_id":{id}}}"#);
+        send(&fx.app, "POST", "/api/person-subscriptions", headers, &body).await
+    }
+
+    #[tokio::test]
+    async fn people_search_lists_name_known_for_and_profile() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/people?query=%20person%20",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        let zed = r#"{"tmdb_id":22,"name":"Zed Actor","known_for":[],"profile_url":null}"#;
+        let stub = r#"{"tmdb_id":21,"name":"Stub Director","known_for":["Zulu Movie","Alpha Movie"],"profile_url":"https://img/p.jpg"}"#;
+        assert_eq!(r.body, format!("[{zed},{stub}]"));
+        let r = send(&fx.app, "GET", "/api/people?query=nothing", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, "[]"));
+    }
+
+    #[tokio::test]
+    async fn blank_people_search_is_400() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/people?query=%20%20",
+            &json_headers(&cookie),
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.body, r#"{"error":"search must not be empty"}"#);
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_a_person_twice_is_201_then_200_and_lists_their_movies_once() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = subscribe_to_person_id(&fx, &headers, 21).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = subscribe_to_person_id(&fx, &headers, 21).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
+        for (id, count) in [(11, 1), (12, 1), (13, 0)] {
+            let found = r.body.matches(&format!("\"tmdb_id\":{id},")).count();
+            assert_eq!(found, count, "{id} in {}", r.body);
+        }
+        settle().await;
+        assert_eq!(fx.movie_searches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_person_covering_a_subscribed_movie_lists_it_once() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = subscribe_to_movie_id(&fx, &headers, 11).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = subscribe_to_person_id(&fx, &headers, 22).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
+        assert_eq!(r.body.matches("\"tmdb_id\":11,").count(), 1, "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn subscribing_directly_to_a_movie_a_person_covers_is_201_then_200() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = subscribe_to_person_id(&fx, &headers, 22).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = subscribe_to_movie_id(&fx, &headers, 11).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = subscribe_to_movie_id(&fx, &headers, 11).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
+        assert_eq!(r.body.matches("\"tmdb_id\":11,").count(), 1, "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_an_unknown_person_is_404() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        for id in [99, 0] {
+            let r = subscribe_to_person_id(&fx, &headers, id).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{id}");
+            assert_eq!(r.body, r#"{"error":"unknown Person"}"#, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn person_metadata_failure_is_502() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let down = r#"{"error":"metadata source failed"}"#;
+        let r = send(&fx.app, "GET", "/api/people?query=person", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
+        let r = subscribe_to_person_id(&fx, &headers, 21).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
+    }
+
+    #[tokio::test]
+    async fn admin_may_search_people_and_subscribe_to_one() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let r = send(&fx.app, "GET", "/api/people?query=person", &headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        let r = subscribe_to_person_id(&fx, &headers, 21).await;
+        assert_eq!(r.status, StatusCode::CREATED);
     }
 }

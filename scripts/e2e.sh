@@ -444,6 +444,49 @@ seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "movi
 [ "$seen" = "$movies" ] || fail "movie list after restart: unexpected body: $seen"
 stop
 
+# A Movie covered by two People and a direct Subscription downloads once.
+start
+s=$(req GET "/api/people?query=stub" -H "cookie: $bob_cookie") || fail "people search request"
+expect_status 200 "$s" "people search"
+[ "$(cat "$dir/b")" = '[{"tmdb_id":21,"name":"Stub Director","known_for":["Stub Movie"],"profile_url":"https://image.tmdb.org/t/p/w185/p.jpg"}]' ] || fail "people search: unexpected body: $(cat "$dir/b")"
+before=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "person: adds request"
+magnet_d="\"magnet:?xt=urn:btih:$(printf 'd%.0s' $(seq 40))\""
+if [ "$before" = "[]" ]; then credit_adds="[$magnet_d]"; else credit_adds="${before%]}, $magnet_d]"; fi
+# Movie 11 is Credited after Movie 10 and only retried after the search spacing, so this section sees Movie 10's search alone.
+s=$(req POST /api/person-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":21}') || fail "person subscribe request"
+expect_status 201 "$s" "person subscribe"
+s=$(req POST /api/person-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":21}') || fail "second person subscribe request"
+expect_status 200 "$s" "second person subscribe"
+s=$(req POST /api/person-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":99}') || fail "unknown person subscribe request"
+expect_status 404 "$s" "subscribe to an unknown Person"
+[ "$(cat "$dir/b")" = '{"error":"unknown Person"}' ] || fail "unknown Person: unexpected body: $(cat "$dir/b")"
+downloading=
+for _ in $(seq 300); do
+  s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "person movie list request"
+  expect_status 200 "$s" "person movie list"
+  if grep -qF '"tmdb_id":10,"title":"Stub Credit","year":2021,"poster_url":null,"released":true,"in_library":false,"download":{"state":"downloading"' "$dir/b"; then downloading=1; break; fi
+  sleep 0.1
+done
+[ -n "$downloading" ] || fail "Movie 10 did not start downloading: $(cat "$dir/b")"
+for id in 10 11; do
+  [ "$(grep -oF "\"tmdb_id\":$id," "$dir/b" | wc -l)" = 1 ] || fail "person movie list: Movie $id is not listed once: $(cat "$dir/b")"
+done
+for id in 13 99; do
+  if grep -qF "\"tmdb_id\":$id," "$dir/b"; then fail "person movie list: Movie $id is listed: $(cat "$dir/b")"; fi
+done
+seen=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "person: adds request after the search"
+[ "$seen" = "$credit_adds" ] || fail "person: unexpected adds: $seen, want $credit_adds"
+s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":10}') || fail "covered movie subscribe request"
+expect_status 201 "$s" "subscribe to a Movie a Person covers"
+s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":10}') || fail "second covered movie subscribe request"
+expect_status 200 "$s" "second subscribe to a Movie a Person covers"
+s=$(req POST /api/person-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":22}') || fail "Person 22 subscribe request"
+expect_status 201 "$s" "subscribe to a second Person"
+sleep 1
+seen=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "person: final adds request"
+[ "$seen" = "$credit_adds" ] || fail "person: Movie 10 was added again: $seen, want $credit_adds"
+stop
+
 # The refresh schedule runs on its own stubs and database. A first start waits a full day and an
 # overdue refresh runs at once, so the TMDB stub's request log shows when each pass happened.
 cp -r scripts/tmdb-fixtures "$dir/tmdb-schedule"
