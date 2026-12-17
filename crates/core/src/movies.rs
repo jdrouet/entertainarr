@@ -199,10 +199,6 @@ pub struct Movies<M, S, I, C, P> {
     metadata: M,
     store: S,
     downloads: Arc<MovieDownloads<S, I, C>>,
-    #[expect(
-        dead_code,
-        reason = "awaited between the searches a Person Subscription starts"
-    )]
     pause: P,
 }
 
@@ -269,6 +265,69 @@ impl<M: Metadata, S: MovieStore, I: Indexer, C: TorrentClient, P: Pause> Movies<
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+}
+
+impl<M: Metadata, S: MovieStore + PersonStore, I: Indexer, C: TorrentClient, P: Pause + Clone>
+    Movies<M, S, I, C, P>
+{
+    /// Searches the metadata source for People matching the trimmed query.
+    ///
+    /// # Errors
+    /// `EmptyQuery` for a blank query, before the source is asked, or a metadata error.
+    pub async fn search_people(&self, query: &str) -> Result<Vec<PersonSummary>, Error> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(Error::EmptyQuery);
+        }
+        self.metadata.search_people(query).await
+    }
+
+    /// Subscribes to a Person: stores the Movies of their Credits the source knows, without a
+    /// direct Subscription. The task searches each Released stored Movie in ascending id order,
+    /// awaiting the pause after each search that ran.
+    ///
+    /// # Errors
+    /// `UnknownPerson` if the source has no such Person, a metadata error on the Person or any
+    /// Credit, or a store error; nothing is stored on error.
+    pub async fn subscribe_person(
+        &self,
+        id: TmdbId,
+    ) -> Result<
+        Subscribed<impl Future<Output = Result<(), Error>> + Send + 'static + use<M, S, I, C, P>>,
+        Error,
+    > {
+        let person = self
+            .metadata
+            .person(id)
+            .await?
+            .ok_or(Error::UnknownPerson)?;
+        let credits: BTreeSet<TmdbId> = person.movies.iter().copied().collect();
+        let mut movies = Vec::new();
+        for credit in credits {
+            if let Some(movie) = self.metadata.movie(credit).await? {
+                movies.push(movie);
+            }
+        }
+        if !self
+            .store
+            .insert_person(id, &person.name, person.profile_url.as_deref(), &movies)
+            .await?
+        {
+            return Ok(Subscribed::Existing);
+        }
+        let downloads = Arc::clone(&self.downloads);
+        let pause = self.pause.clone();
+        let stored: Vec<TmdbId> = movies.iter().map(|m| m.summary.id).collect();
+        Ok(Subscribed::Created(Some(async move {
+            for movie in stored {
+                if let Some(search) = downloads.search(movie).await? {
+                    search.await?;
+                    pause.pause().await;
+                }
+            }
+            Ok(())
+        })))
     }
 }
 
@@ -667,6 +726,9 @@ mod tests {
         queries: Arc<Mutex<Vec<String>>>,
         failing: Vec<TmdbId>,
         asked: Arc<Mutex<Vec<TmdbId>>>,
+        people: Vec<PersonSummary>,
+        persons: Vec<Person>,
+        people_queries: Arc<Mutex<Vec<String>>>,
     }
 
     #[expect(
@@ -691,11 +753,15 @@ mod tests {
             }
             Ok(self.movies.iter().find(|m| m.summary.id == id).cloned())
         }
-        async fn search_people(&self, _query: &str) -> Result<Vec<PersonSummary>, Error> {
-            Ok(Vec::new())
+        async fn search_people(&self, query: &str) -> Result<Vec<PersonSummary>, Error> {
+            self.people_queries
+                .lock()
+                .expect("lock")
+                .push(query.to_owned());
+            Ok(self.people.clone())
         }
-        async fn person(&self, _id: TmdbId) -> Result<Option<Person>, Error> {
-            Ok(None)
+        async fn person(&self, id: TmdbId) -> Result<Option<Person>, Error> {
+            Ok(self.persons.iter().find(|p| p.id == id).cloned())
         }
     }
 
@@ -715,6 +781,7 @@ mod tests {
         fail_writes: bool,
         library: Arc<Mutex<Vec<TmdbId>>>,
         fail_library: bool,
+        people: Arc<Mutex<Vec<Person>>>,
     }
 
     impl FakeMovieStore {
@@ -873,6 +940,41 @@ mod tests {
                 last.import_error = Some(error.to_owned());
             }
             Ok(())
+        }
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl PersonStore for FakeMovieStore {
+        async fn insert_person(
+            &self,
+            id: TmdbId,
+            name: &str,
+            profile_url: Option<&str>,
+            movies: &[Movie],
+        ) -> Result<bool, Error> {
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let mut people = self.people.lock().expect("lock");
+            if people.iter().any(|p| p.id == id) {
+                return Ok(false);
+            }
+            people.push(Person {
+                id,
+                name: name.to_owned(),
+                profile_url: profile_url.map(str::to_owned),
+                movies: movies.iter().map(|m| m.summary.id).collect(),
+            });
+            let mut rows = self.rows.lock().expect("lock");
+            for movie in movies {
+                if !rows.iter().any(|m| m.summary.id == movie.summary.id) {
+                    rows.push(movie.clone());
+                }
+            }
+            Ok(true)
         }
     }
 
@@ -1456,10 +1558,11 @@ mod tests {
     }
 
     /// Records how many Movie queries had run at each pause, and applies mid-pass changes.
+    #[derive(Clone)]
     struct MoviePause {
         indexer: FakeIndexer,
         store: FakeMovieStore,
-        seen: Mutex<Vec<usize>>,
+        seen: Arc<Mutex<Vec<usize>>>,
         claim: Option<TmdbId>,
         drop: Option<TmdbId>,
     }
@@ -1487,7 +1590,7 @@ mod tests {
         MoviePause {
             indexer: rig.indexer.clone(),
             store: rig.store.clone(),
-            seen: Mutex::default(),
+            seen: Arc::default(),
             claim: None,
             drop: None,
         }
@@ -1505,6 +1608,202 @@ mod tests {
         let mut m = stub(id);
         m.digital_release = Some(date("2099-01-01"));
         m
+    }
+
+    fn person(id: u32, credits: &[u32]) -> Person {
+        Person {
+            id: tmdb(id),
+            name: "Stub Director".to_owned(),
+            profile_url: Some("https://image.tmdb.org/t/p/w185/p.jpg".to_owned()),
+            movies: credits.iter().map(|&c| tmdb(c)).collect(),
+        }
+    }
+
+    fn credits_metadata() -> FakeMovieMetadata {
+        FakeMovieMetadata {
+            movies: vec![stub(11), unreleased(12), stub(15)],
+            persons: vec![person(21, &[15, 11, 12, 13, 11]), person(22, &[11])],
+            ..Default::default()
+        }
+    }
+
+    fn person_rig() -> Rig {
+        rig_with(Vec::new(), FakeMovieStore::default(), fixed)
+    }
+
+    #[test]
+    fn person_search_trims_the_query_and_rejects_a_blank_one() {
+        let listed = PersonSummary {
+            id: tmdb(21),
+            name: "Stub Director".to_owned(),
+            profile_url: None,
+            known_for: vec!["Stub Movie".to_owned()],
+        };
+        let metadata = FakeMovieMetadata {
+            people: vec![listed],
+            movies: vec![stub(1)],
+            ..Default::default()
+        };
+        let movies = movies(&metadata, &FakeMovieStore::default());
+        assert!(matches!(
+            block_on(movies.search_people("  ")),
+            Err(Error::EmptyQuery)
+        ));
+        assert!(metadata.people_queries.lock().expect("lock").is_empty());
+        let found = block_on(movies.search_people(" tarantino ")).expect("search");
+        assert_eq!(found, metadata.people);
+        assert_eq!(
+            *metadata.people_queries.lock().expect("lock"),
+            ["tarantino"]
+        );
+    }
+
+    #[test]
+    fn subscribing_to_a_person_stores_every_known_credit() {
+        let metadata = credits_metadata();
+        let rig = person_rig();
+        let result = block_on(movies_on(&metadata, &rig).subscribe_person(tmdb(21)));
+        assert!(matches!(result, Ok(Subscribed::Created(Some(_)))));
+        assert_eq!(
+            *rig.store.rows.lock().expect("lock"),
+            [stub(11), unreleased(12), stub(15)]
+        );
+        assert_eq!(
+            *rig.store.people.lock().expect("lock"),
+            [person(21, &[11, 12, 15])]
+        );
+        assert_eq!(
+            *metadata.asked.lock().expect("lock"),
+            [tmdb(11), tmdb(12), tmdb(13), tmdb(15)]
+        );
+    }
+
+    #[test]
+    fn subscribing_to_a_person_searches_released_movies_with_the_pause_between() {
+        let metadata = credits_metadata();
+        let rig = person_rig();
+        one_offer(&rig);
+        let p = pause(&rig);
+        let movies = Movies::new(
+            metadata.clone(),
+            rig.store.clone(),
+            Arc::clone(&rig.downloads),
+            p.clone(),
+        );
+        let Ok(Subscribed::Created(Some(task))) = block_on(movies.subscribe_person(tmdb(21)))
+        else {
+            unreachable!("subscribing started a search");
+        };
+        block_on(task).expect("run");
+        assert_eq!(queried(&rig), [tmdb(11), tmdb(15)]);
+        assert_eq!(*p.seen.lock().expect("lock"), [1, 2]);
+    }
+
+    #[test]
+    fn a_movie_already_sent_is_not_searched_again_for_a_second_subscription() {
+        let metadata = credits_metadata();
+        let rig = person_rig();
+        one_offer(&rig);
+        let movies = movies_on(&metadata, &rig);
+        let Ok(Subscribed::Created(Some(first))) = block_on(movies.subscribe(tmdb(11))) else {
+            unreachable!("subscribing started a search");
+        };
+        block_on(first).expect("run");
+        let Ok(Subscribed::Created(Some(second))) = block_on(movies.subscribe_person(tmdb(22)))
+        else {
+            unreachable!("subscribing started a task");
+        };
+        block_on(second).expect("run");
+        assert_eq!(added(&rig).len(), 1);
+        assert_eq!(queries(&rig).len(), 1);
+        let rows = rig.store.rows.lock().expect("lock");
+        assert_eq!(rows.iter().filter(|m| m.summary.id == tmdb(11)).count(), 1);
+    }
+
+    #[test]
+    fn subscribing_to_an_unknown_person_stores_nothing() {
+        let metadata = credits_metadata();
+        let rig = person_rig();
+        let result = block_on(movies_on(&metadata, &rig).subscribe_person(tmdb(99)));
+        assert!(matches!(result, Err(Error::UnknownPerson)));
+        assert!(rig.store.rows.lock().expect("lock").is_empty());
+        assert!(rig.store.people.lock().expect("lock").is_empty());
+        assert!(metadata.asked.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn a_credit_the_source_fails_on_stores_nothing() {
+        let metadata = FakeMovieMetadata {
+            failing: vec![tmdb(12)],
+            ..credits_metadata()
+        };
+        let rig = person_rig();
+        let result = block_on(movies_on(&metadata, &rig).subscribe_person(tmdb(21)));
+        assert!(matches!(result, Err(Error::Metadata)));
+        assert!(rig.store.rows.lock().expect("lock").is_empty());
+        assert!(rig.store.people.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn subscribing_to_a_person_twice_is_existing_and_starts_no_search() {
+        let metadata = credits_metadata();
+        let rig = person_rig();
+        let movies = movies_on(&metadata, &rig);
+        let first = block_on(movies.subscribe_person(tmdb(21)));
+        assert!(matches!(first, Ok(Subscribed::Created(Some(_)))));
+        assert!(matches!(
+            block_on(movies.subscribe_person(tmdb(21))),
+            Ok(Subscribed::Existing)
+        ));
+        assert_eq!(rig.store.people.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn a_person_search_task_ends_with_its_store_error() {
+        let cases = [
+            (
+                "search cannot start",
+                FakeMovieStore {
+                    fail_searches: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "search task fails",
+                FakeMovieStore {
+                    fail_writes: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (case, store) in cases {
+            let rig = rig_with(vec![stub(11)], store, fixed);
+            one_offer(&rig);
+            let movies = Movies::new(
+                credits_metadata(),
+                FakeMovieStore::default(),
+                Arc::clone(&rig.downloads),
+                NoPause,
+            );
+            let Ok(Subscribed::Created(Some(task))) = block_on(movies.subscribe_person(tmdb(22)))
+            else {
+                unreachable!("subscribing started a task");
+            };
+            assert!(matches!(block_on(task), Err(Error::Store)), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_person_store_failure_stores_nothing() {
+        let store = FakeMovieStore {
+            fail_writes: true,
+            ..Default::default()
+        };
+        let rig = rig_with(Vec::new(), store, fixed);
+        let result = block_on(movies_on(&credits_metadata(), &rig).subscribe_person(tmdb(21)));
+        assert!(matches!(result, Err(Error::Store)));
+        assert!(rig.store.rows.lock().expect("lock").is_empty());
+        assert!(rig.store.people.lock().expect("lock").is_empty());
     }
 
     #[test]
