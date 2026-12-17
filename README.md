@@ -29,7 +29,7 @@ Example `entertainarr.toml`:
 listen = "0.0.0.0:8080"
 database = "/data/entertainarr.sqlite"
 web_dir = "web/dist"
-library = { tv = "/media/rclone/tv" }
+library = { tv = "/media/rclone/tv", movies = "/media/rclone/movies" }
 
 [admin]
 username = "admin"
@@ -68,12 +68,15 @@ Each key can be overridden by an environment variable, which takes precedence ov
 | `releases.fallback_resolution`  | `ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION`  | `720p`                       |
 | `releases.max_size_mib`         | `ENTERTAINARR_RELEASES_MAX_SIZE_MIB`         | `2048`                       |
 | `library.tv`                    | `ENTERTAINARR_LIBRARY_TV`                    | required                     |
+| `library.movies`                | `ENTERTAINARR_LIBRARY_MOVIES`                | required                     |
 | `schedule.search_interval_secs` | `ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS` | `21600`                      |
 | `schedule.search_spacing_secs`  | `ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS`  | `10`                         |
 
 `tmdb.access_token` is a TMDB API Read Access Token. The app refuses to start without it.
 
 `library.tv` is the folder that receives imported TV Episodes. It must be an absolute path, and the app refuses to start without it. See [Deploy](#deploy).
+
+`library.movies` is the folder that receives imported Movies. It must be an absolute path, and the app refuses to start without it. See [Deploy](#deploy).
 
 The `[prowlarr]` and `[torrent]` sections are both required, and the app refuses to start without them. The torrent username and password are optional, but set both or neither. The Prowlarr and torrent base URLs must be exact, because the app follows no redirects. Both URLs must be `http` or `https`.
 
@@ -129,16 +132,16 @@ To update: `docker compose pull && docker compose up -d`.
 
 ## Deploy
 
-Every five minutes, and once at boot, the app copies each completed download into `library.tv`. The folder is named `Show Name (Year)`, then `Season 01`, then `Show Name - S01E01 - Title.mkv`. The compose entry above shows both mounts: it mounts the whole rclone mount, and the example config sets `library.tv` to its `tv` folder. The `rslave` option lets the container see the mount again after rclone restarts.
+Every five minutes, and once at boot, the app copies each completed download into `library.tv` or `library.movies`. An Episode goes to `Show Name (Year)`, then `Season 01`, then `Show Name - S01E01 - Title.mkv`. A Movie goes to `library.movies` as `Movie Title (Year)/Movie Title (Year).mkv`. The compose entry above shows both mounts: it mounts the whole rclone mount, and the example config sets `library.tv` and `library.movies` to its `tv` and `movies` folders. The `rslave` option lets the container see the mount again after rclone restarts.
 
 - **Same downloads path in both containers.** The torrent client reports where it saved a download, and the app reads the file at that path. Mount the downloads folder at the same path in the client's container and in entertainarr, for example `/srv/downloads` in both. The app only reads it, so mount it read-only.
-- **`library.tv` is a folder inside the rclone mount.** Do not set it to the mount point. The app never creates this folder, so create it on the mount before the first start. When the mount is down the folder is missing and imports fail and retry. With the mount point as the root, a dropped mount would send imports to the Pi's local disk.
-- **Permissions.** The app runs as uid 1000. That user must be able to write in the TV folder and read the downloads.
-- **Existing Show folders.** An import looks for `Show Name (Year)`. A Show folder with another name is not reused, and the app creates a second folder next to it. Rename existing folders to that pattern first.
-- **Leftover files.** A process killed during a copy can leave a `.entertainarr-*` temporary file in a Season folder. It is safe to delete. The next import of that Episode still succeeds.
-- **Failures.** A failed import keeps the Episode Wanted, shows its error on the Episode, and is retried on the next pass.
+- **`library.tv` and `library.movies` are folders inside the rclone mount.** Do not set either to the mount point. The app never creates these folders, so create them on the mount before the first start. When the mount is down the folders are missing and imports fail and retry. With the mount point as the root, a dropped mount would send imports to the Pi's local disk.
+- **Permissions.** The app runs as uid 1000. That user must be able to write in the TV and Movie folders and read the downloads.
+- **Existing folders.** An import looks for `Show Name (Year)` or `Movie Title (Year)`. A folder with another name is not reused, and the app creates a second folder next to it. Rename existing folders to that pattern first.
+- **Leftover files.** A process killed during a copy can leave a `.entertainarr-*` temporary file in a Season or Movie folder. It is safe to delete. The next import of that Episode or Movie still succeeds.
+- **Failures.** A failed import shows its error on the Episode or in the Movie list, and is retried on the next pass. The Episode stays Wanted.
 
-Upgrading from a version without `library.tv`: the app does not start until you set it.
+Upgrading from a version without `library.tv` or `library.movies`: the app does not start until you set them.
 
 ## Behind a reverse proxy
 

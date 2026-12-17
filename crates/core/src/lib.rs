@@ -27,7 +27,7 @@ pub use downloads::{Download, Downloads, Pause};
 pub use imports::{DownloadedFile, EpisodeImports, Library, LibraryPath, main_video};
 pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, Movies,
-    search_wanted,
+    import_completed, search_wanted,
 };
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, MovieName, MovieQuery, Release,
@@ -43,7 +43,7 @@ pub use watched::{EpisodeView, WatchedStore, Watching};
 /// Sessions last 30 days from sign-in; expiry does not slide.
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// Seconds between passes of [`EpisodeImports::run`].
+/// Seconds between the import passes of [`import_completed`].
 pub const IMPORT_INTERVAL_SECS: u64 = 300;
 
 /// Seconds between Show metadata refreshes.

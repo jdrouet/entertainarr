@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::imports::{completed, import_download};
 use crate::{
-    AirDate, Download, Downloads, Error, Indexer, InfoHash, LastSearch, Library, LibraryPath,
-    Metadata, MovieName, MovieQuery, Pause, ReleaseRules, SearchOutcome, ShowStore, Subscribed,
-    TmdbId, TorrentClient,
+    AirDate, Download, Downloads, EpisodeImports, Error, Indexer, InfoHash, LastSearch, Library,
+    LibraryPath, Metadata, MovieName, MovieQuery, Pause, ReleaseRules, SearchOutcome, ShowStore,
+    Subscribed, TmdbId, TorrentClient,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -246,6 +246,24 @@ where
     let mut errors = Vec::new();
     errors.extend(downloads.search_wanted(pause).await.err());
     errors.extend(movie_downloads.search_wanted(pause).await.err());
+    errors
+}
+
+/// Runs the Episode import pass then the Movie import pass, the second even if the first failed,
+/// and returns the errors of both in that order.
+pub async fn import_completed<S, T, C, L>(
+    imports: &EpisodeImports<S, C, L>,
+    movie_imports: &MovieImports<T, C, L>,
+) -> Vec<Error>
+where
+    S: ShowStore,
+    T: MovieStore,
+    C: TorrentClient,
+    L: Library,
+{
+    let mut errors = Vec::new();
+    errors.extend(imports.run().await.err());
+    errors.extend(movie_imports.run().await.err());
     errors
 }
 
@@ -1865,6 +1883,39 @@ mod tests {
             .iter()
             .map(|(to, from)| (to.join("/"), from.display().to_string()))
             .collect()
+    }
+
+    fn import_both(rig: &ImportRig) -> Vec<Error> {
+        let failing = FakeStore {
+            fail: true,
+            ..FakeStore::default()
+        };
+        let imports = EpisodeImports::new(failing, FakeClient::default(), FakeLibrary::default());
+        let movie_imports =
+            MovieImports::new(rig.store.clone(), rig.client.clone(), rig.library.clone());
+        block_on(import_completed(&imports, &movie_imports))
+    }
+
+    #[test]
+    fn episode_import_failure_does_not_stop_the_movie_import() {
+        let rig = import_rig(&[stub(11)]);
+        claim(&rig, 11, 1);
+        complete(&rig, 1, 100, &[("a.mkv", 10)]);
+        let errors = import_both(&rig);
+        assert!(matches!(errors.as_slice(), [Error::Store]));
+        assert_eq!(in_library(&rig), [tmdb(11)]);
+    }
+
+    #[test]
+    fn import_errors_come_episode_first() {
+        let rig = import_rig(&[stub(11)]);
+        claim(&rig, 11, 1);
+        *rig.client.progress_down.lock().expect("lock") = true;
+        let errors = import_both(&rig);
+        assert!(matches!(
+            errors.as_slice(),
+            [Error::Store, Error::TorrentClient]
+        ));
     }
 
     fn error_of(rig: &ImportRig, id: u32) -> Option<String> {
