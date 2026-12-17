@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= spid= dpid= log= addr= base=
+n=0 pid= spid= dpid= tpid= xpid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
   [ -z "${spid:-}" ] || kill "$spid" 2>/dev/null || true
   [ -z "${dpid:-}" ] || kill "$dpid" 2>/dev/null || true
+  [ -z "${tpid:-}" ] || kill "$tpid" 2>/dev/null || true
+  [ -z "${xpid:-}" ] || kill "$xpid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -55,17 +57,22 @@ stop() {
   wait "$pid" || true
 }
 
+# Prints the address a stub reports on its stdout file, or fails if it exits or stays silent.
+listen_addr() {
+  local found=
+  for _ in $(seq 50); do
+    found=$(sed -n 's/^listening on //p' "$1")
+    [ -z "$found" ] || { echo "$found"; return 0; }
+    kill -0 "$2" 2>/dev/null || fail "$3 exited before listening"
+    sleep 0.1
+  done
+  fail "$3 did not report a listen address"
+}
+
 bin=target/debug/entertainarr
 python3 scripts/tmdb-stub.py 2>"$dir/stub.log" >"$dir/stub.out" &
 spid=$!
-stub=
-for _ in $(seq 50); do
-  stub=$(sed -n 's/^listening on //p' "$dir/stub.out")
-  [ -z "$stub" ] || break
-  kill -0 "$spid" 2>/dev/null || fail "TMDB stub exited before listening: $(cat "$dir/stub.log")"
-  sleep 0.1
-done
-[ -n "$stub" ] || fail "TMDB stub did not report a listen address"
+stub=$(listen_addr "$dir/stub.out" "$spid" "TMDB stub")
 # One download for the import section: its folder under the downloads root is what the stub lists.
 release="$dir/downloads/Stub.Show.S01E01.1080p.WEB"
 mkdir -p "$release/Sample" "$dir/library"
@@ -76,14 +83,7 @@ echo subtitles >"$release/Stub.Show.S01E01.1080p.WEB.srt"
 echo info >"$release/Stub.Show.S01E01.1080p.WEB.nfo"
 python3 scripts/download-stub.py --auth --downloads "$dir/downloads" 2>"$dir/download-stub.log" >"$dir/download-stub.out" &
 dpid=$!
-dstub=
-for _ in $(seq 50); do
-  dstub=$(sed -n 's/^listening on //p' "$dir/download-stub.out")
-  [ -z "$dstub" ] || break
-  kill -0 "$dpid" 2>/dev/null || fail "download stub exited before listening: $(cat "$dir/download-stub.log")"
-  sleep 0.1
-done
-[ -n "$dstub" ] || fail "download stub did not report a listen address"
+dstub=$(listen_addr "$dir/download-stub.out" "$dpid" "download stub")
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
 cat >"$dir/config.toml" <<EOF
 listen = "127.0.0.1:0"
@@ -401,6 +401,63 @@ write DELETE seasons/1/watched "$bob_cookie" "bob unmarks Season 1" 204
 expect_marks "bob after unmarking the season" "$bob_cookie" "$none"
 write PUT episodes/1/1/watched "$cookie" "Admin marks S1E1" 403
 stop
+
+# The refresh schedule runs on its own stubs and database. A first start waits a full day and an
+# overdue refresh runs at once, so the TMDB stub's request log shows when each pass happened.
+cp -r scripts/tmdb-fixtures "$dir/tmdb-schedule"
+python3 scripts/tmdb-stub.py "$dir/tmdb-schedule" 2>"$dir/tmdb-schedule.log" >"$dir/tmdb-schedule.out" &
+tpid=$!
+tstub=$(listen_addr "$dir/tmdb-schedule.out" "$tpid" "schedule TMDB stub")
+mkdir "$dir/schedule-downloads"
+python3 scripts/download-stub.py --auth --downloads "$dir/schedule-downloads" 2>"$dir/schedule-download.log" >"$dir/schedule-download.out" &
+xpid=$!
+xstub=$(listen_addr "$dir/schedule-download.out" "$xpid" "schedule download stub")
+sed -e "s|^database = .*|database = \"$dir/schedule.sqlite\"|" \
+  -e "s|^tmdb = .*|tmdb = { base_url = \"http://$tstub\", access_token = \"e2e-token\" }|" \
+  -e "s|^prowlarr = .*|prowlarr = { url = \"http://$xstub\", api_key = \"e2e-prowlarr-key\" }|" \
+  -e "s|^torrent = .*|torrent = { url = \"http://$xstub\", username = \"e2e\", password = \"e2e-torrent-pw\" }|" \
+  "$dir/config.toml" >"$dir/schedule.toml"
+config="$dir/schedule.toml"
+show_requests() { grep -cF '"GET /3/tv/7 HTTP' "$dir/tmdb-schedule.log" || true; }
+
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "schedule sign-in request"
+expect_status 204 "$s" "schedule sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the schedule run"
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "schedule subscribe request"
+expect_status 201 "$s" "schedule subscribe"
+wait_episodes "schedule subscribe"
+stop
+
+# A restart one day before the next refresh must not refresh at once.
+baseline=$(show_requests)
+start
+sleep 1
+[ "$(show_requests)" = "$baseline" ] || fail "a restart refreshed before the day was up"
+stop
+
+# Backdating the row makes the refresh overdue: the next start runs it once, then waits a day.
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-100000 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" refresh || fail "the first start did not record the refresh schedule"
+sed -i 's|"name":"Future","air_date":"2099-01-01"|"name":"Future","air_date":"2020-05-08"|' "$dir/tmdb-schedule/3_tv_7_season_1.json"
+sed -i 's|"episodes":\[|"episodes":[{"season_number":2,"episode_number":2,"name":"Second","air_date":"2021-05-08"},|' "$dir/tmdb-schedule/3_tv_7_season_2.json"
+baseline=$(show_requests)
+start
+future='"title":"Future","air_date":"2020-05-08"'
+second='"season":2,"number":2,"title":"Second"'
+seen=
+for _ in $(seq 50); do
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "overdue refresh: episodes request"
+  expect_status 200 "$s" "overdue refresh: episodes"
+  seen=$(cat "$dir/b")
+  if grep -qF "$future" <<<"$seen" && grep -qF "$second" <<<"$seen"; then break; fi
+  sleep 0.1
+done
+grep -qF "$future" <<<"$seen" && grep -qF "$second" <<<"$seen" || fail "the overdue refresh did not run: $seen"
+sleep 1
+[ "$(show_requests)" = "$((baseline + 1))" ] || fail "the overdue refresh did not run exactly once"
+stop
+config=
 
 # The boot pass imports a completed download. A Library root that is not a folder keeps the Episode
 # Wanted with the error; a real root gets the file. Both runs share one database. It runs last,

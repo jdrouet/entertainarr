@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 TOKEN = "e2e-token"
-FIXTURES = Path(__file__).resolve().parent / "tmdb-fixtures"
+FIXTURES = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent / "tmdb-fixtures")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
