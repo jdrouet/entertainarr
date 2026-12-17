@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session, user, Show, Watched and schedule ports.
+//! SQLite adapter for the core session, user, Show, Movie, Person, Watched and schedule ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -8,9 +8,9 @@ use std::path::Path;
 
 use entertainarr_core::{
     AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch,
-    Movie, MovieStore, MovieSummary, PasswordHash, ScheduleStore, SearchOutcome, SeasonNumber,
-    Session, SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username,
-    WatchedStore,
+    Movie, MovieStore, MovieSummary, PasswordHash, PersonStore, ScheduleStore, SearchOutcome,
+    SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId,
+    UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -471,7 +471,8 @@ impl MovieStore for Sqlite {
         let summary = &movie.summary;
         sqlx::query(
             "INSERT INTO movies (tmdb_id, title, release_date, poster_url, digital_release, \
-             physical_release) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(tmdb_id) DO NOTHING",
+             physical_release) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(tmdb_id) DO UPDATE SET direct = 1 WHERE direct = 0",
         )
         .bind(i64::from(summary.id.get()))
         .bind(&summary.title)
@@ -656,6 +657,62 @@ impl MovieStore for Sqlite {
         .await
         .map(|_| ())
         .map_err(store_err)
+    }
+}
+
+impl PersonStore for Sqlite {
+    async fn insert_person(
+        &self,
+        id: TmdbId,
+        name: &str,
+        profile_url: Option<&str>,
+        movies: &[Movie],
+    ) -> Result<bool, CoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        let created = sqlx::query(
+            "INSERT INTO people (tmdb_id, name, profile_url) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(tmdb_id) DO NOTHING",
+        )
+        .bind(i64::from(id.get()))
+        .bind(name)
+        .bind(profile_url)
+        .execute(&mut *tx)
+        .await
+        .map_err(store_err)?
+        .rows_affected()
+            == 1;
+        if !created {
+            return Ok(false);
+        }
+        for movie in movies {
+            let summary = &movie.summary;
+            sqlx::query(
+                "INSERT INTO movies (tmdb_id, title, release_date, poster_url, digital_release, \
+                 physical_release, direct) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \
+                 ON CONFLICT(tmdb_id) DO NOTHING",
+            )
+            .bind(i64::from(summary.id.get()))
+            .bind(&summary.title)
+            .bind(summary.release_date.map(|date| date.to_string()))
+            .bind(summary.poster_url.as_deref())
+            .bind(movie.digital_release.map(|date| date.to_string()))
+            .bind(movie.physical_release.map(|date| date.to_string()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+            sqlx::query("INSERT INTO person_movies (person_id, movie_id) VALUES (?1, ?2)")
+                .bind(i64::from(id.get()))
+                .bind(i64::from(summary.id.get()))
+                .execute(&mut *tx)
+                .await
+                .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)?;
+        Ok(true)
     }
 }
 
@@ -866,8 +923,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 10);
-        assert_eq!(succeeded, 10);
+        assert_eq!(applied, 11);
+        assert_eq!(succeeded, 11);
     }
 
     #[tokio::test]
@@ -2722,5 +2779,185 @@ mod tests {
                 (12, sent_movie(7, 'b', None)),
             ]
         );
+    }
+
+    async fn subscribe_person(store: &Sqlite, id: u32, movies: &[Movie]) -> bool {
+        store
+            .insert_person(
+                tmdb(id),
+                &format!("Person {id}"),
+                Some(&format!("https://p/{id}.jpg")),
+                movies,
+            )
+            .await
+            .expect("insert person")
+    }
+
+    async fn direct_flags(path: &Path) -> Vec<(i64, i64)> {
+        sqlx::query_as("SELECT tmdb_id, direct FROM movies ORDER BY tmdb_id")
+            .fetch_all(&mut raw(path).await)
+            .await
+            .expect("direct flags")
+    }
+
+    async fn person_movies(path: &Path) -> Vec<(i64, i64)> {
+        sqlx::query_as("SELECT person_id, movie_id FROM person_movies ORDER BY person_id, movie_id")
+            .fetch_all(&mut raw(path).await)
+            .await
+            .expect("person movies")
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_a_person_stores_each_credit_movie_once_not_direct() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        let credits = [
+            movie(12, "B", [None, None, None]),
+            movie(11, "A", [None, None, None]),
+        ];
+        assert!(subscribe_person(&store, 1, &credits).await);
+        assert_eq!(movie_ids(&store).await, [11, 12]);
+        assert_eq!(direct_flags(&path).await, [(11, 0), (12, 0)]);
+        assert_eq!(person_movies(&path).await, [(1, 11), (1, 12)]);
+        let people: Vec<(i64, String, Option<String>)> =
+            sqlx::query_as("SELECT tmdb_id, name, profile_url FROM people")
+                .fetch_all(&mut raw(&path).await)
+                .await
+                .expect("people");
+        assert_eq!(
+            people,
+            [(1, "Person 1".into(), Some("https://p/1.jpg".into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_movie_two_people_cover_is_stored_once() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        let [m11, m12, m13] = [11, 12, 13].map(|id| movie(id, "M", [None, None, None]));
+        assert!(subscribe_person(&store, 1, &[m11, m12.clone()]).await);
+        assert!(subscribe_person(&store, 2, &[m12, m13]).await);
+        assert_eq!(movie_ids(&store).await, [11, 12, 13]);
+        assert_eq!(
+            person_movies(&path).await,
+            [(1, 11), (1, 12), (2, 12), (2, 13)]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_a_stored_person_changes_nothing() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        assert!(subscribe_person(&store, 1, &[movie(11, "M", [None, None, None])]).await);
+        let renamed = store
+            .insert_person(
+                tmdb(1),
+                "Other",
+                Some("https://p/other.jpg"),
+                &[movie(14, "M", [None, None, None])],
+            )
+            .await
+            .expect("again");
+        assert!(!renamed);
+        assert_eq!(movie_ids(&store).await, [11]);
+        assert_eq!(person_movies(&path).await, [(1, 11)]);
+        let stored: (String, Option<String>) =
+            sqlx::query_as("SELECT name, profile_url FROM people WHERE tmdb_id = 1")
+                .fetch_one(&mut raw(&path).await)
+                .await
+                .expect("person");
+        assert_eq!(
+            stored,
+            ("Person 1".to_owned(), Some("https://p/1.jpg".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn person_coverage_keeps_a_stored_movies_data_and_state() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        let old = movie(11, "Old", [None, None, None]);
+        assert!(store.insert_movie(&old).await.expect("insert"));
+        assert!(claim_movie(&store, 11, 'a', 5).await);
+        let new = movie(11, "New", [None, None, None]);
+        assert!(subscribe_person(&store, 1, &[new]).await);
+        assert_eq!(store.list_movies().await.expect("list"), [old]);
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(11, sent_movie(5, 'a', None))]
+        );
+        assert_eq!(direct_flags(&path).await, [(11, 1)]);
+        assert_eq!(person_movies(&path).await, [(1, 11)]);
+    }
+
+    #[tokio::test]
+    async fn subscribing_directly_to_a_person_covered_movie_makes_it_direct() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        let covered = movie(11, "M", [None, None, None]);
+        assert!(subscribe_person(&store, 1, std::slice::from_ref(&covered)).await);
+        assert!(store.insert_movie(&covered).await.expect("direct"));
+        assert_eq!(direct_flags(&path).await, [(11, 1)]);
+        assert!(!store.insert_movie(&covered).await.expect("again"));
+        let uncovered = movie(12, "M", [None, None, None]);
+        assert!(store.insert_movie(&uncovered).await.expect("decoy"));
+        assert_eq!(direct_flags(&path).await, [(11, 1), (12, 1)]);
+        assert_eq!(person_movies(&path).await, [(1, 11)]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_person_insert_stores_nothing() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        raw_exec(
+            &path,
+            "CREATE TRIGGER fail_12 BEFORE INSERT ON person_movies WHEN NEW.movie_id = 12 \
+             BEGIN SELECT RAISE(ABORT, 'test'); END",
+        )
+        .await;
+        let credits = [
+            movie(11, "A", [None, None, None]),
+            movie(12, "B", [None, None, None]),
+        ];
+        let result = store
+            .insert_person(tmdb(1), "Person 1", None, &credits)
+            .await;
+        assert!(matches!(result, Err(CoreError::Store)));
+        for sql in [
+            "SELECT COUNT(*) FROM people",
+            "SELECT COUNT(*) FROM movies",
+            "SELECT COUNT(*) FROM person_movies",
+        ] {
+            assert_eq!(count(&path, sql).await, 0, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn people_migration_keeps_existing_movies_direct() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0011").await;
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO movies (tmdb_id, title, searched_at, torrent_hash) \
+                 VALUES (11, 'Old', 5, '{}'); \
+                 INSERT INTO movies (tmdb_id, title) VALUES (12, 'Other')",
+                "a".repeat(40)
+            ),
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+        assert_eq!(direct_flags(&path).await, [(11, 1), (12, 1)]);
+        assert_eq!(
+            store.list_movies().await.expect("list"),
+            [
+                movie(11, "Old", [None, None, None]),
+                movie(12, "Other", [None, None, None]),
+            ]
+        );
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(11, sent_movie(5, 'a', None))]
+        );
+        let again = store
+            .insert_movie(&movie(11, "Old", [None, None, None]))
+            .await
+            .expect("insert");
+        assert!(!again);
     }
 }
