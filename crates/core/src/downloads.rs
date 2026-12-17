@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Error;
 use crate::releases::{
-    AddError, EpisodeQuery, Indexer, InfoHash, ReleaseRules, ShowName, TorrentClient,
+    AddError, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, ShowName, TorrentClient,
 };
 use crate::shows::{
     AirDate, Episode, EpisodeNumber, EpisodeStatus, LastSearch, SearchOutcome, SeasonNumber,
@@ -309,38 +309,21 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         let Ok(releases) = self.indexer.search(&query).await else {
             return self.fail(id, season, number).await.map(|()| false);
         };
-        let Some(release) = self.rules.choose(name, season, number, &releases) else {
-            let search = LastSearch {
-                at: (self.now)(),
-                outcome: SearchOutcome::NotFound,
-                import_error: None,
-            };
-            return self
-                .store
-                .record_search(id, season, number, &search)
-                .await
-                .map(|()| true);
+        let release = self.rules.choose(name, season, number, &releases);
+        let key = EpisodeKey {
+            show: id,
+            season,
+            number,
         };
-        let Ok(torrent) = self.indexer.torrent(&release.link).await else {
-            return self.fail(id, season, number).await.map(|()| false);
-        };
-        let claimed = self
-            .store
-            .claim_download(id, season, number, &torrent.hash, (self.now)())
-            .await?;
-        if !claimed {
-            return Ok(true);
-        }
-        match self.client.add(&torrent).await {
-            Ok(()) => Ok(true),
-            Err(AddError::Rejected) => self
-                .store
-                .release_download(id, season, number, &torrent.hash, (self.now)())
-                .await
-                .map(|()| false),
-            // The torrent may be in the client, so the claim stays.
-            Err(AddError::Unknown) => Ok(false),
-        }
+        send_release(
+            &self.store,
+            &self.indexer,
+            &self.client,
+            self.now,
+            key,
+            release,
+        )
+        .await
     }
 
     async fn fail(
@@ -349,13 +332,117 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         season: SeasonNumber,
         number: EpisodeNumber,
     ) -> Result<(), Error> {
+        let key = EpisodeKey {
+            show: id,
+            season,
+            number,
+        };
+        record_failure(&self.store, self.now, key).await
+    }
+}
+
+/// How the store records a search and the claim for one downloadable item.
+pub(crate) trait DownloadKey<S>: Copy + Send + Sync {
+    fn record(
+        self,
+        store: &S,
+        search: &LastSearch,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    fn claim(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    fn release(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EpisodeKey {
+    pub(crate) show: TmdbId,
+    pub(crate) season: SeasonNumber,
+    pub(crate) number: EpisodeNumber,
+}
+
+impl<S: ShowStore> DownloadKey<S> for EpisodeKey {
+    fn record(
+        self,
+        store: &S,
+        search: &LastSearch,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        store.record_search(self.show, self.season, self.number, search)
+    }
+
+    fn claim(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        store.claim_download(self.show, self.season, self.number, hash, at)
+    }
+
+    fn release(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        store.release_download(self.show, self.season, self.number, hash, at)
+    }
+}
+
+/// Sends the chosen Release, or records `NotFound` for `None`. Returns whether the ports are
+/// still usable for the next item.
+pub(crate) async fn send_release<S, K: DownloadKey<S>>(
+    store: &S,
+    indexer: &impl Indexer,
+    client: &impl TorrentClient,
+    now: fn() -> i64,
+    key: K,
+    release: Option<&Release>,
+) -> Result<bool, Error> {
+    let Some(release) = release else {
         let search = LastSearch {
-            at: (self.now)(),
-            outcome: SearchOutcome::Failed,
+            at: now(),
+            outcome: SearchOutcome::NotFound,
             import_error: None,
         };
-        self.store.record_search(id, season, number, &search).await
+        return key.record(store, &search).await.map(|()| true);
+    };
+    let Ok(torrent) = indexer.torrent(&release.link).await else {
+        return record_failure(store, now, key).await.map(|()| false);
+    };
+    if !key.claim(store, &torrent.hash, now()).await? {
+        return Ok(true);
     }
+    match client.add(&torrent).await {
+        Ok(()) => Ok(true),
+        Err(AddError::Rejected) => key
+            .release(store, &torrent.hash, now())
+            .await
+            .map(|()| false),
+        // The torrent may be in the client, so the claim stays.
+        Err(AddError::Unknown) => Ok(false),
+    }
+}
+
+pub(crate) async fn record_failure<S, K: DownloadKey<S>>(
+    store: &S,
+    now: fn() -> i64,
+    key: K,
+) -> Result<(), Error> {
+    let search = LastSearch {
+        at: now(),
+        outcome: SearchOutcome::Failed,
+        import_error: None,
+    };
+    key.record(store, &search).await
 }
 
 #[cfg(test)]
