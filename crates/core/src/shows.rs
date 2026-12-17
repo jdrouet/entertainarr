@@ -425,6 +425,32 @@ impl<M: Metadata, S: ShowStore, I: Indexer, C: TorrentClient> Subscriptions<M, S
         self.store.list_shows().await
     }
 
+    /// Refreshes each subscribed Show's Episodes from the metadata source, keeping their state.
+    /// A Show the source fails on or no longer has is skipped; the others are still refreshed.
+    ///
+    /// # Errors
+    /// A store error at once, else the first metadata error after every Show was tried.
+    pub async fn refresh(&self) -> Result<(), Error> {
+        let mut failure = None;
+        for summary in self.store.list_shows().await? {
+            match self.metadata.show(summary.id).await {
+                Ok(Some(show)) => {
+                    let episodes: Vec<_> = show
+                        .episodes
+                        .into_iter()
+                        .filter(|e| e.season.get() != 0)
+                        .collect();
+                    self.store.update_episodes(summary.id, &episodes).await?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     /// Unsubscribes from a Show, deleting it and its Episodes. No file is deleted.
     ///
     /// # Errors
@@ -454,6 +480,8 @@ mod tests {
         shows: Arc<Mutex<Vec<Show>>>,
         queries: Arc<Mutex<Vec<String>>>,
         fail: bool,
+        fail_ids: Vec<u32>,
+        calls: Arc<Mutex<Vec<TmdbId>>>,
     }
 
     #[expect(
@@ -469,7 +497,8 @@ mod tests {
             Ok(self.results.clone())
         }
         async fn show(&self, id: TmdbId) -> Result<Option<Show>, Error> {
-            if self.fail {
+            self.calls.lock().expect("lock").push(id);
+            if self.fail || self.fail_ids.contains(&id.get()) {
                 return Err(Error::Metadata);
             }
             let shows = self.shows.lock().expect("lock");
@@ -935,5 +964,117 @@ mod tests {
                 "{in_library} {air_date:?}"
             );
         }
+    }
+
+    fn refresh_state_of(store: &FakeStore, id_: u32) -> Vec<(Episode, bool)> {
+        stored(store, id_).expect("stored").1
+    }
+
+    #[test]
+    fn refresh_adds_new_seasons_and_episodes_and_changes_air_dates() {
+        let (subs, metadata, store) = subs();
+        block_on(subs.subscribe(id(1396))).expect("subscribe");
+        {
+            let mut shows = metadata.shows.lock().expect("lock");
+            let episodes = &mut shows[0].episodes;
+            episodes.push(episode(3, 1, Some("2010-03-21")));
+            episodes.retain(|e| (e.season.get(), e.number.get()) != (1, 2));
+            episodes.push(episode(1, 2, Some("2008-02-03")));
+        }
+        block_on(subs.refresh()).expect("refresh");
+        let episodes = refresh_state_of(&store, 1396);
+        assert!(episodes.contains(&(episode(3, 1, Some("2010-03-21")), false)));
+        assert!(episodes.contains(&(episode(1, 2, Some("2008-02-03")), false)));
+        assert_eq!(episodes.len(), 4);
+    }
+
+    #[test]
+    fn refresh_keeps_library_and_search_state() {
+        let (subs, metadata, store) = subs();
+        block_on(subs.subscribe(id(1396))).expect("subscribe");
+        let (s1, e1, e2, s2) = (
+            SeasonNumber::new(1),
+            EpisodeNumber::new(1),
+            EpisodeNumber::new(2),
+            SeasonNumber::new(2),
+        );
+        block_on(store.claim_download(id(1396), s1, e1, &hash(1), NOW)).expect("claim");
+        block_on(store.mark_imported(id(1396), s1, e1, &hash(1))).expect("import");
+        block_on(store.claim_download(id(1396), s1, e2, &hash(2), NOW)).expect("claim");
+        let not_found = LastSearch {
+            at: NOW,
+            outcome: SearchOutcome::NotFound,
+            import_error: None,
+        };
+        block_on(store.record_search(id(1396), s2, e1, &not_found)).expect("record");
+        let searches_before = store.searches.lock().expect("lock").clone();
+        metadata.shows.lock().expect("lock")[0]
+            .episodes
+            .push(episode(3, 1, None));
+
+        block_on(subs.refresh()).expect("refresh");
+
+        let episodes = refresh_state_of(&store, 1396);
+        let in_library: Vec<_> = episodes.iter().map(|(_, lib)| *lib).collect();
+        assert_eq!(in_library, [true, false, false, false]);
+        assert_eq!(*store.searches.lock().expect("lock"), searches_before);
+    }
+
+    #[test]
+    fn refresh_skips_specials() {
+        let (subs, metadata, store) = subs();
+        block_on(subs.subscribe(id(1396))).expect("subscribe");
+        {
+            let mut shows = metadata.shows.lock().expect("lock");
+            shows[0].episodes.push(episode(0, 2, Some("2010-01-01")));
+            shows[0].episodes.push(episode(3, 1, None));
+        }
+        block_on(subs.refresh()).expect("refresh");
+        let episodes = refresh_state_of(&store, 1396);
+        assert!(episodes.iter().any(|(e, _)| e.season.get() == 3));
+        assert!(episodes.iter().all(|(e, _)| e.season.get() != 0));
+    }
+
+    #[test]
+    fn refresh_continues_past_a_show_tmdb_fails_on_and_reports_it() {
+        let (mut subs, metadata, store) = subs();
+        block_on(subs.subscribe(id(1396))).expect("bb");
+        block_on(subs.subscribe(id(1399))).expect("got");
+        metadata.calls.lock().expect("lock").clear();
+        subs.metadata.fail_ids = vec![1396];
+        metadata.shows.lock().expect("lock")[1]
+            .episodes
+            .push(episode(2, 1, None));
+        let result = block_on(subs.refresh());
+        assert!(matches!(result, Err(Error::Metadata)));
+        assert_eq!(*metadata.calls.lock().expect("lock"), [id(1396), id(1399)]);
+        assert_eq!(refresh_state_of(&store, 1399).len(), 2);
+    }
+
+    #[test]
+    fn refresh_leaves_shows_tmdb_no_longer_has() {
+        let (mut subs, metadata, store) = subs();
+        block_on(subs.subscribe(id(1396))).expect("bb");
+        block_on(subs.subscribe(id(1399))).expect("got");
+        let before = stored(&store, 1396);
+        {
+            let mut shows = metadata.shows.lock().expect("lock");
+            shows.remove(0);
+            shows[0].episodes.push(episode(2, 1, None));
+        }
+        block_on(subs.refresh()).expect("refresh");
+        assert_eq!(stored(&store, 1396), before);
+        assert_eq!(refresh_state_of(&store, 1399).len(), 2);
+        metadata.shows.lock().expect("lock").clear();
+        subs.store.fail_updates = true;
+        block_on(subs.refresh()).expect("no update for a Show TMDB lacks");
+    }
+
+    #[test]
+    fn refresh_store_failure_reaches_the_caller() {
+        let (mut subs, _, _) = subs();
+        block_on(subs.subscribe(id(1396))).expect("subscribe");
+        subs.store.fail_updates = true;
+        assert!(matches!(block_on(subs.refresh()), Err(Error::Store)));
     }
 }

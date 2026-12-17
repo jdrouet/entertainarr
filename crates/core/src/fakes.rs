@@ -32,12 +32,17 @@ pub(crate) fn hash(n: u32) -> InfoHash {
 
 /// Seed Shows with `insert_show` and claims with `claim_download`, never into `searches` directly.
 #[derive(Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent failure switches of a fake"
+)]
 pub(crate) struct FakeStore {
     pub(crate) rows: Rows,
     pub(crate) searches: Searches,
     pub(crate) log: Log,
     pub(crate) fail: bool,
     pub(crate) fail_records: bool,
+    pub(crate) fail_updates: bool,
     pub(crate) lose_claims: bool,
     /// Listed by `list_shows` but with no stored Episodes.
     pub(crate) ghosts: Vec<ShowSummary>,
@@ -74,7 +79,7 @@ impl ShowStore for FakeStore {
         Ok(true)
     }
     async fn update_episodes(&self, id: TmdbId, episodes: &[Episode]) -> Result<bool, Error> {
-        if self.fail {
+        if self.fail || self.fail_updates {
             return Err(Error::Store);
         }
         let mut rows = self.rows.lock().expect("lock");
