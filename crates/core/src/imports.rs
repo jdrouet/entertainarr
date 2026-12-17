@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::movies::Movie;
 use crate::releases::{InfoHash, TorrentClient};
 use crate::shows::{Episode, SearchOutcome, ShowStore, ShowSummary};
 
@@ -45,6 +46,19 @@ impl LibraryPath {
             format!("Season {:02}", episode.season.get()),
             file,
         ])
+    }
+
+    #[must_use]
+    pub fn movie(movie: &Movie) -> Self {
+        let mut title = sanitise(&movie.summary.title);
+        if title.is_empty() {
+            title = format!("TMDB {}", movie.summary.id.get());
+        }
+        let name = match movie.year() {
+            Some(year) => format!("{title} ({year})"),
+            None => title,
+        };
+        Self(vec![name.clone(), name])
     }
 
     #[must_use]
@@ -294,6 +308,7 @@ mod tests {
     use super::*;
     use crate::block_on;
     use crate::fakes::{FakeClient, FakeLibrary, FakeStore, hash};
+    use crate::movies::MovieSummary;
     use crate::shows::{AirDate, EpisodeNumber, LastSearch, SeasonNumber, Show, TmdbId};
 
     fn show(title: &str, first_air_date: Option<&str>) -> ShowSummary {
@@ -317,6 +332,24 @@ mod tests {
 
     fn path_of(show: &ShowSummary, episode: &Episode) -> String {
         LibraryPath::episode(show, episode)
+            .components()
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn movie_path(title: &str, release: Option<&str>, dates: [Option<&str>; 2]) -> String {
+        let [digital, physical] = dates.map(|d| d.and_then(AirDate::parse));
+        let movie = Movie {
+            summary: MovieSummary {
+                id: TmdbId::new(11).expect("non-zero"),
+                title: title.to_owned(),
+                release_date: release.and_then(AirDate::parse),
+                poster_url: None,
+            },
+            digital_release: digital,
+            physical_release: physical,
+        };
+        LibraryPath::movie(&movie)
             .components()
             .collect::<Vec<_>>()
             .join("/")
@@ -391,6 +424,28 @@ mod tests {
             let path = path_of(&show(raw, None), &episode(1, 1, "Pilot"));
             assert_eq!(path, "TMDB 7/Season 01/TMDB 7 - S01E01 - Pilot", "{raw}");
         }
+    }
+
+    #[test]
+    fn movie_path_follows_radarr_default() {
+        let path = movie_path("Dune: Part Two", Some("2024-02-27"), [None, None]);
+        assert_eq!(path, "Dune - Part Two (2024)/Dune - Part Two (2024)");
+    }
+
+    #[test]
+    fn movie_without_tmdb_year_takes_the_earlier_release_year() {
+        let dates = [Some("2021-06-01"), Some("2020-12-01")];
+        assert_eq!(movie_path("X", None, dates), "X (2020)/X (2020)");
+    }
+
+    #[test]
+    fn movie_without_any_year_has_no_year() {
+        assert_eq!(movie_path("X", None, [None, None]), "X/X");
+    }
+
+    #[test]
+    fn movie_title_that_sanitises_to_nothing_falls_back_to_its_tmdb_id() {
+        assert_eq!(movie_path("...", None, [None, None]), "TMDB 11/TMDB 11");
     }
 
     #[test]
