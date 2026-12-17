@@ -124,10 +124,7 @@ impl<S: ShowStore, C: TorrentClient, L: Library> EpisodeImports<S, C, L> {
         let hashes: Vec<_> = candidates.iter().map(|c| c.hash.clone()).collect();
         let progress = self.client.progress(&hashes).await?;
         for candidate in &candidates {
-            let complete = progress
-                .iter()
-                .any(|(hash, percent)| *hash == candidate.hash && *percent == 100);
-            if !complete {
+            if !completed(&progress, &candidate.hash) {
                 continue;
             }
             let (id, season, number) = (
@@ -135,18 +132,15 @@ impl<S: ShowStore, C: TorrentClient, L: Library> EpisodeImports<S, C, L> {
                 candidate.episode.season,
                 candidate.episode.number,
             );
-            match self.import(candidate).await {
+            let destination = LibraryPath::episode(&candidate.show, &candidate.episode);
+            match import_download(&self.client, &self.library, &candidate.hash, &destination).await
+            {
                 Ok(()) => {
                     self.store
                         .mark_imported(id, season, number, &candidate.hash)
                         .await?;
                 }
-                Err(error) => {
-                    let stored: String = error
-                        .to_string()
-                        .chars()
-                        .take(IMPORT_ERROR_MAX_CHARS)
-                        .collect();
+                Err(stored) => {
                     self.store
                         .record_import_failure(id, season, number, &candidate.hash, &stored)
                         .await?;
@@ -185,24 +179,41 @@ impl<S: ShowStore, C: TorrentClient, L: Library> EpisodeImports<S, C, L> {
         }
         Ok(candidates)
     }
+}
 
-    async fn import(&self, candidate: &Candidate) -> Result<(), ImportError> {
-        let files = self
-            .client
-            .files(&candidate.hash)
-            .await
-            .map_err(|_| ImportError::Files)?;
+/// Whether the client reports `hash` at 100 %.
+pub(crate) fn completed(progress: &[(InfoHash, u8)], hash: &InfoHash) -> bool {
+    progress
+        .iter()
+        .any(|(known, percent)| known == hash && *percent == 100)
+}
+
+/// Copies the main video of the download `hash` to `destination` plus its extension. On failure,
+/// returns the text the store keeps, capped at `IMPORT_ERROR_MAX_CHARS` characters.
+pub(crate) async fn import_download(
+    client: &impl TorrentClient,
+    library: &impl Library,
+    hash: &InfoHash,
+    destination: &LibraryPath,
+) -> Result<(), String> {
+    let copy = async {
+        let files = client.files(hash).await.map_err(|_| ImportError::Files)?;
         let (file, ext) = main_video(&files).ok_or(ImportError::NoVideo)?;
-        let destination =
-            LibraryPath::episode(&candidate.show, &candidate.episode).with_extension(ext);
-        self.library
-            .copy(&file.path, &destination)
+        library
+            .copy(&file.path, &destination.with_extension(ext))
             .await
             .map_err(|error| match error {
                 Error::Library(message) => ImportError::Copy(message),
                 other => ImportError::Copy(other.to_string()),
             })
-    }
+    };
+    copy.await.map_err(|error| {
+        error
+            .to_string()
+            .chars()
+            .take(IMPORT_ERROR_MAX_CHARS)
+            .collect()
+    })
 }
 
 const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "avi", "m4v", "mov", "ts", "wmv"];
