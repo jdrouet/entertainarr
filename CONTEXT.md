@@ -53,6 +53,10 @@ _Avoid_: collection, media folder
 An Episode, Movie or Album covered by a Subscription and missing from the Library.
 _Avoid_: missing, needed
 
+**Released**:
+A Movie whose digital or physical release date has passed.
+_Avoid_: out, available
+
 **Release**:
 A downloadable torrent offered by an indexer for a Wanted item.
 _Avoid_: torrent, result
