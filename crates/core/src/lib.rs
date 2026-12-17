@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 pub use downloads::{Download, Downloads, Pause};
 pub use imports::{DownloadedFile, EpisodeImports, Library, LibraryPath, main_video};
-pub use movies::{Movie, MovieSummary};
+pub use movies::{Movie, MovieStore, MovieSummary};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, Release, ReleaseRules, Resolution,
     ShowName, Torrent, TorrentClient, TorrentSource,

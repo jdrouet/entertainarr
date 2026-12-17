@@ -1,6 +1,6 @@
 //! Movies and the digital and physical release dates that decide when they are out.
 
-use crate::{AirDate, TmdbId};
+use crate::{AirDate, Error, TmdbId};
 
 /// What a search lists and a subscription shows for a Movie.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,25 @@ impl Movie {
             })
             .map(AirDate::year)
     }
+}
+
+/// Persistence port for Movie Subscriptions: a stored Movie is a Subscription.
+pub trait MovieStore: Send + Sync + 'static {
+    /// `false`, nothing changed, if the id is stored. Atomic: of concurrent calls for one id, one returns `true`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn insert_movie(&self, movie: &Movie) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Sets title, dates and poster of a stored Movie; `false`, nothing changed, if not stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn update_movie(&self, movie: &Movie) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Ordered by title, then id. An unreadable stored date is a store error.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    fn list_movies(&self) -> impl Future<Output = Result<Vec<Movie>, Error>> + Send;
 }
 
 #[cfg(test)]

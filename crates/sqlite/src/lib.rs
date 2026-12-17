@@ -8,8 +8,9 @@ use std::path::Path;
 
 use entertainarr_core::{
     AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch,
-    PasswordHash, ScheduleStore, SearchOutcome, SeasonNumber, Session, SessionStore, Show,
-    ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username, WatchedStore,
+    Movie, MovieStore, MovieSummary, PasswordHash, ScheduleStore, SearchOutcome, SeasonNumber,
+    Session, SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username,
+    WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -455,6 +456,68 @@ impl ShowStore for Sqlite {
     }
 }
 
+impl MovieStore for Sqlite {
+    async fn insert_movie(&self, movie: &Movie) -> Result<bool, CoreError> {
+        let summary = &movie.summary;
+        sqlx::query(
+            "INSERT INTO movies (tmdb_id, title, release_date, poster_url, digital_release, \
+             physical_release) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(tmdb_id) DO NOTHING",
+        )
+        .bind(i64::from(summary.id.get()))
+        .bind(&summary.title)
+        .bind(summary.release_date.map(|date| date.to_string()))
+        .bind(summary.poster_url.as_deref())
+        .bind(movie.digital_release.map(|date| date.to_string()))
+        .bind(movie.physical_release.map(|date| date.to_string()))
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(store_err)
+    }
+
+    async fn update_movie(&self, movie: &Movie) -> Result<bool, CoreError> {
+        let summary = &movie.summary;
+        sqlx::query(
+            "UPDATE movies SET title = ?2, release_date = ?3, poster_url = ?4, \
+             digital_release = ?5, physical_release = ?6 WHERE tmdb_id = ?1",
+        )
+        .bind(i64::from(summary.id.get()))
+        .bind(&summary.title)
+        .bind(summary.release_date.map(|date| date.to_string()))
+        .bind(summary.poster_url.as_deref())
+        .bind(movie.digital_release.map(|date| date.to_string()))
+        .bind(movie.physical_release.map(|date| date.to_string()))
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(store_err)
+    }
+
+    async fn list_movies(&self) -> Result<Vec<Movie>, CoreError> {
+        let rows: Vec<MovieRow> = sqlx::query_as(
+            "SELECT tmdb_id, title, release_date, poster_url, digital_release, physical_release \
+             FROM movies ORDER BY title, tmdb_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(id, title, release, poster_url, digital, physical)| {
+                Ok(Movie {
+                    summary: MovieSummary {
+                        id: TmdbId::new(narrow(id)?).ok_or(CoreError::Store)?,
+                        title,
+                        release_date: air_date(release)?,
+                        poster_url,
+                    },
+                    digital_release: air_date(digital)?,
+                    physical_release: air_date(physical)?,
+                })
+            })
+            .collect()
+    }
+}
+
 impl WatchedStore for Sqlite {
     async fn watched(
         &self,
@@ -553,6 +616,16 @@ impl ScheduleStore for Sqlite {
 /// `shows` columns: id, title, first air date, poster, origin country.
 type ShowRow = (i64, String, Option<String>, Option<String>, Option<String>);
 
+/// `movies` columns: id, title, release date, poster, digital release, physical release.
+type MovieRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// `episodes` columns: season, number, searched at, search failed, hash, import error.
 type SearchRow = (i64, i64, i64, i64, Option<String>, Option<String>);
 
@@ -641,8 +714,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 7);
-        assert_eq!(succeeded, 7);
+        assert_eq!(applied, 8);
+        assert_eq!(succeeded, 8);
     }
 
     #[tokio::test]
@@ -1888,5 +1961,178 @@ mod tests {
         for job in [Job::Refresh, Job::Search] {
             assert_eq!(store.last_run(job).await.expect("read"), None);
         }
+    }
+
+    fn date(text: &str) -> AirDate {
+        AirDate::parse(text).expect("date")
+    }
+
+    fn movie(id: u32, title: &str, dates: [Option<&str>; 3]) -> Movie {
+        let [release, digital, physical] = dates.map(|d| d.map(date));
+        Movie {
+            summary: MovieSummary {
+                id: tmdb(id),
+                title: title.into(),
+                release_date: release,
+                poster_url: release.map(|_| format!("https://image/{id}.jpg")),
+            },
+            digital_release: digital,
+            physical_release: physical,
+        }
+    }
+
+    async fn movie_ids(store: &Sqlite) -> Vec<u32> {
+        store
+            .list_movies()
+            .await
+            .expect("list")
+            .iter()
+            .map(|m| m.summary.id.get())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn movies_migration_keeps_existing_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = dir.path().join("before");
+        std::fs::create_dir(&before).expect("mkdir");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in std::fs::read_dir(source).expect("read migrations") {
+            let entry = entry.expect("entry");
+            if entry.file_name().to_string_lossy().as_ref() < "0008" {
+                std::fs::copy(entry.path(), before.join(entry.file_name())).expect("copy");
+            }
+        }
+        let path = dir.path().join("db.sqlite");
+        let mut conn = raw(&path).await;
+        sqlx::migrate::Migrator::new(before.as_path())
+            .await
+            .expect("migrator")
+            .run(&mut conn)
+            .await
+            .expect("migrate to 7");
+        drop(conn);
+        raw_exec(
+            &path,
+            "INSERT INTO shows (tmdb_id, title, first_air_date) VALUES (1, 'Old', '2020-01-02'); \
+             INSERT INTO episodes (show_id, season, number, title, air_date) \
+             VALUES (1, 1, 1, 'Pilot', '2020-01-02')",
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+        let shows = store.list_shows().await.expect("shows");
+        let titles: Vec<_> = shows.iter().map(|show| show.title.as_str()).collect();
+        assert_eq!(titles, ["Old"]);
+        assert_eq!(
+            episodes_of(&store, 1).await,
+            Some(vec![(episode(1, 1, "Pilot", Some("2020-01-02")), false)])
+        );
+        let movies = [
+            movie(
+                3,
+                "Full",
+                [Some("2021-03-01"), Some("2021-06-01"), Some("2021-07-01")],
+            ),
+            movie(2, "Bare", [None, None, None]),
+        ];
+        for movie in &movies {
+            assert!(store.insert_movie(movie).await.expect("insert"));
+        }
+        drop(store);
+        let store = Sqlite::open(&path).await.expect("reopen");
+        let [full, bare] = movies;
+        assert_eq!(store.list_movies().await.expect("list"), [bare, full]);
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_a_movie_twice_creates_no_duplicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let first = movie(1, "First", [Some("2021-03-01"), None, None]);
+        let second = movie(1, "Second", [None, Some("2022-01-01"), None]);
+        assert!(store.insert_movie(&first).await.expect("first"));
+        assert!(!store.insert_movie(&second).await.expect("second"));
+        assert_eq!(store.list_movies().await.expect("list"), [first]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_movie_subscribes_store_it_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = Sqlite::open(&path).await.expect("open");
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    let movie = movie(1, "Movie", [None, None, None]);
+                    barrier.wait().await;
+                    store.insert_movie(&movie).await
+                })
+            })
+            .collect();
+        let mut created = Vec::new();
+        for task in tasks {
+            created.push(task.await.expect("join").expect("insert"));
+        }
+        assert_eq!(created.iter().filter(|created| **created).count(), 1);
+        assert_eq!(created.iter().filter(|created| !**created).count(), 7);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM movies").await, 1);
+    }
+
+    #[tokio::test]
+    async fn movies_listed_by_title_then_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        for (id, title) in [(3, "Alpha"), (2, "Alpha"), (1, "Zulu")] {
+            let movie = movie(id, title, [None, None, None]);
+            assert!(store.insert_movie(&movie).await.expect("insert"));
+        }
+        assert_eq!(movie_ids(&store).await, [2, 3, 1]);
+    }
+
+    #[tokio::test]
+    async fn movie_update_changes_only_that_movie() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = Sqlite::open(&path).await.expect("open");
+        let a = movie(1, "A", [Some("2021-03-01"), None, Some("2021-07-01")]);
+        let b = movie(2, "B", [None, Some("2022-01-01"), None]);
+        for movie in [&a, &b] {
+            assert!(store.insert_movie(movie).await.expect("insert"));
+        }
+        let a2 = movie(1, "A2", [Some("2021-03-02"), Some("2021-09-01"), None]);
+        assert!(store.update_movie(&a2).await.expect("update"));
+        assert_eq!(store.list_movies().await.expect("list"), [a2, b.clone()]);
+        let unknown = movie(9, "Nobody", [None, None, None]);
+        assert!(!store.update_movie(&unknown).await.expect("unknown"));
+        assert_eq!(movie_ids(&store).await, [1, 2]);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM movies").await, 2);
+    }
+
+    #[tokio::test]
+    async fn unreadable_movie_date_is_a_store_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = Sqlite::open(&path).await.expect("open");
+        for id in [1, 2] {
+            let movie = movie(id, "M", [None, None, None]);
+            store.insert_movie(&movie).await.expect("insert");
+        }
+        raw_exec(
+            &path,
+            "UPDATE movies SET digital_release = 'soon' WHERE tmdb_id = 1",
+        )
+        .await;
+        assert!(matches!(store.list_movies().await, Err(CoreError::Store)));
+        raw_exec(
+            &path,
+            "UPDATE movies SET digital_release = NULL WHERE tmdb_id = 1; \
+             UPDATE movies SET physical_release = 'soon' WHERE tmdb_id = 2",
+        )
+        .await;
+        assert!(matches!(store.list_movies().await, Err(CoreError::Store)));
     }
 }
