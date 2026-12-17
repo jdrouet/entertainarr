@@ -91,6 +91,9 @@ pub enum Error {
     /// The metadata source has no Movie with this id.
     #[error("unknown Movie")]
     UnknownMovie,
+    /// The metadata source has no Person with this id.
+    #[error("unknown Person")]
+    UnknownPerson,
     /// The metadata source failed.
     #[error("metadata source failed")]
     Metadata,

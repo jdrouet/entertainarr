@@ -45,11 +45,12 @@ pub enum Download {
     },
 }
 
-/// What the periodic search awaits after each Episode search, to space out indexer requests.
+/// What a search pass awaits after each search, to space out indexer requests.
 pub trait Pause: Send + Sync + 'static {
     fn pause(&self) -> impl Future<Output = ()> + Send;
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct NoPause;
 
 impl Pause for NoPause {
