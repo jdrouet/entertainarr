@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
     Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, MovieDownloads,
-    MovieImports, Movies, Pause, REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions,
-    Watching, hash_password, import_completed, search_wanted,
+    MovieImports, MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS, Schedule, ScheduleStore,
+    Subscriptions, Watching, hash_password, import_completed, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::DiskLibrary;
@@ -231,6 +231,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&movie_downloads),
         Spacing(config.search_spacing),
     ));
+    let movie_watching = Arc::new(MovieWatching::new(
+        store.clone(),
+        store.clone(),
+        Arc::clone(&movie_downloads),
+        now,
+    ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     spawn_schedules(
         schedule,
@@ -250,7 +256,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             auth,
             subscriptions,
             movies,
-            movie_downloads,
+            movie_watching,
             downloads,
             watching,
             &config.web_dir,

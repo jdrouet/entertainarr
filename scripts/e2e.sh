@@ -425,7 +425,7 @@ expect_status 201 "$s" "subscribe to a Movie without a primary date"
 s=$(req POST /api/movie-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"tmdb_id":99}') || fail "unknown movie subscribe request"
 expect_status 404 "$s" "subscribe to an unknown Movie"
 [ "$(cat "$dir/b")" = '{"error":"unknown Movie"}' ] || fail "unknown Movie: unexpected body: $(cat "$dir/b")"
-movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true,\"in_library\":false,\"download\":{\"state\":\"not_found\",\"searched_at\":0}},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false,\"in_library\":false,\"download\":null}]"
+movies="[{\"tmdb_id\":11,\"title\":\"Stub Movie\",\"year\":2021,$poster,\"released\":true,\"in_library\":false,\"download\":{\"state\":\"not_found\",\"searched_at\":0},\"watched\":false},{\"tmdb_id\":12,\"title\":\"Stub Sequel\",\"year\":2098,\"poster_url\":null,\"released\":false,\"in_library\":false,\"download\":null,\"watched\":false}]"
 # Subscribing to released Movie 11 starts its search, which the stub has nothing for; searched_at is a live time.
 seen=
 for _ in $(seq 50); do
@@ -436,12 +436,35 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [ "$seen" = "$movies" ] || fail "movie list: unexpected body: $seen"
+# Movie marks are per User and Movie 11 is released while Movie 12 is not. The list is checked on the
+# tmdb_id and watched fields only: the download state may still change.
+movie_marks() {
+  local seen
+  s=$(req GET /api/movie-subscriptions -H "cookie: $2") || fail "$1: movie list request"
+  expect_status 200 "$s" "$1: movie list"
+  seen=$(paste -d: <(grep -o '"tmdb_id":[0-9]*,' "$dir/b" | sed 's/[^0-9]//g') <(grep -o '"watched":[a-z]*' "$dir/b" | sed 's/"watched"://') | tr '\n' ' ') || fail "$1: no marks in the body"
+  [ "${seen% }" = "$3" ] || fail "$1: unexpected marks: $seen"
+}
+movie_write() {
+  s=$(req "$1" "/api/movie-subscriptions/$2/watched" -H "cookie: $3" -H "$json") || fail "$4 request"
+  expect_status "$5" "$s" "$4"
+}
+movie_write PUT 11 "$bob_cookie" "bob marks Movie 11" 204
+[ ! -s "$dir/b" ] || fail "bob marks Movie 11: unexpected body: $(cat "$dir/b")"
+movie_marks "bob after marking" "$bob_cookie" "11:true 12:false"
+movie_marks "carol after bob marks" "$carol_cookie" "11:false 12:false"
+movie_write PUT 12 "$bob_cookie" "bob marks an unreleased Movie" 409
+movie_write PUT 99 "$bob_cookie" "bob marks an unknown Movie" 404
+movie_write PUT 11 "$cookie" "Admin marks Movie 11" 403
 stop
 start
 s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list after restart request"
 expect_status 200 "$s" "movie list after restart"
 seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "movie list after restart: sed failed"
 [ "$seen" = "$movies" ] || fail "movie list after restart: unexpected body: $seen"
+movie_marks "bob after restart" "$bob_cookie" "11:true 12:false"
+movie_write DELETE 11 "$bob_cookie" "bob unmarks Movie 11" 204
+movie_marks "bob after unmarking" "$bob_cookie" "11:false 12:false"
 stop
 
 # A Movie covered by two People and a direct Subscription downloads once.
@@ -527,7 +550,7 @@ person_requests() { grep -cF '"GET /3/person/22?' "$dir/tmdb-schedule.log" || tr
 expect_movie_13() {
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$1: movie list request"
   expect_status 200 "$s" "$1: movie list"
-  grep -qF "\"tmdb_id\":13,\"title\":\"Stub Pending\",\"year\":null,\"poster_url\":null,\"released\":$2,\"in_library\":false,\"download\":null}" "$dir/b" || fail "$1: Movie 13 is not released:$2: $(cat "$dir/b")"
+  grep -qF "\"tmdb_id\":13,\"title\":\"Stub Pending\",\"year\":null,\"poster_url\":null,\"released\":$2,\"in_library\":false,\"download\":null,\"watched\":false}" "$dir/b" || fail "$1: Movie 13 is not released:$2: $(cat "$dir/b")"
 }
 
 start
@@ -594,7 +617,7 @@ released=
 for _ in $(seq 50); do
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "movie refresh: list request"
   expect_status 200 "$s" "movie refresh: list"
-  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"in_library":false,"download":null}' "$dir/b"; then released=1; break; fi
+  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"in_library":false,"download":null,"watched":false}' "$dir/b"; then released=1; break; fi
   sleep 0.1
 done
 [ -n "$released" ] || fail "movie refresh did not run: $(cat "$dir/b")"
@@ -603,7 +626,7 @@ covered=
 for _ in $(seq 50); do
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "person refresh: list request"
   expect_status 200 "$s" "person refresh: list"
-  if grep -qF '"tmdb_id":12,"title":"Stub Sequel","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}' "$dir/b"; then covered=1; break; fi
+  if grep -qF '"tmdb_id":12,"title":"Stub Sequel","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null,"watched":false}' "$dir/b"; then covered=1; break; fi
   sleep 0.1
 done
 [ -n "$covered" ] || fail "the refresh did not add the Person's new Credit: $(cat "$dir/b")"
@@ -658,7 +681,7 @@ downloading=
 for _ in $(seq 50); do
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "overdue search: movie list request"
   expect_status 200 "$s" "overdue search: movie list"
-  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"in_library":false,"download":{"state":"downloading","progress":42}}' "$dir/b"; then downloading=1; break; fi
+  if grep -qF '"tmdb_id":13,"title":"Stub Pending","year":2020,"poster_url":null,"released":true,"in_library":false,"download":{"state":"downloading","progress":42},"watched":false}' "$dir/b"; then downloading=1; break; fi
   sleep 0.1
 done
 [ -n "$downloading" ] || fail "the overdue search did not send Movie 13: $(cat "$dir/b")"
@@ -769,7 +792,7 @@ s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct
 expect_status 204 "$s" "movie import sign-in"
 cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
 [ -n "$cookie" ] || fail "no session cookie for the Movie import run"
-wait_movie_13 "failing Movie import" "$movie_head"'"in_library":false,"download":{"state":"import_failed","error":"could not copy into the Library: the Library folder is missing"}}'
+wait_movie_13 "failing Movie import" "$movie_head"'"in_library":false,"download":{"state":"import_failed","error":"could not copy into the Library: the Library folder is missing"},"watched":false}'
 [ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "failing Movie import left a temporary file"
 stop
 
@@ -785,7 +808,7 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [ -e "$movie_folder/Stub Pending (2020).mkv" ] || fail "Movie import: the Movie was not copied into the Library"
-wait_movie_13 "Movie import" "$movie_head"'"in_library":true,"download":null}'
+wait_movie_13 "Movie import" "$movie_head"'"in_library":true,"download":null,"watched":false}'
 cmp "$movie_release/Stub.Pending.2020.1080p.WEB.mkv" "$movie_folder/Stub Pending (2020).mkv" || fail "Movie import: the copy differs from the source"
 [ "$(ls -A "$movie_folder" | wc -l)" = 1 ] || fail "Movie import: the Movie folder holds more than the Movie: $(ls -A "$movie_folder")"
 [ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "Movie import left a temporary file"
