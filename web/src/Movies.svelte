@@ -219,7 +219,10 @@
         saving.delete(m.tmdb_id)
         if (leaves) {
           await tick()
-          moviesHeading?.focus()
+          // Only recover focus the removed checkbox dropped; keep a User's own move.
+          if (!document.activeElement || document.activeElement === document.body) {
+            moviesHeading?.focus()
+          }
         }
         return
       }

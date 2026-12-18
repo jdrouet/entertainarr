@@ -351,6 +351,30 @@ test('marking a Movie with Unwatched only on keeps it until the reload, then foc
   await expect(heading(page)).toBeFocused()
 })
 
+test('marking a Movie with Unwatched only on leaves focus where the User moved it during the reload', async ({
+  page,
+}, testInfo) => {
+  const put = heldWrite()
+  const refetch = held([watched(alien), dune])
+  await open(page, testInfo, [[alien, dune], refetch.answer])
+  await fakeWrites(page, put.answer)
+  await filter(page).check()
+  const b = box(page, alienLabel)
+  const aliens = list(page).getByRole('listitem').filter({ hasText: 'Alien' })
+  await b.focus()
+  await page.keyboard.press('Space')
+  await put.heldHit
+  put.release()
+  await refetch.heldHit
+  await filter(page).focus()
+  await expect(filter(page)).toBeFocused()
+  await releaseAndSettle(page, listPath, refetch.release)
+  await expect(aliens).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText('Marked Alien (2021) as Watched.')
+  await expect(filter(page)).toBeFocused()
+  await expect(heading(page)).not.toBeFocused()
+})
+
 test('a failed save with Unwatched only on keeps the row and its focus', async ({
   page,
 }, testInfo) => {
