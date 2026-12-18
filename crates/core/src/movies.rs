@@ -227,6 +227,15 @@ impl MovieStatus {
     }
 }
 
+/// A Movie's status today: `InLibrary` wins over the release dates.
+fn status_today(movie: &Movie, library: &[TmdbId], today: AirDate) -> MovieStatus {
+    if library.contains(&movie.summary.id) {
+        MovieStatus::InLibrary
+    } else {
+        MovieStatus::of(movie.digital_release, movie.physical_release, today)
+    }
+}
+
 /// Searches for, subscribes to and refreshes Movies.
 #[derive(Debug)]
 pub struct Movies<M, S, I, C, P> {
@@ -604,11 +613,7 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
         let mut rows = Vec::new();
         for movie in movies {
             let id = movie.summary.id;
-            let status = if in_library.contains(&id) {
-                MovieStatus::InLibrary
-            } else {
-                MovieStatus::of(movie.digital_release, movie.physical_release, today)
-            };
+            let status = status_today(&movie, &in_library, today);
             let last = searches
                 .iter()
                 .find(|(m, _)| *m == id)
@@ -803,10 +808,7 @@ impl<S: MovieStore, W: WatchedStore, I: Indexer, C: TorrentClient> MovieWatching
             .ok_or(Error::UnknownMovie)?;
         let today = AirDate::from_unix_secs(now).ok_or(Error::Clock)?;
         let library = self.store.library_movies().await?;
-        if !library.contains(&id)
-            && MovieStatus::of(movie.digital_release, movie.physical_release, today)
-                != MovieStatus::Released
-        {
+        if status_today(movie, &library, today) == MovieStatus::NotReleased {
             return Err(Error::NotMarkable);
         }
         self.marks.mark_movie_watched(user, id).await

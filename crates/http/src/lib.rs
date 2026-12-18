@@ -16,7 +16,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer,
-    Metadata, Movie, MovieDownloads, MovieStatus, MovieStore, MovieSummary, Movies, Pause,
+    Metadata, MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching, Movies, Pause,
     PersonStore, PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore,
     ShowSummary, Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore,
     WatchedStore, Watching,
@@ -147,10 +147,17 @@ struct MovieSubscriptionBody {
     released: bool,
     in_library: bool,
     download: Option<DownloadBody>,
+    watched: bool,
 }
 
-impl From<&(Movie, MovieStatus, Option<Download>)> for MovieSubscriptionBody {
-    fn from((movie, status, download): &(Movie, MovieStatus, Option<Download>)) -> Self {
+impl From<&MovieView> for MovieSubscriptionBody {
+    fn from(view: &MovieView) -> Self {
+        let MovieView {
+            movie,
+            status,
+            download,
+            watched,
+        } = view;
         Self {
             movie: MovieBody {
                 year: movie.year(),
@@ -159,6 +166,7 @@ impl From<&(Movie, MovieStatus, Option<Download>)> for MovieSubscriptionBody {
             released: *status != MovieStatus::NotReleased,
             in_library: *status == MovieStatus::InLibrary,
             download: download.clone().map(DownloadBody::from),
+            watched: *watched,
         }
     }
 }
@@ -263,7 +271,7 @@ pub fn router<
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
     movies: Arc<Movies<M, V, I, C, P>>,
-    movie_downloads: Arc<MovieDownloads<V, I, C>>,
+    movie_watching: Arc<MovieWatching<V, W, I, C>>,
     downloads: Arc<Downloads<T, I, C>>,
     watching: Arc<Watching<T, W, I, C>>,
     web_dir: &Path,
@@ -302,7 +310,11 @@ pub fn router<
         .route("/movies", get(search_movies::<M, V, I, C, P>))
         .route(
             "/movie-subscriptions",
-            get(list_movie_subscriptions::<V, I, C>).post(subscribe_to_movie::<M, V, I, C, P>),
+            get(list_movie_subscriptions::<V, W, I, C>).post(subscribe_to_movie::<M, V, I, C, P>),
+        )
+        .route(
+            "/movie-subscriptions/{tmdb_id}/watched",
+            put(mark_movie::<V, W, I, C>).delete(unmark_movie::<V, W, I, C>),
         )
         .route("/people", get(search_people::<M, V, I, C, P>))
         .route(
@@ -317,7 +329,7 @@ pub fn router<
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
-        .layer(Extension(movie_downloads))
+        .layer(Extension(movie_watching))
         .layer(Extension(downloads))
         .layer(Extension(watching));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
@@ -522,10 +534,11 @@ async fn search_movies<M: Metadata, V: MovieStore, I: Indexer, C: TorrentClient,
     }
 }
 
-async fn list_movie_subscriptions<V: MovieStore, I: Indexer, C: TorrentClient>(
-    Extension(movie_downloads): Extension<Arc<MovieDownloads<V, I, C>>>,
+async fn list_movie_subscriptions<V: MovieStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(movie_watching): Extension<Arc<MovieWatching<V, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
 ) -> Response {
-    match movie_downloads.movies().await {
+    match movie_watching.movies(&principal).await {
         Ok(rows) => Json(
             rows.iter()
                 .map(MovieSubscriptionBody::from)
@@ -742,6 +755,30 @@ async fn unmark_episode<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentCli
     no_content(watching.unmark(&principal, id, season, number).await)
 }
 
+async fn mark_movie<V: MovieStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(movie_watching): Extension<Arc<MovieWatching<V, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match movie_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    no_content(movie_watching.mark(&principal, id).await)
+}
+
+async fn unmark_movie<V: MovieStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
+    Extension(movie_watching): Extension<Arc<MovieWatching<V, W, I, C>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match movie_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    no_content(movie_watching.unmark(&principal, id).await)
+}
+
 async fn mark_season<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
     Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
     Extension(principal): Extension<Principal>,
@@ -820,9 +857,9 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
         AddError, Admin, DownloadLink, DownloadedFile, Episode, EpisodeQuery, InfoHash, LastSearch,
-        Movie, MovieQuery, MovieStore, MovieSummary, PasswordHash, Person, PersonSummary, Release,
-        ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, Torrent, User, UserId, Username,
-        hash_password,
+        Movie, MovieDownloads, MovieQuery, MovieStore, MovieSummary, PasswordHash, Person,
+        PersonSummary, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, Torrent,
+        User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -1598,7 +1635,12 @@ mod tests {
                 Arc::new(auth),
                 Arc::new(subscriptions),
                 Arc::new(movies),
-                movie_downloads,
+                Arc::new(MovieWatching::new(
+                    fake_movies.clone(),
+                    FakeWatched::default(),
+                    Arc::clone(&movie_downloads),
+                    || 1_718_409_600,
+                )),
                 downloads,
                 Arc::new(watching),
                 &web_dir,
@@ -2848,7 +2890,7 @@ mod tests {
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
         let zulu = ZULU_MOVIE.replace(
             '}',
-            r#","released":true,"in_library":false,"download":{"state":"searching"}}"#,
+            r#","released":true,"in_library":false,"download":{"state":"searching"},"watched":false}"#,
         );
         assert!(r.body.contains(&zulu), "{}", r.body);
         settle().await;
@@ -2863,7 +2905,7 @@ mod tests {
         let r = subscribe_to_movie_id(&fx, &headers, 12).await;
         assert_eq!(r.status, StatusCode::CREATED);
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null,"watched":false}"#;
         assert_eq!(r.body, format!("[{alpha}]"));
         settle().await;
         assert_eq!(fx.movie_searches.load(Ordering::SeqCst), 0);
@@ -2877,10 +2919,10 @@ mod tests {
         seed_movies(&fx);
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
         assert_eq!(r.status, StatusCode::OK);
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null,"watched":false}"#;
         let zulu = ZULU_MOVIE.replace(
             '}',
-            r#","released":true,"in_library":false,"download":null}"#,
+            r#","released":true,"in_library":false,"download":null,"watched":false}"#,
         );
         assert_eq!(r.body, format!("[{alpha},{zulu}]"));
     }
@@ -2902,10 +2944,10 @@ mod tests {
         )];
         *fx.movies.library.lock().expect("lock") = vec![tmdb(11)];
         let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null,"watched":false}"#;
         let zulu = ZULU_MOVIE.replace(
             '}',
-            r#","released":true,"in_library":true,"download":null}"#,
+            r#","released":true,"in_library":true,"download":null,"watched":false}"#,
         );
         assert_eq!(r.body, format!("[{alpha},{zulu}]"));
     }
@@ -2916,7 +2958,7 @@ mod tests {
         let cookie = sign_in_with(&fx, ALICE).await;
         let headers = json_headers(&cookie);
         seed_movies(&fx);
-        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}"#;
+        let alpha = r#"{"tmdb_id":12,"title":"Alpha Movie","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null,"watched":false}"#;
         let search = |outcome, import_error: Option<&str>| LastSearch {
             at: 7,
             outcome,
@@ -2952,10 +2994,117 @@ mod tests {
             let r = send(&fx.app, "GET", "/api/movie-subscriptions", &headers, "").await;
             let zulu = ZULU_MOVIE.replace(
                 '}',
-                &format!(r#","released":true,"in_library":false,"download":{state}}}"#),
+                &format!(
+                    r#","released":true,"in_library":false,"download":{state},"watched":false}}"#
+                ),
             );
             assert_eq!(r.body, format!("[{alpha},{zulu}]"));
         }
+    }
+
+    async fn movie_write(fx: &Fixture, method: &str, headers: &[(&str, &str)], id: &str) -> Reply {
+        let path = format!("/api/movie-subscriptions/{id}/watched");
+        send(&fx.app, method, &path, headers, "").await
+    }
+
+    /// `"<tmdb_id>:<watched>"` of each row of the Movie list, in list order.
+    async fn movie_marks_of(fx: &Fixture, headers: &[(&str, &str)]) -> Vec<String> {
+        let r = send(&fx.app, "GET", "/api/movie-subscriptions", headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        r.body
+            .split(r#""tmdb_id":"#)
+            .skip(1)
+            .map(|row| {
+                let (id, rest) = row.split_once(',').expect("id");
+                let (_, rest) = rest.split_once(r#""watched":"#).expect("watched");
+                let (watched, _) = rest.split_once('}').expect("end");
+                format!("{id}:{watched}")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_user_marks_and_undoes_a_movie_for_themselves_only() {
+        let fx = fixture().await;
+        let admin = sign_in(&fx).await;
+        let admin = json_headers(&admin);
+        let body = r#"{"username":"bob","password":"bob pw"}"#;
+        let r = send(&fx.app, "POST", "/api/users", &admin, body).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let alice = sign_in_with(&fx, ALICE).await;
+        let alice = json_headers(&alice);
+        let bob = sign_in_with(&fx, body).await;
+        let bob = json_headers(&bob);
+        seed_movies(&fx);
+        let r = movie_write(&fx, "PUT", &alice, "11").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(movie_marks_of(&fx, &alice).await, ["12:false", "11:true"]);
+        assert_eq!(movie_marks_of(&fx, &bob).await, ["12:false", "11:false"]);
+        assert_eq!(movie_marks_of(&fx, &admin).await, ["12:false", "11:false"]);
+        for _ in 0..2 {
+            let r = movie_write(&fx, "DELETE", &alice, "11").await;
+            assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        }
+        assert_eq!(movie_marks_of(&fx, &alice).await, ["12:false", "11:false"]);
+        let r = movie_write(&fx, "PUT", &bob, "11").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(movie_marks_of(&fx, &alice).await, ["12:false", "11:false"]);
+        assert_eq!(movie_marks_of(&fx, &bob).await, ["12:false", "11:true"]);
+    }
+
+    #[tokio::test]
+    async fn movie_watched_writes_map_errors_to_statuses() {
+        use StatusCode as S;
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_movies(&fx);
+        let no_movie = r#"{"error":"unknown Movie"}"#;
+        for (method, id, status, body) in [
+            (
+                "PUT",
+                "12",
+                S::CONFLICT,
+                Some(r#"{"error":"cannot be marked as Watched"}"#),
+            ),
+            ("PUT", "99", S::NOT_FOUND, Some(no_movie)),
+            ("DELETE", "99", S::NOT_FOUND, Some(no_movie)),
+            ("PUT", "0", S::NOT_FOUND, Some(no_movie)),
+            ("DELETE", "0", S::NOT_FOUND, Some(no_movie)),
+            ("PUT", "x", S::BAD_REQUEST, None),
+            ("DELETE", "12", S::NO_CONTENT, Some("")),
+        ] {
+            let r = movie_write(&fx, method, &headers, id).await;
+            assert_eq!(r.status, status, "{method} {id}");
+            if let Some(body) = body {
+                assert_eq!(r.body, body, "{method} {id}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_admin_cannot_write_movie_marks_and_writes_need_json() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let admin = sign_in(&fx).await;
+        let admin = json_headers(&admin);
+        seed_movies(&fx);
+        for method in ["PUT", "DELETE"] {
+            let r = movie_write(&fx, method, &admin, "11").await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "admin {method}");
+            assert_eq!(
+                r.body, r#"{"error":"only a User has Watched marks"}"#,
+                "admin {method}"
+            );
+            let plain = [("cookie", cookie.as_str())];
+            let r = movie_write(&fx, method, &plain, "11").await;
+            assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{method}");
+        }
+        assert_eq!(
+            movie_marks_of(&fx, &headers).await,
+            ["12:false", "11:false"]
+        );
     }
 
     #[tokio::test]
