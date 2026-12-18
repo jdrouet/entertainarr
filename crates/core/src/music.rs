@@ -4,7 +4,7 @@ use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::imports::{ImportError, completed, library_message};
 use crate::{
     AirDate, AlbumName, AlbumQuery, AlbumRules, CountryCode, Error, Indexer, InfoHash, LastSearch,
-    Library, LibraryPath, Pause, SearchOutcome, TagReader, TorrentClient, album_tracks,
+    Library, LibraryPath, Pause, SearchOutcome, TagReader, TorrentClient, album_tracks, cover_art,
     track_stems,
 };
 
@@ -321,7 +321,7 @@ impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
     }
 }
 
-/// Copies the tracks of each completed Album download into the Library.
+/// Copies the tracks and cover of each completed Album download into the Library.
 #[derive(Debug)]
 pub struct AlbumImports<S, C, L, T> {
     store: S,
@@ -412,7 +412,8 @@ impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader> AlbumImports<S, 
             .iter()
             .zip(track_stems(&tagged))
             .map(|((file, ext), stem)| (*file, stem, *ext));
-        for (file, stem, ext) in named {
+        let cover = cover_art(&files).map(|(file, ext)| (file, "cover".to_owned(), ext));
+        for (file, stem, ext) in named.chain(cover) {
             let destination = LibraryPath::album_file(artist, album, &stem, ext);
             self.library
                 .copy(&file.path, &destination)
@@ -1464,7 +1465,14 @@ mod tests {
         let rig = two_albums();
         sent(&rig, 1, 1);
         sent(&rig, 2, 2);
-        downloaded(&rig, 1, 100, &["OKC/a.flac", "OKC/b.flac", "OKC/c.mp3"]);
+        let names = [
+            "OKC/a.flac",
+            "OKC/b.flac",
+            "OKC/c.mp3",
+            "OKC/Cover.JPG",
+            "OKC/back.jpg",
+        ];
+        downloaded(&rig, 1, 100, &names);
         downloaded(&rig, 2, 100, &["D/x.flac"]);
         tag(&rig, "OKC/a.flac", "Paranoid Android", 2);
         tag(&rig, "OKC/b.flac", "Airbag", 1);
@@ -1476,6 +1484,7 @@ mod tests {
                 "Portishead/Dummy (1994)/02 - Wandering Star.flac <- /downloads/D/x.flac",
                 "Radiohead/OK Computer (1997)/01 - Airbag.flac <- /downloads/OKC/b.flac",
                 "Radiohead/OK Computer (1997)/02 - Paranoid Android.flac <- /downloads/OKC/a.flac",
+                "Radiohead/OK Computer (1997)/cover.jpg <- /downloads/OKC/Cover.JPG",
             ]
         );
         assert_eq!(imported(&rig), [mbid(1), mbid(2)]);
@@ -1602,6 +1611,64 @@ mod tests {
                     .iter()
                     .all(|copy| !copy.starts_with("Portishead"))
             );
+        }
+    }
+
+    struct RacingLibrary {
+        inner: FakeLibrary,
+        store: FakeAlbumStore,
+        reclaim: bool,
+    }
+
+    impl Library for RacingLibrary {
+        async fn copy(&self, source: &Path, destination: &LibraryPath) -> Result<(), Error> {
+            if self.reclaim {
+                let id = mbid(1);
+                let (first, second) = (hash(1), hash(9));
+                self.store.release_album_download(&id, &first, NOW).await?;
+                self.store.claim_album_download(&id, &second, NOW).await?;
+            } else {
+                let mut library = self.store.library.lock().expect("lock");
+                if !library.contains(&mbid(1)) {
+                    library.push(mbid(1));
+                }
+            }
+            self.inner.copy(source, destination).await
+        }
+    }
+
+    #[test]
+    fn album_claimed_again_or_imported_during_the_copy_is_left_alone() {
+        for (reclaim, copy_fails) in [(true, false), (true, true), (false, false), (false, true)] {
+            let rig = import_rig(vec![(album(1, "OK Computer", None), "Radiohead")]);
+            sent(&rig, 1, 1);
+            downloaded(&rig, 1, 100, &["a.flac"]);
+            let inner = FakeLibrary {
+                fail: copy_fails.then(|| "busy".to_owned()),
+                ..FakeLibrary::default()
+            };
+            let library = RacingLibrary {
+                inner,
+                store: rig.store.clone(),
+                reclaim,
+            };
+            let imports = AlbumImports::new(
+                rig.store.clone(),
+                rig.client.clone(),
+                library,
+                rig.tags.clone(),
+            );
+            block_on(imports.run()).expect("pass");
+            let row = format!("reclaim {reclaim}, copy fails {copy_fails}");
+            if reclaim {
+                assert_eq!(imported(&rig), [], "{row}");
+                let searches = rig.store.searches.lock().expect("lock");
+                let outcomes: Vec<_> = searches.iter().map(|(_, l)| l.outcome.clone()).collect();
+                assert_eq!(outcomes, [SearchOutcome::Sent(hash(9))], "{row}");
+            } else {
+                assert_eq!(imported(&rig), [mbid(1)], "{row}");
+            }
+            assert_eq!(import_error(&rig, 1), None, "{row}");
         }
     }
 }
