@@ -64,6 +64,35 @@ export function isPerson(v: unknown): v is Person {
   )
 }
 
+export type Artist = {
+  mbid: string
+  name: string
+  kind: string | null
+  country: string | null
+  disambiguation: string | null
+}
+
+function stringOrNull(v: unknown): boolean {
+  return v === null || typeof v === 'string'
+}
+
+export function isArtist(v: unknown): v is Artist {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    'mbid' in v &&
+    typeof v.mbid === 'string' &&
+    'name' in v &&
+    typeof v.name === 'string' &&
+    'kind' in v &&
+    stringOrNull(v.kind) &&
+    'country' in v &&
+    stringOrNull(v.country) &&
+    'disambiguation' in v &&
+    stringOrNull(v.disambiguation)
+  )
+}
+
 export type SubscribedPerson = { tmdb_id: number; name: string }
 
 export function isSubscribedPerson(v: unknown): v is SubscribedPerson {
@@ -148,4 +177,14 @@ export function isMovieRow(v: unknown): v is MovieRow {
 
 export function movieLabel(m: Movie): string {
   return m.year === null ? m.title : `${m.title} (${String(m.year)})`
+}
+
+const pseudoCountries = ['xw', 'xe', 'xu']
+
+export function artistLine(a: Artist): string {
+  const country =
+    a.country === null || pseudoCountries.includes(a.country.toLowerCase())
+      ? null
+      : a.country.toUpperCase()
+  return [a.name, a.kind, country, a.disambiguation].filter((p) => p).join(' · ')
 }
