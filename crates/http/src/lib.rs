@@ -147,6 +147,14 @@ struct SubscribeArtist {
 }
 
 #[derive(Serialize)]
+struct AlbumBody {
+    mbid: String,
+    title: String,
+    year: Option<u16>,
+    in_library: bool,
+}
+
+#[derive(Serialize)]
 struct ArtistBody {
     mbid: String,
     name: String,
@@ -367,7 +375,14 @@ pub fn router<
             delete(unsubscribe_person::<M, V, I, C, P>),
         )
         .route("/artists", get(search_artists::<A, R>))
-        .route("/artist-subscriptions", post(subscribe_to_artist::<A, R>))
+        .route(
+            "/artist-subscriptions",
+            get(list_artist_subscriptions::<A, R>).post(subscribe_to_artist::<A, R>),
+        )
+        .route(
+            "/artist-subscriptions/{mbid}/albums",
+            get(list_artist_albums::<A, R>),
+        )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
@@ -731,6 +746,41 @@ async fn subscribe_to_artist<A: MusicMetadata, R: ArtistStore>(
             )
                 .into_response()
         }
+        Err(e) => user_error(&e),
+    }
+}
+
+/// Lists the subscribed Artists in the store's order.
+async fn list_artist_subscriptions<A: MusicMetadata, R: ArtistStore>(
+    Extension(artists): Extension<SharedArtists<A, R>>,
+) -> Response {
+    match artists.list().await {
+        Ok(found) => Json(found.iter().map(ArtistBody::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+/// Lists a subscribed Artist's Albums, each with its Library state.
+async fn list_artist_albums<A: MusicMetadata, R: ArtistStore>(
+    Extension(artists): Extension<SharedArtists<A, R>>,
+    UrlPath(mbid): UrlPath<String>,
+) -> Response {
+    let Some(id) = MusicBrainzId::parse(&mbid) else {
+        return user_error(&Error::UnknownArtist);
+    };
+    match artists.albums(&id).await {
+        Ok(found) => Json(
+            found
+                .iter()
+                .map(|(album, in_library)| AlbumBody {
+                    mbid: album.id.as_str().to_owned(),
+                    title: album.title.clone(),
+                    year: album.year,
+                    in_library: *in_library,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Err(e) => user_error(&e),
     }
 }
@@ -1714,7 +1764,8 @@ mod tests {
         }
     }
 
-    // Source order (32, 31) is neither name nor id order; Artist 30 is a merged id of 31.
+    // Source order (32, 31) is neither name nor id order, and Artist 31's Album order is neither
+    // title nor year order; Artist 30 is a merged id of 31.
     fn artist_catalogue() -> FakeMusic {
         let zulu = ArtistSummary {
             kind: Some("Group".to_owned()),
@@ -1724,11 +1775,18 @@ mod tests {
         };
         let alpha = Artist {
             summary: artist_summary(31, "Alpha Solo"),
-            albums: vec![Album {
-                id: mbid(41),
-                title: "First Album".to_owned(),
-                year: Some(2001),
-            }],
+            albums: vec![
+                Album {
+                    id: mbid(42),
+                    title: "Zeta Album".to_owned(),
+                    year: None,
+                },
+                Album {
+                    id: mbid(41),
+                    title: "First Album".to_owned(),
+                    year: Some(2001),
+                },
+            ],
         };
         FakeMusic {
             found: vec![zulu.clone(), alpha.summary.clone()],
@@ -1752,7 +1810,12 @@ mod tests {
             down: Arc::clone(down),
             ..artist_catalogue()
         };
-        Arc::new(Artists::new(music, FakeArtistStore::default()))
+        // Album 42 is in the Library, every other Album is Wanted.
+        let store = FakeArtistStore {
+            in_library: Arc::new(Mutex::new(vec![mbid(42)])),
+            ..FakeArtistStore::default()
+        };
+        Arc::new(Artists::new(music, store))
     }
 
     struct Reply {
@@ -3586,6 +3649,50 @@ mod tests {
         let headers = json_headers(&cookie);
         for id in [mbid(99).as_str(), "not-a-uuid", ""] {
             let r = subscribe_to_artist_id(&fx, &headers, id).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{id}");
+            assert_eq!(r.body, r#"{"error":"unknown Artist"}"#, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribed_artists_are_listed_in_the_store_order() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = send(&fx.app, "GET", "/api/artist-subscriptions", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, "[]"));
+        subscribe_to_artist_id(&fx, &headers, mbid(32).as_str()).await;
+        subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
+        let r = send(&fx.app, "GET", "/api/artist-subscriptions", &headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        let zulu = r#"{"mbid":"00000000-0000-4000-8000-000000000032","name":"Zulu Band","kind":"Group","country":"gb","disambiguation":"UK rock band"}"#;
+        let alpha = r#"{"mbid":"00000000-0000-4000-8000-000000000031","name":"Alpha Solo","kind":null,"country":null,"disambiguation":null}"#;
+        assert_eq!(r.body, format!("[{zulu},{alpha}]"));
+    }
+
+    #[tokio::test]
+    async fn artist_albums_carry_their_year_and_in_library_state() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
+        let uri = "/api/artist-subscriptions/00000000-0000-4000-8000-000000000031/albums";
+        let r = send(&fx.app, "GET", uri, &headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        let zeta = r#"{"mbid":"00000000-0000-4000-8000-000000000042","title":"Zeta Album","year":null,"in_library":true}"#;
+        let first = r#"{"mbid":"00000000-0000-4000-8000-000000000041","title":"First Album","year":2001,"in_library":false}"#;
+        assert_eq!(r.body, format!("[{zeta},{first}]"));
+    }
+
+    #[tokio::test]
+    async fn albums_of_an_unsubscribed_artist_are_404() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
+        for id in [mbid(32).as_str(), mbid(99).as_str(), "not-a-uuid"] {
+            let uri = format!("/api/artist-subscriptions/{id}/albums");
+            let r = send(&fx.app, "GET", &uri, &headers, "").await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "{id}");
             assert_eq!(r.body, r#"{"error":"unknown Artist"}"#, "{id}");
         }
