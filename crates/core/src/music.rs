@@ -80,6 +80,19 @@ pub trait MusicMetadata: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Artist>, Error>> + Send;
 }
 
+/// Port to where Artist Subscriptions and their Albums are kept.
+pub trait ArtistStore: Send + Sync + 'static {
+    /// In one transaction, stores the Artist under `artist.summary.id` and records each of its
+    /// Albums as covered by it. A new Album is Wanted; a stored one, even one another Artist
+    /// covers, takes the given title and year and keeps its Library state. An Album id repeated in
+    /// the list is stored once, with its last title and year. `false`, nothing changed, if an
+    /// Artist with that id is stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written; nothing is stored then.
+    fn insert_artist(&self, artist: &Artist) -> impl Future<Output = Result<bool, Error>> + Send;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
