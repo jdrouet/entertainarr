@@ -132,15 +132,37 @@ pub trait TagReader: Send + Sync + 'static {
     fn tags(&self, file: &Path) -> impl Future<Output = Result<TrackTags, Error>> + Send;
 }
 
-/// Why a completed download could not be imported; its text is what the Episode keeps.
+/// Why a completed download could not be imported; its text is what the store keeps.
 #[derive(Debug, thiserror::Error)]
-enum ImportError {
+pub(crate) enum ImportError {
     #[error("the torrent client did not list the download's files")]
     Files,
     #[error("the download has no video file")]
     NoVideo,
+    #[error("the download has no audio file")]
+    NoAudio,
+    #[error("could not read the track tags: {0}")]
+    Tags(String),
     #[error("could not copy into the Library: {0}")]
     Copy(String),
+}
+
+impl ImportError {
+    /// The text the store keeps, capped at `IMPORT_ERROR_MAX_CHARS` characters.
+    pub(crate) fn stored(&self) -> String {
+        self.to_string()
+            .chars()
+            .take(IMPORT_ERROR_MAX_CHARS)
+            .collect()
+    }
+}
+
+/// A Library error's own message, which names no path; any other error keeps its text.
+pub(crate) fn library_message(error: Error) -> String {
+    match error {
+        Error::Library(message) => message,
+        other => other.to_string(),
+    }
 }
 
 struct Candidate {
@@ -258,18 +280,9 @@ pub(crate) async fn import_download(
         library
             .copy(&file.path, &destination.with_extension(ext))
             .await
-            .map_err(|error| match error {
-                Error::Library(message) => ImportError::Copy(message),
-                other => ImportError::Copy(other.to_string()),
-            })
+            .map_err(|error| ImportError::Copy(library_message(error)))
     };
-    copy.await.map_err(|error| {
-        error
-            .to_string()
-            .chars()
-            .take(IMPORT_ERROR_MAX_CHARS)
-            .collect()
-    })
+    copy.await.map_err(|error| error.stored())
 }
 
 const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "avi", "m4v", "mov", "ts", "wmv"];
