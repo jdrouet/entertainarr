@@ -110,7 +110,7 @@ impl TagReader for DiskTags {
     }
 }
 
-/// Only a failure to open the file is an error; a `lofty` failure reads as no tags.
+/// Only a file that is not regular or cannot be opened is an error; a `lofty` failure reads as no tags.
 fn tags_blocking(file: &Path) -> Result<TrackTags, String> {
     regular_file(file)?;
     let opened = File::open(file).map_err(|e| os_text(&e))?;

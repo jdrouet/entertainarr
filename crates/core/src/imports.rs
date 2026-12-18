@@ -103,7 +103,7 @@ pub trait TagReader: Send + Sync + 'static {
     /// Reads `file`'s tags. A file whose tags cannot be parsed reads as having none.
     ///
     /// # Errors
-    /// Returns [`Error::Library`], with a message that names no path, if `file` cannot be opened.
+    /// Returns [`Error::Library`], with a message that names no path, if `file` is not a regular file or cannot be opened.
     fn tags(&self, file: &Path) -> impl Future<Output = Result<TrackTags, Error>> + Send;
 }
 
