@@ -139,9 +139,9 @@ ul
   li  <poster> Dune: Part Three (2026) · Not released          (no checkbox)
 ```
 
-- Row markup: `<label><input type="checkbox" checked={m.watched} aria-label="Watched {movieLabel(m)}"> Watched</label>` first in the `li`, before the poster. The name uses `movieLabel` (title and year), as the Subscribe buttons do, so remakes with the same title stay distinct.
-- Filter: a plain `<label><input type="checkbox"> Unwatched only</label>` between the alerts and the `ul`. Default unchecked. It is component state only: it does not persist and resets when the User leaves the page. When checked, the list shows only rows with `watched === false`. That includes not-released Movies, because they are not watched.
-- Style: add `label { display: inline-flex; align-items: center; min-height: 24px; }`. The existing `input { min-height: 24px }` and `li, p { overflow-wrap: anywhere }` stay.
+- Row markup: `<label class="target"><input type="checkbox" checked={m.watched} aria-label="Watched {movieLabel(m)}"> Watched</label>` first in the `li`, before the poster. The name uses `movieLabel` (title and year), as the Subscribe buttons do, so remakes with the same title stay distinct.
+- Filter: a plain `<label class="target"><input type="checkbox"> Unwatched only</label>` between the alerts and the `ul`. Default unchecked. It is component state only: it does not persist and resets when the User leaves the page. When checked, the list shows only rows with `watched === false`. That includes not-released Movies, because they are not watched.
+- Style: add `.target { display: inline-flex; align-items: center; min-height: 24px; }`. The existing `input { min-height: 24px }` and `li, p { overflow-wrap: anywhere }` stay.
 
 ### States and copy
 
