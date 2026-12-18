@@ -7,10 +7,10 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    AirDate, Album, Artist, ArtistStore, CountryCode, Episode, EpisodeNumber, Error as CoreError,
-    InfoHash, Job, LastSearch, Movie, MovieStore, MovieSummary, MusicBrainzId, PasswordHash,
-    PersonStore, ScheduleStore, SearchOutcome, SeasonNumber, Session, SessionStore, Show,
-    ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username, WatchedStore,
+    AirDate, Album, Artist, ArtistStore, ArtistSummary, CountryCode, Episode, EpisodeNumber,
+    Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore, MovieSummary, MusicBrainzId,
+    PasswordHash, PersonStore, ScheduleStore, SearchOutcome, SeasonNumber, Session, SessionStore,
+    Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -819,6 +819,14 @@ async fn cover(
     Ok(())
 }
 
+type ArtistRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 impl ArtistStore for Sqlite {
     async fn insert_artist(&self, artist: &Artist) -> Result<bool, CoreError> {
         let summary = &artist.summary;
@@ -868,6 +876,65 @@ impl ArtistStore for Sqlite {
         tx.commit().await.map_err(store_err)?;
         Ok(true)
     }
+
+    async fn artists(&self) -> Result<Vec<ArtistSummary>, CoreError> {
+        let rows: Vec<ArtistRow> = sqlx::query_as(
+            "SELECT mbid, name, kind, country, disambiguation FROM artists \
+             ORDER BY name, mbid",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(id, name, kind, country, disambiguation)| {
+                Ok(ArtistSummary {
+                    id: music_id(&id)?,
+                    name,
+                    kind,
+                    country: country
+                        .map(|code| CountryCode::parse(&code).ok_or(CoreError::Store))
+                        .transpose()?,
+                    disambiguation,
+                })
+            })
+            .collect()
+    }
+
+    async fn albums(&self, id: &MusicBrainzId) -> Result<Option<Vec<(Album, bool)>>, CoreError> {
+        // One snapshot for the existence check and the rows.
+        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        let stored: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artists WHERE mbid = ?1)")
+                .bind(id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(store_err)?;
+        if !stored {
+            return Ok(None);
+        }
+        let rows: Vec<(String, String, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT al.mbid, al.title, al.year, al.in_library FROM artist_albums aa \
+             JOIN albums al ON al.mbid = aa.album_id WHERE aa.artist_id = ?1 \
+             ORDER BY al.year IS NULL, al.year, al.title, al.mbid",
+        )
+        .bind(id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(id, title, year, in_library)| {
+                Ok((
+                    Album {
+                        id: music_id(&id)?,
+                        title,
+                        year: year.map(narrow).transpose()?,
+                    },
+                    in_library,
+                ))
+            })
+            .collect::<Result<_, CoreError>>()
+            .map(Some)
+    }
 }
 
 async fn cover_artist(
@@ -898,6 +965,10 @@ async fn cover_artist(
         .map_err(store_err)?;
     }
     Ok(())
+}
+
+fn music_id(text: &str) -> Result<MusicBrainzId, CoreError> {
+    MusicBrainzId::parse(text).ok_or(CoreError::Store)
 }
 
 fn tmdb_id(value: i64) -> Result<TmdbId, CoreError> {
@@ -1083,7 +1154,6 @@ fn user_from(id: i64, username: String) -> Result<User, CoreError> {
 mod tests {
     use std::sync::Arc;
 
-    use entertainarr_core::ArtistSummary;
     use sqlx::{Connection, SqliteConnection};
 
     use super::*;
@@ -3653,14 +3723,6 @@ mod tests {
         }
     }
 
-    type ArtistRow = (
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-
     async fn artist_rows(path: &Path) -> Vec<ArtistRow> {
         sqlx::query_as(
             "SELECT mbid, name, kind, country, disambiguation FROM artists ORDER BY mbid",
@@ -3993,6 +4055,124 @@ mod tests {
                 [link(1, 10)],
                 "{table} {failing}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribed_artists_are_listed_by_name_then_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let mut beta = artist(1, "Beta", vec![]);
+        beta.summary.kind = Some("Group".into());
+        beta.summary.country = CountryCode::parse("GB");
+        beta.summary.disambiguation = Some("UK band".into());
+        let third = artist(3, "Beta", vec![]);
+        let alpha = artist(2, "Alpha", vec![]);
+        for stored in [&third, &beta, &alpha] {
+            assert!(store.insert_artist(stored).await.expect("insert"));
+        }
+
+        let listed = store.artists().await.expect("artists");
+
+        assert_eq!(listed, [alpha.summary, beta.summary, third.summary]);
+    }
+
+    #[tokio::test]
+    async fn an_artists_albums_are_listed_by_year_then_title_with_their_library_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        let one = artist(
+            1,
+            "One",
+            vec![
+                album(15, "A", Some(2001)),
+                album(12, "Z", None),
+                album(10, "B", Some(2001)),
+                album(14, "A", None),
+                album(13, "C", Some(1999)),
+                album(11, "A", Some(2001)),
+            ],
+        );
+        let two = artist(
+            2,
+            "Two",
+            vec![album(20, "Twenty", Some(1990)), album(10, "B", Some(2001))],
+        );
+        assert!(store.insert_artist(&one).await.expect("one"));
+        assert!(store.insert_artist(&two).await.expect("two"));
+        raw_exec(
+            &path,
+            &format!(
+                "UPDATE albums SET in_library = 1 WHERE mbid = '{}'",
+                sid(10)
+            ),
+        )
+        .await;
+
+        let listed = store.albums(&mbid(1)).await.expect("albums");
+
+        assert_eq!(
+            listed,
+            Some(vec![
+                (album(13, "C", Some(1999)), false),
+                (album(11, "A", Some(2001)), false),
+                (album(15, "A", Some(2001)), false),
+                (album(10, "B", Some(2001)), true),
+                (album(14, "A", None), false),
+                (album(12, "Z", None), false),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn albums_of_an_unstored_artist_are_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let two = artist(2, "Two", vec![album(20, "Twenty", Some(1990))]);
+        let three = artist(3, "Three", vec![]);
+        assert!(store.insert_artist(&two).await.expect("two"));
+        assert!(store.insert_artist(&three).await.expect("three"));
+
+        assert_eq!(store.albums(&mbid(1)).await.expect("unstored"), None);
+        assert_eq!(store.albums(&mbid(3)).await.expect("empty"), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn reading_an_unreadable_artist_is_a_store_error() {
+        let drop_all = "DROP TABLE artist_albums; DROP TABLE albums; DROP TABLE artists";
+        let bad_album = format!(
+            "INSERT INTO albums (mbid, title) VALUES ('not-an-id', 'X'); \
+             INSERT INTO artist_albums VALUES ('{}', 'not-an-id')",
+            sid(1)
+        );
+        for (case, sql, artists, albums) in [
+            (
+                "artist id",
+                "INSERT INTO artists (mbid, name) VALUES ('not-an-id', 'X')",
+                true,
+                false,
+            ),
+            ("country", "UPDATE artists SET country = 'g1'", true, false),
+            ("album id", bad_album.as_str(), false, true),
+            ("year", "UPDATE albums SET year = 70000", false, true),
+            ("links table", "DROP TABLE artist_albums", false, true),
+            ("artists table", drop_all, true, true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = open_in(&dir).await;
+            let stored = artist(1, "One", vec![album(10, "Ten", Some(1993))]);
+            assert!(store.insert_artist(&stored).await.expect("insert"));
+            raw_exec(&dir.path().join("db.sqlite"), sql).await;
+
+            if artists {
+                let read = store.artists().await;
+                assert!(matches!(read, Err(CoreError::Store)), "{case}");
+            }
+            if albums {
+                let read = store.albums(&mbid(1)).await;
+                assert!(matches!(read, Err(CoreError::Store)), "{case}");
+            }
         }
     }
 

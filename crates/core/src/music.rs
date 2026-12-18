@@ -102,6 +102,22 @@ pub trait ArtistStore: Send + Sync + 'static {
         id: &MusicBrainzId,
         albums: &[Album],
     ) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    /// Each stored Artist, ordered by name, then id.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn artists(&self) -> impl Future<Output = Result<Vec<ArtistSummary>, Error>> + Send;
+
+    /// The Albums the stored Artist `id` covers, each with whether it is in the Library, by
+    /// year with unknown years last, then title, then id. `None` if the Artist is not stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn albums(
+        &self,
+        id: &MusicBrainzId,
+    ) -> impl Future<Output = Result<Option<Vec<(Album, bool)>>, Error>> + Send;
 }
 
 #[cfg(test)]
