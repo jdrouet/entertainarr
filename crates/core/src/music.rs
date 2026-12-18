@@ -1,6 +1,10 @@
 //! Artists and their Albums, from `MusicBrainz`.
 
-use crate::{CountryCode, Error, InfoHash, LastSearch};
+use crate::downloads::{DownloadKey, record_failure, send_release};
+use crate::{
+    AlbumName, AlbumQuery, AlbumRules, CountryCode, Error, Indexer, InfoHash, LastSearch,
+    TorrentClient,
+};
 
 const ID_LEN: usize = 36;
 const HYPHENS: [usize; 4] = [8, 13, 18, 23];
@@ -174,6 +178,103 @@ pub trait AlbumStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+#[derive(Clone, Copy)]
+struct AlbumKey<'a>(&'a MusicBrainzId);
+
+impl<S: AlbumStore> DownloadKey<S> for AlbumKey<'_> {
+    fn record(
+        self,
+        store: &S,
+        search: &LastSearch,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        store.record_album_search(self.0, search)
+    }
+
+    fn claim(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        store.claim_album_download(self.0, hash, at)
+    }
+
+    fn release(
+        self,
+        store: &S,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        store.release_album_download(self.0, hash, at)
+    }
+}
+
+/// Finds and sends Releases for Wanted Albums.
+#[derive(Debug)]
+pub struct AlbumDownloads<S, I, C> {
+    store: S,
+    indexer: I,
+    client: C,
+    rules: AlbumRules,
+    now: fn() -> i64,
+}
+
+impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
+    /// `now` supplies the unix time in seconds.
+    #[must_use]
+    pub fn new(store: S, indexer: I, client: C, rules: AlbumRules, now: fn() -> i64) -> Self {
+        Self {
+            store,
+            indexer,
+            client,
+            rules,
+            now,
+        }
+    }
+
+    /// Searches each Wanted Album and sends its best Release. An indexer failure is recorded as
+    /// `Failed` for that Album.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn search_wanted(&self) -> Result<(), Error> {
+        for (album, artist) in self.store.wanted_albums().await? {
+            self.send(&album, &artist).await?;
+        }
+        Ok(())
+    }
+
+    async fn send(&self, album: &Album, artist: &str) -> Result<(), Error> {
+        let key = AlbumKey(&album.id);
+        let releases;
+        let release = match AlbumName::new(artist, &album.title) {
+            Some(name) => {
+                let query = AlbumQuery {
+                    album: &album.id,
+                    artist,
+                    title: &album.title,
+                };
+                let Ok(found) = self.indexer.search_album(&query).await else {
+                    return record_failure(&self.store, self.now, key).await;
+                };
+                releases = found;
+                self.rules.choose(&name, &releases)
+            }
+            None => None,
+        };
+        send_release(
+            &self.store,
+            &self.indexer,
+            &self.client,
+            self.now,
+            key,
+            release,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
 /// Search for Artists, subscribe to them and list their Albums.
 #[derive(Debug)]
 pub struct Artists<M, S> {
@@ -259,6 +360,8 @@ mod tests {
 
     use super::*;
     use crate::block_on;
+    use crate::fakes::{FakeAlbumStore, FakeClient, FakeIndexer, hash};
+    use crate::{AddError, AudioFormat, DownloadLink, Release, SearchOutcome};
 
     fn mbid(n: u32) -> MusicBrainzId {
         MusicBrainzId::parse(&format!("00000000-0000-4000-8000-{n:012}")).expect("id")
@@ -808,6 +911,228 @@ mod tests {
             ("leading space", " a74b1b7f-71a5-4011-9441-d0b5e412271"),
         ] {
             assert_eq!(MusicBrainzId::parse(input), None, "{case}");
+        }
+    }
+
+    const NOW: i64 = 1_717_200_000;
+
+    fn june_2024() -> i64 {
+        NOW
+    }
+
+    struct AlbumRig {
+        store: FakeAlbumStore,
+        indexer: FakeIndexer,
+        client: FakeClient,
+        downloads: AlbumDownloads<FakeAlbumStore, FakeIndexer, FakeClient>,
+    }
+
+    fn album_rig(
+        albums: Vec<(Album, &str)>,
+        store: FakeAlbumStore,
+        indexer: FakeIndexer,
+        rules: AlbumRules,
+    ) -> AlbumRig {
+        *store.albums.lock().expect("lock") = albums
+            .into_iter()
+            .map(|(album, artist)| (album, artist.to_owned()))
+            .collect();
+        let client = FakeClient::default();
+        let downloads = AlbumDownloads::new(
+            store.clone(),
+            indexer.clone(),
+            client.clone(),
+            rules,
+            june_2024,
+        );
+        AlbumRig {
+            store,
+            indexer,
+            client,
+            downloads,
+        }
+    }
+
+    fn rig(albums: Vec<(Album, &str)>) -> AlbumRig {
+        let store = FakeAlbumStore::default();
+        let rules = AlbumRules::default();
+        album_rig(albums, store, FakeIndexer::default(), rules)
+    }
+
+    fn pass(rig: &AlbumRig) -> Result<(), Error> {
+        block_on(rig.downloads.search_wanted())
+    }
+
+    fn offer(title: &str, link: u32, seeders: u32) -> Release {
+        Release {
+            title: title.to_owned(),
+            size: 1_000_000,
+            seeders,
+            link: DownloadLink::new(link.to_string()),
+        }
+    }
+
+    fn offers(rig: &AlbumRig, releases: Vec<Release>) {
+        *rig.indexer.album_results.lock().expect("lock") = releases;
+    }
+
+    fn at_now(outcome: SearchOutcome) -> LastSearch {
+        LastSearch {
+            at: NOW,
+            outcome,
+            import_error: None,
+        }
+    }
+
+    fn last(rig: &AlbumRig, n: u32) -> Option<LastSearch> {
+        let searches = rig.store.searches.lock().expect("lock");
+        let id = mbid(n);
+        searches
+            .iter()
+            .find(|(s, _)| *s == id)
+            .map(|(_, last)| last.clone())
+    }
+
+    fn added(rig: &AlbumRig) -> Vec<InfoHash> {
+        let adds = rig.client.adds.lock().expect("lock");
+        adds.iter().map(|t| t.hash.clone()).collect()
+    }
+
+    fn queried(rig: &AlbumRig) -> Vec<MusicBrainzId> {
+        let queries = rig.indexer.album_queries.lock().expect("lock");
+        queries.iter().map(|q| q.0.clone()).collect()
+    }
+
+    #[test]
+    fn wanted_album_pass_sends_the_best_release() {
+        let mp3_first = AlbumRules {
+            preferred: AudioFormat::Mp3At320,
+            fallback: AudioFormat::Flac,
+        };
+        for (rules, expected) in [(AlbumRules::default(), hash(3)), (mp3_first, hash(1))] {
+            let albums = vec![(album(10, "OK Computer", Some(1997)), "Radiohead")];
+            let store = FakeAlbumStore::default();
+            let rig = album_rig(albums, store, FakeIndexer::default(), rules);
+            offers(
+                &rig,
+                vec![
+                    offer("Radiohead - OK Computer [MP3 320]", 1, 99),
+                    offer("Radiohead - OK Computer (FLAC)", 2, 5),
+                    offer("Radiohead - OK Computer FLAC", 3, 9),
+                    offer("Other - OK Computer FLAC", 4, 500),
+                ],
+            );
+            pass(&rig).expect("pass");
+            assert_eq!(
+                *rig.indexer.album_queries.lock().expect("lock"),
+                [(mbid(10), "Radiohead".to_owned(), "OK Computer".to_owned())]
+            );
+            assert_eq!(added(&rig), std::slice::from_ref(&expected), "{rules:?}");
+            assert_eq!(
+                last(&rig, 10),
+                Some(at_now(SearchOutcome::Sent(expected))),
+                "{rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn album_without_a_release_records_not_found() {
+        let cases = [
+            (
+                "matchable",
+                "Kid A",
+                vec![
+                    offer("Radiohead - Kid A MP3 V0", 1, 9),
+                    offer("Other - Kid A FLAC", 2, 9),
+                ],
+                1,
+            ),
+            (
+                "unmatchable",
+                "???",
+                vec![offer("Radiohead - ??? FLAC", 1, 9)],
+                0,
+            ),
+        ];
+        for (case, title, releases, queries) in cases {
+            let rig = rig(vec![(album(10, title, Some(2000)), "Radiohead")]);
+            offers(&rig, releases);
+            pass(&rig).expect("pass");
+            assert_eq!(
+                last(&rig, 10),
+                Some(at_now(SearchOutcome::NotFound)),
+                "{case}"
+            );
+            assert_eq!(added(&rig), Vec::new(), "{case}");
+            assert_eq!(queried(&rig).len(), queries, "{case}");
+        }
+    }
+
+    #[test]
+    fn indexer_failure_records_failed_and_the_pass_goes_on() {
+        let albums = vec![
+            (album(10, "OK Computer", Some(1997)), "Radiohead"),
+            (album(11, "Kid A", Some(2000)), "Radiohead"),
+        ];
+        let indexer = FakeIndexer {
+            fail_search: true,
+            ..FakeIndexer::default()
+        };
+        let store = FakeAlbumStore::default();
+        let rig = album_rig(albums, store, indexer, AlbumRules::default());
+        rig.store
+            .albums
+            .lock()
+            .expect("lock")
+            .push((album(12, "Album 12", Some(2001)), "Radiohead".to_owned()));
+        rig.store.library.lock().expect("lock").push(mbid(12));
+        pass(&rig).expect("pass");
+        assert_eq!(queried(&rig), [mbid(10), mbid(11)]);
+        assert_eq!(last(&rig, 10), Some(at_now(SearchOutcome::Failed)));
+        assert_eq!(last(&rig, 11), Some(at_now(SearchOutcome::Failed)));
+        assert_eq!(added(&rig), Vec::new());
+    }
+
+    #[test]
+    fn rejected_album_add_releases_the_claim() {
+        let rig = rig(vec![(album(10, "OK Computer", Some(1997)), "Radiohead")]);
+        offers(&rig, vec![offer("Radiohead - OK Computer FLAC", 1, 9)]);
+        *rig.client.result.lock().expect("lock") = Some(AddError::Rejected);
+        pass(&rig).expect("pass");
+        assert_eq!(added(&rig), [hash(1)]);
+        assert_eq!(last(&rig, 10), Some(at_now(SearchOutcome::Failed)));
+    }
+
+    #[test]
+    fn album_pass_stops_at_a_store_failure() {
+        let cases = [
+            (
+                "wanted",
+                FakeAlbumStore {
+                    fail_wanted: true,
+                    ..FakeAlbumStore::default()
+                },
+                vec![],
+            ),
+            (
+                "writes",
+                FakeAlbumStore {
+                    fail_writes: true,
+                    ..FakeAlbumStore::default()
+                },
+                vec![mbid(10)],
+            ),
+        ];
+        for (case, store, queries) in cases {
+            let albums = vec![
+                (album(10, "OK Computer", Some(1997)), "Radiohead"),
+                (album(11, "Kid A", Some(2000)), "Radiohead"),
+            ];
+            let rig = album_rig(albums, store, FakeIndexer::default(), AlbumRules::default());
+            let failure = pass(&rig).expect_err(case);
+            assert_eq!(format!("{failure:?}"), "Store", "{case}");
+            assert_eq!(queried(&rig), queries, "{case}");
         }
     }
 }
