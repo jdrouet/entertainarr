@@ -83,14 +83,42 @@ pub trait MusicMetadata: Send + Sync + 'static {
 /// Port to where Artist Subscriptions and their Albums are kept.
 pub trait ArtistStore: Send + Sync + 'static {
     /// In one transaction, stores the Artist under `artist.summary.id` and records each of its
-    /// Albums as covered by it. A new Album is Wanted; a stored one, even one another Artist
-    /// covers, takes the given title and year and keeps its Library state. An Album id repeated in
-    /// the list is stored once, with its last title and year. `false`, nothing changed, if an
-    /// Artist with that id is stored.
+    /// Albums as covered by it, with the same rules as `cover_albums`. `false`, nothing
+    /// changed, if an Artist with that id is stored.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written; nothing is stored then.
     fn insert_artist(&self, artist: &Artist) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    /// In one transaction, records each of `albums` as covered by the stored Artist `id`. A new
+    /// Album is Wanted; a stored one, even one another Artist covers, takes the given title and
+    /// year and keeps its Library state. Albums it already covers and `albums` omits stay
+    /// covered. An id repeated in `albums` is stored once, with its last title and year.
+    /// `false`, nothing changed, if the Artist is not stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written; nothing is stored then.
+    fn cover_albums(
+        &self,
+        id: &MusicBrainzId,
+        albums: &[Album],
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    /// Each stored Artist, ordered by name, then id.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn artists(&self) -> impl Future<Output = Result<Vec<ArtistSummary>, Error>> + Send;
+
+    /// The Albums the stored Artist `id` covers, each with whether it is in the Library, by
+    /// year with unknown years last, then title, then id. `None` if the Artist is not stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn albums(
+        &self,
+        id: &MusicBrainzId,
+    ) -> impl Future<Output = Result<Option<Vec<(Album, bool)>>, Error>> + Send;
 }
 
 #[cfg(test)]
