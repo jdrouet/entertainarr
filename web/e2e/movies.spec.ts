@@ -188,11 +188,16 @@ test('a User subscribes to a Person and gets their Movies', async ({ page }, tes
   await expect(items.filter({ hasText: 'Stub Credit (2021)' })).toContainText('Downloading', {
     timeout: 15_000,
   })
-  const removed = page.waitForResponse(
-    (r) => r.request().method() === 'DELETE' && r.url().includes('/api/person-subscriptions/'),
-  )
+  let deleted = false
+  const removed = page.waitForResponse((r) => {
+    const match =
+      r.request().method() === 'DELETE' && r.url().includes('/api/person-subscriptions/')
+    if (match) deleted = true
+    return match
+  })
   const reloaded = page.waitForResponse(
-    (r) => r.request().method() === 'GET' && r.url().endsWith('/api/movie-subscriptions'),
+    (r) =>
+      deleted && r.request().method() === 'GET' && r.url().endsWith('/api/movie-subscriptions'),
   )
   await page.getByRole('button', { name: 'Remove Stub Director', exact: true }).click()
   expect((await removed).status()).toBe(204)

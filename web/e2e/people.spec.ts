@@ -359,7 +359,7 @@ test('a User removes a Person and both lists reload', async ({ page }, testInfo)
   await expect(heading).toBeFocused()
   expect(fake.deletes).toEqual([{ id: 1, contentType: 'application/json' }])
   expect(fake.peopleGets()).toBe(peopleBefore + 1)
-  expect(fake.gets()).toBe(moviesBefore + 1)
+  await expect.poll(() => fake.gets()).toBe(moviesBefore + 1)
 })
 
 test('removing a Person already gone reloads the lists', async ({ page }, testInfo) => {
@@ -378,7 +378,7 @@ test('removing a Person already gone reloads the lists', async ({ page }, testIn
   await expect(page.getByRole('alert')).toHaveCount(0)
   await expect(page.getByRole('status')).toHaveText('Removed Ann.')
   await expect(heading).toBeFocused()
-  expect(fake.gets()).toBe(moviesBefore + 1)
+  await expect.poll(() => fake.gets()).toBe(moviesBefore + 1)
 })
 
 for (const [name, remove] of [
