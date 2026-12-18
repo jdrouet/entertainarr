@@ -4,6 +4,7 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use entertainarr_core::{
@@ -31,13 +32,13 @@ const LUCENE_WORDS: [&str; 3] = ["AND", "OR", "NOT"];
 #[error(transparent)]
 pub struct Error(#[from] reqwest::Error);
 
-/// Reads Artist and Album data from `MusicBrainz`. The one-request-per-second
-/// limit holds per instance, so build one per process.
-#[derive(Debug)]
+/// Reads Artist and Album data from `MusicBrainz`. The one-request-per-second limit holds
+/// per instance and its clones share it, so build one per process and clone it.
+#[derive(Debug, Clone)]
 pub struct MusicBrainz {
     client: reqwest::Client,
     base_url: String,
-    throttle: Throttle,
+    throttle: Arc<Throttle>,
 }
 
 /// Lets one request start per `interval`. Waiting callers go in arrival order.
@@ -71,10 +72,10 @@ impl MusicBrainz {
                 .timeout(timeout)
                 .build()?,
             base_url: base_url.trim_end_matches('/').to_owned(),
-            throttle: Throttle {
+            throttle: Arc::new(Throttle {
                 interval,
                 last_start: Mutex::new(None),
-            },
+            }),
         })
     }
 
@@ -197,6 +198,41 @@ impl MusicMetadata for MusicBrainz {
         }
         Ok(Some(Artist { summary, albums }))
     }
+
+    async fn track_counts(&self, album: &MusicBrainzId) -> Result<Vec<u32>, CoreError> {
+        let mut counts = Vec::new();
+        let mut offset = 0_usize;
+        loop {
+            let offset_text = offset.to_string();
+            let query = [
+                ("release-group", album.as_str()),
+                ("inc", "media"),
+                ("limit", "100"),
+                ("offset", offset_text.as_str()),
+            ];
+            let response = self.get("/ws/2/release", &query).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            let page: ReleasePage = decode(response).await?;
+            if page.releases.is_empty() {
+                break;
+            }
+            offset += page.releases.len();
+            for release in &page.releases {
+                let total = release
+                    .media
+                    .iter()
+                    .try_fold(0_u32, |total, medium| total.checked_add(medium.track_count))
+                    .ok_or(CoreError::Metadata)?;
+                counts.push(total);
+            }
+            if offset >= page.release_count {
+                break;
+            }
+        }
+        Ok(counts)
+    }
 }
 
 #[derive(Deserialize)]
@@ -220,6 +256,24 @@ struct RawReleaseGroup {
     #[serde(default)]
     secondary_types: Vec<String>,
     first_release_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct ReleasePage {
+    release_count: usize,
+    releases: Vec<RawRelease>,
+}
+
+#[derive(Deserialize)]
+struct RawRelease {
+    media: Vec<RawMedium>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct RawMedium {
+    track_count: u32,
 }
 
 #[derive(Deserialize)]
@@ -286,6 +340,12 @@ mod tests {
             "primary-type":"Album","secondary-types":[],"first-release-date":"20x7-10-10"},
         {"id":"3d4e5f6a-5555-4555-8555-555555555555","title":"The Bends",
             "primary-type":"Album","secondary-types":[]}]}"#;
+
+    const RELEASES_ONE: &str = r#"{"release-count":3,"releases":[
+        {"id":"r1","media":[{"track-count":10},{"track-count":2}]},
+        {"id":"r2","media":[{"track-count":9}]}]}"#;
+    const RELEASES_TWO: &str = r#"{"release-count":3,"releases":[
+        {"id":"r3","media":[{"track-count":14}]}]}"#;
 
     type Route = (u16, &'static str);
 
@@ -402,6 +462,18 @@ mod tests {
         [
             ("artist", RADIOHEAD),
             ("type", "album"),
+            ("limit", "100"),
+            ("offset", offset),
+            ("fmt", "json"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .to_vec()
+    }
+
+    fn releases_query(offset: &str) -> Vec<(String, String)> {
+        [
+            ("release-group", KID_A),
+            ("inc", "media"),
             ("limit", "100"),
             ("offset", offset),
             ("fmt", "json"),
@@ -736,5 +808,98 @@ mod tests {
             within(client.artist(&id(RADIOHEAD))).await,
             Err(CoreError::Metadata)
         ));
+    }
+
+    #[tokio::test]
+    async fn track_counts_span_pages_and_add_up_media() {
+        let stub = stub(vec![(200, RELEASES_ONE), (200, RELEASES_TWO)]).await;
+        let counts = within(stub.client().track_counts(&id(KID_A)))
+            .await
+            .expect("counts");
+        assert_eq!(counts, [12, 9, 14]);
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 2);
+        for (request, offset) in [(&requests[0], "0"), (&requests[1], "2")] {
+            assert_eq!(request.target.split('?').next(), Some("/ws/2/release"));
+            assert_eq!(query_pairs(&request.target), releases_query(offset));
+        }
+    }
+
+    #[tokio::test]
+    async fn release_without_media_counts_zero_and_empty_page_ends_listing() {
+        let stub = stub(vec![
+            (200, r#"{"release-count":5,"releases":[{"media":[]}]}"#),
+            (200, r#"{"release-count":5,"releases":[]}"#),
+        ])
+        .await;
+        let counts = within(stub.client().track_counts(&id(KID_A)))
+            .await
+            .expect("counts");
+        assert_eq!(counts, [0]);
+        assert_eq!(stub.finish().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unknown_album_has_no_track_counts() {
+        let stub = stub(vec![(404, r#"{"error":"Not Found"}"#)]).await;
+        let counts = within(stub.client().track_counts(&id(KID_A)))
+            .await
+            .expect("counts");
+        assert_eq!(counts, Vec::<u32>::new());
+        assert_eq!(stub.finish().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn track_count_failures_are_metadata_errors() {
+        let rows: [(&str, Vec<Route>); 8] = [
+            (
+                "track counts overflow",
+                vec![(
+                    200,
+                    r#"{"release-count":1,"releases":[{"media":[{"track-count":4294967295},{"track-count":4294967295}]}]}"#,
+                )],
+            ),
+            ("500", vec![(500, RELEASES_ONE)]),
+            ("not JSON", vec![(200, "not json")]),
+            ("no releases", vec![(200, r#"{"release-count":0}"#)]),
+            ("no release-count", vec![(200, r#"{"releases":[]}"#)]),
+            (
+                "release without media",
+                vec![(200, r#"{"release-count":1,"releases":[{}]}"#)],
+            ),
+            (
+                "medium without track-count",
+                vec![(200, r#"{"release-count":1,"releases":[{"media":[{}]}]}"#)],
+            ),
+            (
+                "second page 500",
+                vec![(200, RELEASES_ONE), (500, RELEASES_TWO)],
+            ),
+        ];
+        for (name, routes) in rows {
+            let stub = stub(routes).await;
+            let result = within(stub.client().track_counts(&id(KID_A))).await;
+            assert!(matches!(result, Err(CoreError::Metadata)), "{name}");
+            stub.finish().await;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        drop(listener);
+        let client = MusicBrainz::with_limits(&base_url, TIMEOUT, Duration::ZERO).expect("client");
+        assert!(matches!(
+            within(client.track_counts(&id(KID_A))).await,
+            Err(CoreError::Metadata)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clones_share_the_request_limit() {
+        let a = MusicBrainz::new("http://127.0.0.1:9").expect("client");
+        let b = a.clone();
+        let start = Instant::now();
+        a.throttle.ready().await;
+        b.throttle.ready().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 }

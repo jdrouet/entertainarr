@@ -82,6 +82,16 @@ pub trait MusicMetadata: Send + Sync + 'static {
         &self,
         id: &MusicBrainzId,
     ) -> impl Future<Output = Result<Option<Artist>, Error>> + Send;
+
+    /// One track total per release of the Album's release group, in source order: each total adds
+    /// up the release's media. An Album the source does not know gives an empty list.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn track_counts(
+        &self,
+        album: &MusicBrainzId,
+    ) -> impl Future<Output = Result<Vec<u32>, Error>> + Send;
 }
 
 /// Port to where Artist Subscriptions and their Albums are kept.
@@ -437,6 +447,9 @@ mod tests {
                 .iter()
                 .find(|(asked, _)| asked == id)
                 .map(|(_, artist)| artist.clone()))
+        }
+        async fn track_counts(&self, _album: &MusicBrainzId) -> Result<Vec<u32>, Error> {
+            Ok(vec![])
         }
     }
 

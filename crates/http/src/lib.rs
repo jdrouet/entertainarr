@@ -1521,6 +1521,9 @@ mod tests {
                 .find(|(known, _)| known == id)
                 .map(|(_, artist)| artist.clone()))
         }
+        async fn track_counts(&self, _album: &MusicBrainzId) -> Result<Vec<u32>, Error> {
+            Ok(vec![])
+        }
     }
 
     #[derive(Clone, Default)]

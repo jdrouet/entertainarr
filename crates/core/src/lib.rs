@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 
 pub use downloads::{Download, Downloads, Pause};
 pub use imports::{
-    DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, main_video,
-    track_stems,
+    DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, album_tracks,
+    cover_art, main_video, track_stems,
 };
 pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
