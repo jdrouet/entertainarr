@@ -121,9 +121,439 @@ pub trait ArtistStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Vec<(Album, bool)>>, Error>> + Send;
 }
 
+/// Search for Artists, subscribe to them and list their Albums.
+#[derive(Debug)]
+pub struct Artists<M, S> {
+    metadata: M,
+    store: S,
+}
+
+impl<M: MusicMetadata, S: ArtistStore> Artists<M, S> {
+    #[must_use]
+    pub fn new(metadata: M, store: S) -> Self {
+        Self { metadata, store }
+    }
+
+    /// Searches the source for Artists matching the trimmed query.
+    ///
+    /// # Errors
+    /// `EmptyQuery` for a blank query, before the source is asked, or a metadata error.
+    pub async fn search(&self, query: &str) -> Result<Vec<ArtistSummary>, Error> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(Error::EmptyQuery);
+        }
+        self.metadata.search_artists(query).await
+    }
+
+    /// Subscribes to an Artist and their Albums, each Wanted until it is in the Library. Returns
+    /// the id the Artist is stored under, the source's current one, and whether it is new.
+    ///
+    /// # Errors
+    /// `UnknownArtist`, or a metadata or store error; nothing is stored on error.
+    pub async fn subscribe(&self, id: &MusicBrainzId) -> Result<(MusicBrainzId, bool), Error> {
+        let artist = self
+            .metadata
+            .artist(id)
+            .await?
+            .ok_or(Error::UnknownArtist)?;
+        let created = self.store.insert_artist(&artist).await?;
+        Ok((artist.summary.id, created))
+    }
+
+    /// The subscribed Artists, ordered by name, then id.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn list(&self) -> Result<Vec<ArtistSummary>, Error> {
+        self.store.artists().await
+    }
+
+    /// A subscribed Artist's Albums, each with whether it is in the Library (else Wanted), by
+    /// year with unknown years last, then title, then id.
+    ///
+    /// # Errors
+    /// `UnknownArtist` if the Artist is not subscribed, or a store error.
+    pub async fn albums(&self, id: &MusicBrainzId) -> Result<Vec<(Album, bool)>, Error> {
+        self.store.albums(id).await?.ok_or(Error::UnknownArtist)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+    use crate::block_on;
+
+    fn mbid(n: u32) -> MusicBrainzId {
+        MusicBrainzId::parse(&format!("00000000-0000-4000-8000-{n:012}")).expect("id")
+    }
+
+    fn summary(n: u32, name: &str) -> ArtistSummary {
+        ArtistSummary {
+            id: mbid(n),
+            name: name.to_owned(),
+            kind: None,
+            country: None,
+            disambiguation: None,
+        }
+    }
+
+    fn album(n: u32, title: &str, year: Option<u16>) -> Album {
+        Album {
+            id: mbid(n),
+            title: title.to_owned(),
+            year,
+        }
+    }
+
+    fn artist(n: u32, name: &str, albums: Vec<Album>) -> Artist {
+        Artist {
+            summary: summary(n, name),
+            albums,
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeMusicMetadata {
+        found: Vec<ArtistSummary>,
+        artists: Vec<(MusicBrainzId, Artist)>,
+        queries: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl MusicMetadata for FakeMusicMetadata {
+        async fn search_artists(&self, query: &str) -> Result<Vec<ArtistSummary>, Error> {
+            self.queries.lock().expect("lock").push(query.to_owned());
+            if self.fail {
+                return Err(Error::Metadata);
+            }
+            Ok(self.found.clone())
+        }
+        async fn artist(&self, id: &MusicBrainzId) -> Result<Option<Artist>, Error> {
+            if self.fail {
+                return Err(Error::Metadata);
+            }
+            Ok(self
+                .artists
+                .iter()
+                .find(|(asked, _)| asked == id)
+                .map(|(_, artist)| artist.clone()))
+        }
+    }
+
+    fn source(artists: Vec<Artist>) -> FakeMusicMetadata {
+        FakeMusicMetadata {
+            artists: artists
+                .into_iter()
+                .map(|artist| (artist.summary.id.clone(), artist))
+                .collect(),
+            ..FakeMusicMetadata::default()
+        }
+    }
+
+    type StoredArtist = (ArtistSummary, Vec<MusicBrainzId>);
+
+    #[derive(Clone, Default)]
+    struct FakeArtistStore {
+        artists: Arc<Mutex<Vec<StoredArtist>>>,
+        albums: Arc<Mutex<Vec<(Album, bool)>>>,
+        fail_reads: bool,
+        fail_writes: bool,
+    }
+
+    fn cover(stored: &mut Vec<(Album, bool)>, covered: &mut Vec<MusicBrainzId>, albums: &[Album]) {
+        for album in albums {
+            match stored.iter_mut().find(|(a, _)| a.id == album.id) {
+                Some((a, _)) => {
+                    a.title.clone_from(&album.title);
+                    a.year = album.year;
+                }
+                None => stored.push((album.clone(), false)),
+            }
+            if !covered.contains(&album.id) {
+                covered.push(album.id.clone());
+            }
+        }
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl ArtistStore for FakeArtistStore {
+        async fn insert_artist(&self, artist: &Artist) -> Result<bool, Error> {
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let mut artists = self.artists.lock().expect("lock");
+            if artists.iter().any(|(s, _)| s.id == artist.summary.id) {
+                return Ok(false);
+            }
+            let mut covered = Vec::new();
+            cover(
+                &mut self.albums.lock().expect("lock"),
+                &mut covered,
+                &artist.albums,
+            );
+            artists.push((artist.summary.clone(), covered));
+            Ok(true)
+        }
+        async fn cover_albums(&self, id: &MusicBrainzId, albums: &[Album]) -> Result<bool, Error> {
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let mut artists = self.artists.lock().expect("lock");
+            let Some((_, covered)) = artists.iter_mut().find(|(s, _)| s.id == *id) else {
+                return Ok(false);
+            };
+            cover(&mut self.albums.lock().expect("lock"), covered, albums);
+            Ok(true)
+        }
+        async fn artists(&self) -> Result<Vec<ArtistSummary>, Error> {
+            if self.fail_reads {
+                return Err(Error::Store);
+            }
+            let mut found: Vec<_> = self
+                .artists
+                .lock()
+                .expect("lock")
+                .iter()
+                .map(|(s, _)| s.clone())
+                .collect();
+            found.sort_by_key(|a| (a.name.clone(), a.id.as_str().to_owned()));
+            Ok(found)
+        }
+        async fn albums(&self, id: &MusicBrainzId) -> Result<Option<Vec<(Album, bool)>>, Error> {
+            if self.fail_reads {
+                return Err(Error::Store);
+            }
+            let artists = self.artists.lock().expect("lock");
+            let Some((_, covered)) = artists.iter().find(|(s, _)| s.id == *id) else {
+                return Ok(None);
+            };
+            let mut found: Vec<_> = self
+                .albums
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(a, _)| covered.contains(&a.id))
+                .cloned()
+                .collect();
+            found.sort_by_key(|(a, _)| {
+                (
+                    a.year.is_none(),
+                    a.year,
+                    a.title.clone(),
+                    a.id.as_str().to_owned(),
+                )
+            });
+            Ok(Some(found))
+        }
+    }
+
+    type TestArtists = Artists<FakeMusicMetadata, FakeArtistStore>;
+
+    fn artists_on(metadata: &FakeMusicMetadata, store: &FakeArtistStore) -> TestArtists {
+        Artists::new(metadata.clone(), store.clone())
+    }
+
+    fn put_in_library(store: &FakeArtistStore, n: u32) {
+        let id = mbid(n);
+        for (album, in_library) in store.albums.lock().expect("lock").iter_mut() {
+            if album.id == id {
+                *in_library = true;
+            }
+        }
+    }
+
+    #[test]
+    fn search_sends_the_trimmed_query_and_returns_matches() {
+        let metadata = FakeMusicMetadata {
+            found: vec![summary(2, "Radiohead"), summary(1, "Radiohead")],
+            ..FakeMusicMetadata::default()
+        };
+        let artists = artists_on(&metadata, &FakeArtistStore::default());
+        let found = block_on(artists.search("  radiohead \n")).expect("search");
+        assert_eq!(found, metadata.found);
+        assert_eq!(*metadata.queries.lock().expect("lock"), ["radiohead"]);
+    }
+
+    #[test]
+    fn blank_search_is_refused_without_asking_the_source() {
+        let metadata = FakeMusicMetadata::default();
+        let artists = artists_on(&metadata, &FakeArtistStore::default());
+        for query in ["", " \t\n "] {
+            assert!(matches!(
+                block_on(artists.search(query)),
+                Err(Error::EmptyQuery)
+            ));
+        }
+        assert!(metadata.queries.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn search_failure_reaches_the_caller() {
+        let metadata = FakeMusicMetadata {
+            fail: true,
+            ..FakeMusicMetadata::default()
+        };
+        let artists = artists_on(&metadata, &FakeArtistStore::default());
+        assert!(matches!(
+            block_on(artists.search("radiohead")),
+            Err(Error::Metadata)
+        ));
+    }
+
+    fn radiohead(albums: Vec<Album>) -> Artist {
+        artist(1, "Radiohead", albums)
+    }
+
+    #[test]
+    fn subscribing_stores_the_artist_with_their_albums_wanted_until_in_the_library() {
+        let metadata = source(vec![
+            radiohead(vec![
+                album(11, "Kid A", Some(2000)),
+                album(12, "Amnesiac", None),
+                album(10, "OK Computer", Some(1997)),
+            ]),
+            artist(2, "Muse", vec![album(20, "Showbiz", Some(1999))]),
+        ]);
+        let store = FakeArtistStore::default();
+        let artists = artists_on(&metadata, &store);
+        assert_eq!(
+            block_on(artists.subscribe(&mbid(1))).expect("subscribe"),
+            (mbid(1), true)
+        );
+        assert_eq!(
+            block_on(artists.list()).expect("list"),
+            [summary(1, "Radiohead")]
+        );
+        put_in_library(&store, 11);
+        assert_eq!(
+            block_on(artists.albums(&mbid(1))).expect("albums"),
+            [
+                (album(10, "OK Computer", Some(1997)), false),
+                (album(11, "Kid A", Some(2000)), true),
+                (album(12, "Amnesiac", None), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn subscribing_again_keeps_one_subscription() {
+        let metadata = source(vec![radiohead(Vec::new())]);
+        let artists = artists_on(&metadata, &FakeArtistStore::default());
+        assert_eq!(
+            block_on(artists.subscribe(&mbid(1))).expect("first"),
+            (mbid(1), true)
+        );
+        assert_eq!(
+            block_on(artists.subscribe(&mbid(1))).expect("second"),
+            (mbid(1), false)
+        );
+        assert_eq!(
+            block_on(artists.list()).expect("list"),
+            [summary(1, "Radiohead")]
+        );
+    }
+
+    #[test]
+    fn subscribing_to_a_merged_artist_stores_it_under_its_current_id() {
+        let merged = artist(5, "Radiohead", vec![album(10, "OK Computer", Some(1997))]);
+        let metadata = FakeMusicMetadata {
+            artists: vec![(mbid(1), merged.clone()), (mbid(5), merged)],
+            ..FakeMusicMetadata::default()
+        };
+        let artists = artists_on(&metadata, &FakeArtistStore::default());
+        assert_eq!(
+            block_on(artists.subscribe(&mbid(1))).expect("subscribe"),
+            (mbid(5), true)
+        );
+        assert_eq!(
+            block_on(artists.list()).expect("list"),
+            [summary(5, "Radiohead")]
+        );
+        assert!(matches!(
+            block_on(artists.albums(&mbid(1))),
+            Err(Error::UnknownArtist)
+        ));
+        assert_eq!(
+            block_on(artists.subscribe(&mbid(5))).expect("again"),
+            (mbid(5), false)
+        );
+        assert_eq!(block_on(artists.list()).expect("list").len(), 1);
+    }
+
+    #[test]
+    fn subscribe_failures_reach_the_caller() {
+        let known = source(vec![radiohead(Vec::new())]);
+        let store = FakeArtistStore::default();
+        let failing_source = FakeMusicMetadata {
+            fail: true,
+            ..known.clone()
+        };
+        assert!(matches!(
+            block_on(artists_on(&failing_source, &store).subscribe(&mbid(1))),
+            Err(Error::Metadata)
+        ));
+        assert!(store.artists.lock().expect("lock").is_empty());
+
+        let failing_store = FakeArtistStore {
+            fail_writes: true,
+            ..FakeArtistStore::default()
+        };
+        assert!(matches!(
+            block_on(artists_on(&known, &failing_store).subscribe(&mbid(1))),
+            Err(Error::Store)
+        ));
+    }
+
+    #[test]
+    fn an_unknown_artist_cannot_be_subscribed_or_listed() {
+        let metadata = source(vec![artist(
+            2,
+            "Muse",
+            vec![album(20, "Showbiz", Some(1999))],
+        )]);
+        let artists = artists_on(&metadata, &FakeArtistStore::default());
+        assert!(matches!(
+            block_on(artists.subscribe(&mbid(1))),
+            Err(Error::UnknownArtist)
+        ));
+        block_on(artists.subscribe(&mbid(2))).expect("subscribe");
+        assert_eq!(
+            block_on(artists.list()).expect("list"),
+            [summary(2, "Muse")]
+        );
+        assert!(matches!(
+            block_on(artists.albums(&mbid(1))),
+            Err(Error::UnknownArtist)
+        ));
+        assert_eq!(
+            block_on(artists.albums(&mbid(2))).expect("albums"),
+            [(album(20, "Showbiz", Some(1999)), false)]
+        );
+    }
+
+    #[test]
+    fn store_read_failures_reach_the_caller() {
+        let store = FakeArtistStore {
+            fail_reads: true,
+            ..FakeArtistStore::default()
+        };
+        let artists = artists_on(&FakeMusicMetadata::default(), &store);
+        assert!(matches!(block_on(artists.list()), Err(Error::Store)));
+        assert!(matches!(
+            block_on(artists.albums(&mbid(1))),
+            Err(Error::Store)
+        ));
+    }
 
     #[test]
     fn musicbrainz_id_is_a_uuid_kept_lowercase() {

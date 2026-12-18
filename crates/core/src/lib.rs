@@ -30,7 +30,7 @@ pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
 };
-pub use music::{Album, Artist, ArtistStore, ArtistSummary, MusicBrainzId, MusicMetadata};
+pub use music::{Album, Artist, ArtistStore, ArtistSummary, Artists, MusicBrainzId, MusicMetadata};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, MovieName, MovieQuery, Release,
     ReleaseRules, Resolution, ShowName, Torrent, TorrentClient, TorrentSource,
@@ -96,6 +96,9 @@ pub enum Error {
     /// The metadata source has no Person with this id.
     #[error("unknown Person")]
     UnknownPerson,
+    /// No Artist has this id: the source has none, or none is subscribed.
+    #[error("unknown Artist")]
+    UnknownArtist,
     /// The metadata source failed.
     #[error("metadata source failed")]
     Metadata,
