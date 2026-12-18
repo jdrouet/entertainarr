@@ -124,8 +124,8 @@ fn spawn_schedules(
     movies: &Arc<Movies<Tmdb, Sqlite, Prowlarr, QBittorrent, Spacing>>,
     downloads: &Arc<Downloads<Sqlite, Prowlarr, QBittorrent>>,
     movie_downloads: &Arc<MovieDownloads<Sqlite, Prowlarr, QBittorrent>>,
-    search_interval: Duration,
-    spacing: Spacing,
+    artists: &Arc<Artists<MusicBrainz, Sqlite>>,
+    (search_interval, spacing): (Duration, Spacing),
 ) {
     tokio::spawn(scheduled(
         Arc::clone(&schedule),
@@ -148,6 +148,18 @@ fn spawn_schedules(
             move || {
                 let movies = Arc::clone(&movies);
                 async move { movies.refresh_all().await }
+            }
+        },
+    ));
+    tokio::spawn(scheduled(
+        Arc::clone(&schedule),
+        Job::ArtistRefresh,
+        Duration::from_secs(REFRESH_INTERVAL_SECS),
+        {
+            let artists = Arc::clone(artists);
+            move || {
+                let artists = Arc::clone(&artists);
+                async move { artists.refresh().await.err().into_iter().collect() }
             }
         },
     ));
@@ -249,8 +261,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         &movies,
         &downloads,
         &movie_downloads,
-        config.search_interval,
-        Spacing(config.search_spacing),
+        &artists,
+        (config.search_interval, Spacing(config.search_spacing)),
     );
     spawn_imports(imports, movie_imports);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;

@@ -13,6 +13,8 @@ pub enum Job {
     Refresh,
     /// Refreshing subscribed Movies from the metadata source.
     MovieRefresh,
+    /// Refreshing subscribed Artists from the metadata source.
+    ArtistRefresh,
     /// Searching for missing Episodes.
     Search,
 }
@@ -24,6 +26,7 @@ impl Job {
         match self {
             Self::Refresh => "refresh",
             Self::MovieRefresh => "movie_refresh",
+            Self::ArtistRefresh => "artist_refresh",
             Self::Search => "search",
         }
     }
