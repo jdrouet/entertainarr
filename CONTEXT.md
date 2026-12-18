@@ -53,6 +53,10 @@ _Avoid_: follow, watchlist, monitor
 A Subscription to a Person; it covers the Movies of the Person's Credits.
 _Avoid_: follow
 
+**Artist Subscription**:
+A Subscription to an Artist; it covers the Artist's Albums.
+_Avoid_: follow
+
 **Library**:
 The media files the household owns, shared by every User.
 _Avoid_: collection, media folder
