@@ -92,8 +92,9 @@ pub trait ArtistStore: Send + Sync + 'static {
 
     /// In one transaction, records each of `albums` as covered by the stored Artist `id`. A new
     /// Album is Wanted; a stored one, even one another Artist covers, takes the given title and
-    /// year and keeps its Library state. An id repeated in `albums` is stored once, with its
-    /// last title and year. `false`, nothing changed, if the Artist is not stored.
+    /// year and keeps its Library state. Albums it already covers and `albums` omits stay
+    /// covered. An id repeated in `albums` is stored once, with its last title and year.
+    /// `false`, nothing changed, if the Artist is not stored.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written; nothing is stored then.

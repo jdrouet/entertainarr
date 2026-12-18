@@ -3978,6 +3978,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn covering_albums_without_artist_tables_is_a_store_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let stored = artist(1, "One", vec![album(10, "Ten", None)]);
+        assert!(store.insert_artist(&stored).await.expect("insert"));
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "DROP TABLE artist_albums; DROP TABLE albums; DROP TABLE artists",
+        )
+        .await;
+
+        let covered = store
+            .cover_albums(&mbid(1), &[album(11, "Eleven", None)])
+            .await;
+
+        assert!(matches!(covered, Err(CoreError::Store)));
+    }
+
+    #[tokio::test]
     async fn a_failed_artist_write_stores_nothing() {
         for (table, column, id) in [
             ("artists", "mbid", 1),
