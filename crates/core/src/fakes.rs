@@ -384,6 +384,47 @@ impl AlbumStore for FakeAlbumStore {
         }
         Ok(())
     }
+    async fn mark_album_imported(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        _needs_check: bool,
+    ) -> Result<bool, Error> {
+        if self.fail_writes {
+            return Err(Error::Store);
+        }
+        let mut library = self.library.lock().expect("lock");
+        let mut searches = self.searches.lock().expect("lock");
+        let claimed = searches
+            .iter_mut()
+            .find(|(s, last)| s == id && last.outcome == SearchOutcome::Sent(hash.clone()));
+        let Some((_, last)) = claimed.filter(|_| !library.contains(id)) else {
+            return Ok(false);
+        };
+        last.import_error = None;
+        library.push(id.clone());
+        Ok(true)
+    }
+    async fn record_album_import_failure(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        error: &str,
+    ) -> Result<(), Error> {
+        if self.fail_writes {
+            return Err(Error::Store);
+        }
+        let in_library = self.library.lock().expect("lock").contains(id);
+        let mut searches = self.searches.lock().expect("lock");
+        if !in_library
+            && let Some((_, last)) = searches
+                .iter_mut()
+                .find(|(s, last)| s == id && last.outcome == SearchOutcome::Sent(hash.clone()))
+        {
+            last.import_error = Some(error.to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// Offers `results[(season, number)]` for each query. A torrent link is a number `n`, and its

@@ -77,6 +77,10 @@ _Avoid_: torrent, result
 Moving a completed download into the Library under its canonical name and folder.
 _Avoid_: post-processing, move
 
+**Needs check**:
+An Album in the Library whose track count matches none of its MusicBrainz releases; a User should check it.
+_Avoid_: flagged, suspicious
+
 **Watched**:
 A per-User mark that the User has seen an Episode or Movie.
 _Avoid_: seen, played
