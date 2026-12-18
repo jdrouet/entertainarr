@@ -40,7 +40,7 @@ A music act, identified by its MusicBrainz id.
 _Avoid_: band, musician
 
 **Album**:
-A release group of an Artist, identified by its MusicBrainz id.
+A release group of an Artist with primary type Album and no secondary type (so no live album or compilation), identified by its MusicBrainz id.
 _Avoid_: record, release
 
 ### Library

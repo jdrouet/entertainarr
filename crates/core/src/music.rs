@@ -42,6 +42,22 @@ pub struct ArtistSummary {
     pub disambiguation: Option<String>,
 }
 
+/// An Artist's release group with primary type Album and no secondary type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Album {
+    pub id: MusicBrainzId,
+    pub title: String,
+    /// Year of its first release, if the source knows it.
+    pub year: Option<u16>,
+}
+
+/// An Artist and their Albums, in the source's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artist {
+    pub summary: ArtistSummary,
+    pub albums: Vec<Album>,
+}
+
 /// Port to the source of Artist and Album data (ADR-0005).
 pub trait MusicMetadata: Send + Sync + 'static {
     /// The query arrives trimmed and non-empty. No match is `Ok` with an empty list.
@@ -52,6 +68,16 @@ pub trait MusicMetadata: Send + Sync + 'static {
         &self,
         query: &str,
     ) -> impl Future<Output = Result<Vec<ArtistSummary>, Error>> + Send;
+
+    /// `Ok(None)` if the source has no Artist with this id. The returned Artist carries the
+    /// source's current id, which differs from `id` when the Artist was merged.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn artist(
+        &self,
+        id: &MusicBrainzId,
+    ) -> impl Future<Output = Result<Option<Artist>, Error>> + Send;
 }
 
 #[cfg(test)]
