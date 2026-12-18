@@ -1,6 +1,6 @@
 //! Artists and their Albums, from `MusicBrainz`.
 
-use crate::{CountryCode, Error};
+use crate::{CountryCode, Error, InfoHash, LastSearch};
 
 const ID_LEN: usize = 36;
 const HYPHENS: [usize; 4] = [8, 13, 18, 23];
@@ -130,6 +130,48 @@ pub trait AlbumStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be read or holds an unreadable row.
     fn wanted_albums(&self) -> impl Future<Output = Result<Vec<(Album, String)>, Error>> + Send;
+    /// Each Album's last search, in no set order; never-searched Albums are absent.
+    /// `import_error` is always `None`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn album_searches(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(MusicBrainzId, LastSearch)>, Error>> + Send;
+    /// Records a `NotFound` or `Failed` search. A claimed Album and an unknown one are left
+    /// as they were, with `Ok`.
+    ///
+    /// # Errors
+    /// `Store` for a `Sent` outcome, because only a claim sets a hash, or if the store fails.
+    fn record_album_search(
+        &self,
+        id: &MusicBrainzId,
+        search: &LastSearch,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Atomically claims the Album under `hash`; `true` only for the one caller that finds it
+    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Album.
+    /// A won claim records `Sent(hash)` at `at`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn claim_album_download(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Gives up a claim after a failed add: if the Album is claimed under `hash` and not in the
+    /// Library, clears the claim and records a `Failed` search at `at`. Any other Album is left
+    /// as it was.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn release_album_download(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Search for Artists, subscribe to them and list their Albums.

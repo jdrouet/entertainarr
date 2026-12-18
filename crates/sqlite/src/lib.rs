@@ -964,6 +964,97 @@ impl AlbumStore for Sqlite {
             })
             .collect()
     }
+
+    async fn album_searches(&self) -> Result<Vec<(MusicBrainzId, LastSearch)>, CoreError> {
+        let rows: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT mbid, searched_at, search_failed, torrent_hash FROM albums \
+             WHERE searched_at IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(id, at, failed, hash)| {
+                let outcome = match (hash, failed) {
+                    (Some(hash), 0) => {
+                        SearchOutcome::Sent(InfoHash::parse(&hash).ok_or(CoreError::Store)?)
+                    }
+                    (None, 0) => SearchOutcome::NotFound,
+                    (None, 1) => SearchOutcome::Failed,
+                    _ => return Err(CoreError::Store),
+                };
+                Ok((
+                    music_id(&id)?,
+                    LastSearch {
+                        at,
+                        outcome,
+                        import_error: None,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    async fn record_album_search(
+        &self,
+        id: &MusicBrainzId,
+        search: &LastSearch,
+    ) -> Result<(), CoreError> {
+        let failed = match search.outcome {
+            SearchOutcome::NotFound => 0,
+            SearchOutcome::Failed => 1,
+            SearchOutcome::Sent(_) => return Err(CoreError::Store),
+        };
+        sqlx::query(
+            "UPDATE albums SET searched_at = ?1, search_failed = ?2 \
+             WHERE mbid = ?3 AND torrent_hash IS NULL",
+        )
+        .bind(search.at)
+        .bind(failed)
+        .bind(id.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
+
+    async fn claim_album_download(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> Result<bool, CoreError> {
+        sqlx::query(
+            "UPDATE albums SET torrent_hash = ?1, searched_at = ?2, search_failed = 0 \
+             WHERE mbid = ?3 AND torrent_hash IS NULL",
+        )
+        .bind(hash.as_str())
+        .bind(at)
+        .bind(id.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(store_err)
+    }
+
+    async fn release_album_download(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE albums SET torrent_hash = NULL, search_failed = 1, searched_at = ?1 \
+             WHERE mbid = ?2 AND torrent_hash = ?3 AND in_library = 0",
+        )
+        .bind(at)
+        .bind(id.as_str())
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
 }
 
 async fn cover_artist(
@@ -1244,8 +1335,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 13);
-        assert_eq!(succeeded, 13);
+        assert_eq!(applied, 14);
+        assert_eq!(succeeded, 14);
     }
 
     #[tokio::test]
@@ -4371,5 +4462,271 @@ mod tests {
         assert_eq!(count(&path, "SELECT COUNT(*) FROM albums").await, 0);
         let new = artist(1, "One", vec![album(10, "Ten", None)]);
         assert!(store.insert_artist(&new).await.expect("insert"));
+    }
+
+    async fn store_with_albums(ns: &[u8]) -> (tempfile::TempDir, std::path::PathBuf, Sqlite) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = Sqlite::open(&path).await.expect("open");
+        let albums = ns.iter().map(|&n| album(n, "A", None)).collect();
+        assert!(
+            store
+                .insert_artist(&artist(1, "One", albums))
+                .await
+                .expect("insert")
+        );
+        (dir, path, store)
+    }
+
+    async fn album_searches_sorted(store: &Sqlite) -> Vec<(MusicBrainzId, LastSearch)> {
+        let mut found = store.album_searches().await.expect("searches");
+        found.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        found
+    }
+
+    async fn claim_album(store: &Sqlite, n: u8, hash: char, at: i64) -> bool {
+        store
+            .claim_album_download(&mbid(n), &infohash(hash), at)
+            .await
+            .expect("claim")
+    }
+
+    fn sent(n: u8, at_seconds: i64, hash: char) -> (MusicBrainzId, LastSearch) {
+        (mbid(n), at(at_seconds, SearchOutcome::Sent(infohash(hash))))
+    }
+
+    #[tokio::test]
+    async fn album_searches_migration_keeps_existing_albums() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0014").await;
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO artists (mbid, name) VALUES ('{}', 'One'); \
+                 INSERT INTO albums (mbid, title, in_library) VALUES ('{}', 'Ten', 0); \
+                 INSERT INTO albums (mbid, title, in_library) VALUES ('{}', 'Eleven', 1); \
+                 INSERT INTO artist_albums (artist_id, album_id) VALUES ('{}', '{}'); \
+                 INSERT INTO artist_albums (artist_id, album_id) VALUES ('{}', '{}')",
+                sid(1),
+                sid(10),
+                sid(11),
+                sid(1),
+                sid(10),
+                sid(1),
+                sid(11)
+            ),
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+
+        assert_eq!(
+            store.wanted_albums().await.expect("wanted"),
+            [(album(10, "Ten", None), "One".to_owned())]
+        );
+        assert_eq!(album_searches_sorted(&store).await, []);
+        let defaulted = count(&path, "SELECT COUNT(*) FROM albums WHERE search_failed = 0").await;
+        assert_eq!(defaulted, 2);
+        let indexed = count(
+            &path,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+             AND name = 'artist_albums_album' AND tbl_name = 'artist_albums'",
+        )
+        .await;
+        assert_eq!(indexed, 1);
+        assert!(claim_album(&store, 10, 'a', 5).await);
+        assert_eq!(album_searches_sorted(&store).await, [sent(10, 5, 'a')]);
+    }
+
+    #[tokio::test]
+    async fn album_last_search_round_trips_each_outcome() {
+        let (_dir, _path, store) = store_with_albums(&[10, 11, 12, 13]).await;
+        store
+            .record_album_search(&mbid(10), &at(10, SearchOutcome::NotFound))
+            .await
+            .expect("record");
+        store
+            .record_album_search(&mbid(11), &at(20, SearchOutcome::Failed))
+            .await
+            .expect("record");
+        assert!(claim_album(&store, 12, 'c', 30).await);
+        assert_eq!(
+            album_searches_sorted(&store).await,
+            [
+                (mbid(10), at(10, SearchOutcome::NotFound)),
+                (mbid(11), at(20, SearchOutcome::Failed)),
+                sent(12, 30, 'c'),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn album_search_record_leaves_a_claimed_album_and_refuses_sent() {
+        let (_dir, _path, store) = store_with_albums(&[10, 11]).await;
+        assert!(claim_album(&store, 10, 'a', 5).await);
+        store
+            .record_album_search(&mbid(10), &at(50, SearchOutcome::Failed))
+            .await
+            .expect("claimed");
+        assert_eq!(album_searches_sorted(&store).await, [sent(10, 5, 'a')]);
+
+        let refused = store
+            .record_album_search(&mbid(11), &at(9, SearchOutcome::Sent(infohash('b'))))
+            .await;
+        assert!(matches!(refused, Err(CoreError::Store)));
+        assert_eq!(album_searches_sorted(&store).await, [sent(10, 5, 'a')]);
+
+        store
+            .record_album_search(&mbid(99), &at(9, SearchOutcome::NotFound))
+            .await
+            .expect("unknown");
+        assert_eq!(album_searches_sorted(&store).await, [sent(10, 5, 'a')]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_album_claims_have_exactly_one_winner() {
+        let (_dir, _path, store) = store_with_albums(&[10]).await;
+        store
+            .record_album_search(&mbid(10), &at(1, SearchOutcome::Failed))
+            .await
+            .expect("record");
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let tasks: Vec<_> = "01234567"
+            .chars()
+            .map(|c| {
+                let store = store.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    let hash = infohash(c);
+                    barrier.wait().await;
+                    store
+                        .claim_album_download(&mbid(10), &hash, 10)
+                        .await
+                        .map(|won| (won, hash))
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for task in tasks {
+            let (won, hash) = task.await.expect("join").expect("claim");
+            if won {
+                winners.push(hash);
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(
+            album_searches_sorted(&store).await,
+            [(mbid(10), at(10, SearchOutcome::Sent(winners.remove(0))))]
+        );
+        assert!(!claim_album(&store, 99, 'a', 11).await);
+    }
+
+    #[tokio::test]
+    async fn album_release_only_touches_its_own_claim() {
+        let (_dir, path, store) = store_with_albums(&[10, 11, 12]).await;
+        assert!(claim_album(&store, 10, 'a', 5).await);
+        assert!(claim_album(&store, 11, 'a', 6).await);
+        assert!(claim_album(&store, 12, 'c', 7).await);
+        raw_exec(
+            &path,
+            &format!(
+                "UPDATE albums SET in_library = 1 WHERE mbid = '{}'",
+                sid(12)
+            ),
+        )
+        .await;
+        let claimed = [sent(10, 5, 'a'), sent(11, 6, 'a'), sent(12, 7, 'c')];
+        assert_eq!(album_searches_sorted(&store).await, claimed);
+
+        store
+            .release_album_download(&mbid(10), &infohash('b'), 40)
+            .await
+            .expect("other hash");
+        assert_eq!(album_searches_sorted(&store).await, claimed);
+
+        store
+            .release_album_download(&mbid(10), &infohash('a'), 41)
+            .await
+            .expect("release");
+        assert_eq!(
+            album_searches_sorted(&store).await,
+            [
+                (mbid(10), at(41, SearchOutcome::Failed)),
+                sent(11, 6, 'a'),
+                sent(12, 7, 'c'),
+            ]
+        );
+
+        store
+            .release_album_download(&mbid(12), &infohash('c'), 42)
+            .await
+            .expect("in library");
+        assert_eq!(
+            album_searches_sorted(&store).await,
+            [
+                (mbid(10), at(41, SearchOutcome::Failed)),
+                sent(11, 6, 'a'),
+                sent(12, 7, 'c'),
+            ]
+        );
+
+        assert!(claim_album(&store, 10, 'd', 50).await);
+        assert_eq!(
+            album_searches_sorted(&store).await,
+            [sent(10, 50, 'd'), sent(11, 6, 'a'), sent(12, 7, 'c')]
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_album_search_rows_are_store_errors() {
+        let hash = "a".repeat(40);
+        let cases = [
+            (
+                "bad hash",
+                format!(
+                    "UPDATE albums SET searched_at = 5, torrent_hash = 'zz' WHERE mbid = '{}'",
+                    sid(10)
+                ),
+            ),
+            (
+                "hash and failed",
+                format!(
+                    "UPDATE albums SET searched_at = 5, torrent_hash = '{hash}', search_failed = 1 \
+                     WHERE mbid = '{}'",
+                    sid(10)
+                ),
+            ),
+            (
+                "bad id",
+                "INSERT INTO albums (mbid, title, searched_at) VALUES ('not-an-id', 'X', 5)"
+                    .to_owned(),
+            ),
+            (
+                "table",
+                "DROP TABLE artist_albums; DROP TABLE albums".to_owned(),
+            ),
+        ];
+        for (case, sql) in cases {
+            let (_dir, path, store) = store_with_albums(&[10]).await;
+            raw_exec(&path, &sql).await;
+            let result = store.album_searches().await;
+            assert!(matches!(result, Err(CoreError::Store)), "{case}");
+        }
+
+        let (_dir, path, store) = store_with_albums(&[10]).await;
+        raw_exec(&path, "DROP TABLE artist_albums; DROP TABLE albums").await;
+        let record = store
+            .record_album_search(&mbid(10), &at(5, SearchOutcome::NotFound))
+            .await;
+        let claim = store
+            .claim_album_download(&mbid(10), &infohash('a'), 5)
+            .await
+            .map(|_| ());
+        let release = store
+            .release_album_download(&mbid(10), &infohash('a'), 5)
+            .await;
+        for (case, result) in [("record", record), ("claim", claim), ("release", release)] {
+            assert!(matches!(result, Err(CoreError::Store)), "{case}");
+        }
     }
 }
