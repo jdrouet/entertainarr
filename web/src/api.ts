@@ -87,6 +87,7 @@ export type MovieRow = Movie & {
   released: boolean
   in_library: boolean
   download: Download | null
+  watched: boolean
 }
 
 export function isMovie(v: unknown): v is Movie {
@@ -139,7 +140,9 @@ export function isMovieRow(v: unknown): v is MovieRow {
     'in_library' in v &&
     typeof v.in_library === 'boolean' &&
     'download' in v &&
-    (v.download === null || isDownload(v.download))
+    (v.download === null || isDownload(v.download)) &&
+    'watched' in v &&
+    typeof v.watched === 'boolean'
   )
 }
 

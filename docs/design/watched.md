@@ -117,3 +117,57 @@ The label `[ ] Watched` stays on the first line of the row. The Episode text wra
 ## Open questions
 
 None blocking.
+
+## Movies page (story #17)
+
+Same rules as the Episodes sections above, applied to the Subscribed Movies list on `/movies`. Only that list changes. A Movie row is markable when `released` is true (that covers `in_library`, because a Movie in the Library is released). A not-released Movie gets no checkbox.
+
+### Who sees the controls
+
+`App.svelte` already passes `watching={!me.admin}` to Episodes, from `GET /api/me`. Pass the same prop to `<Movies watching={!me.admin} />`. When `watching` is false (the Admin), the page renders no Watched checkbox and no filter, so it never sends a `PUT` that would return 403. The rest of the page is unchanged for the Admin.
+
+### Layout
+
+```
+h2  Subscribed Movies              (gains tabindex="-1", as Subscribed People has)
+p role=alert                       (list/action error, unchanged)
+p role=alert                       (Watched error, only when set)
+label [ ] Unwatched only           (Users only; only when the list has at least one Movie)
+ul
+  li  [x] Watched  <poster> Alien (1979) · In Library
+  li  [ ] Watched  <poster> Dune (2021) · Released · Downloading 42%
+  li  <poster> Dune: Part Three (2026) · Not released          (no checkbox)
+```
+
+- Row markup: `<label><input type="checkbox" checked={m.watched} aria-label="Watched {movieLabel(m)}"> Watched</label>` first in the `li`, before the poster. The name uses `movieLabel` (title and year), as the Subscribe buttons do, so remakes with the same title stay distinct.
+- Filter: a plain `<label><input type="checkbox"> Unwatched only</label>` between the alerts and the `ul`. Default unchecked. It is component state only: it does not persist and resets when the User leaves the page. When checked, the list shows only rows with `watched === false`. That includes not-released Movies, because they are not watched.
+- Style: add `label { display: inline-flex; align-items: center; min-height: 24px; }`. The existing `input { min-height: 24px }` and `li, p { overflow-wrap: anywhere }` stay.
+
+### States and copy
+
+| Where | State | What the user sees |
+|---|---|---|
+| Checkbox | pending | Shows the new value at once. It has `aria-disabled="true"`, keeps focus, and ignores clicks until the request ends. A poll during the request keeps the local value (the `saving` overlay from Episodes). |
+| Checkbox | 204 | Re-fetch the list. The row is keyed by `tmdb_id`, so focus stays on the checkbox. No status message. |
+| Checkbox | 204, filter on, marked Watched | The row leaves the list after the re-fetch. Move focus to the `Subscribed Movies` h2. Status `Marked <label> as Watched.` |
+| Checkbox | 409, network, other non-2xx | Returns to the previous value, then re-fetch. Alert `Could not save Watched for <label>. Try again.` After the re-fetch, a Movie that is no longer released has no checkbox. |
+| Checkbox | 404 | Alert `<label> is no longer in the Subscriptions.` Re-fetch. The row leaves the list. Move focus to the `Subscribed Movies` h2. |
+| Checkbox | 401 | `location.assign('/sign-in')` |
+| Filter | on, every Movie Watched | `<p>Every Movie is Watched. Clear Unwatched only to see them.</p>` in place of the `ul`. The filter stays visible. |
+| Filter | list loading, first-load error, or empty | Not rendered. The existing messages are unchanged. |
+
+`<label>` is `movieLabel(m)`, for example `Alien (1979)`. Starting a new Watched action clears the Watched alert. A successful re-fetch does not clear it. The 5 s poll applies the filter to each new list and never changes the filter value.
+
+### Accessibility and width
+
+- Tab order: the filter, then each row's checkbox in list order.
+- Names begin with the visible text (WCAG 2.5.3): `Watched Alien (1979)`, `Unwatched only`.
+- At 390 px and at desktop width, `[ ] Watched` stays on the first line of the row and a long title wraps after it. Nothing scrolls horizontally.
+
+### UI acceptance criteria
+
+1. As a User, check `Watched Alien (1979)` → it is checked after a page reload. Uncheck it → it is unchecked after a reload. A second User sees it unchecked.
+2. A not-released Movie has no checkbox. The Admin sees no Watched checkbox and no `Unwatched only` filter.
+3. With `Unwatched only` checked, Watched Movies are hidden. When all are Watched, the text `Every Movie is Watched. Clear Unwatched only to see them.` is shown.
+4. A stubbed 500 or 409 returns the checkbox to its previous value and shows `Could not save Watched for Alien (1979). Try again.`
+5. With a 120-character title at 390 px, there is no horizontal scroll and the checkbox stays operable with Space.
