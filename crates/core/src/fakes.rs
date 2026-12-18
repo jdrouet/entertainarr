@@ -289,6 +289,7 @@ pub(crate) struct FakeAlbumStore {
     pub(crate) library: Arc<Mutex<Vec<MusicBrainzId>>>,
     pub(crate) searches: AlbumSearches,
     pub(crate) fail_wanted: bool,
+    pub(crate) fail_searches: bool,
     pub(crate) fail_writes: bool,
 }
 
@@ -313,6 +314,9 @@ impl AlbumStore for FakeAlbumStore {
             .collect())
     }
     async fn album_searches(&self) -> Result<Vec<(MusicBrainzId, LastSearch)>, Error> {
+        if self.fail_searches {
+            return Err(Error::Store);
+        }
         Ok(self.searches.lock().expect("lock").clone())
     }
     async fn record_album_search(
@@ -326,7 +330,14 @@ impl AlbumStore for FakeAlbumStore {
         let known = self.knows(id);
         let mut searches = self.searches.lock().expect("lock");
         if known && !is_sent(&searches, id) {
-            put_search(&mut searches, id, search.clone());
+            put_search(
+                &mut searches,
+                id,
+                LastSearch {
+                    import_error: None,
+                    ..search.clone()
+                },
+            );
         }
         Ok(())
     }
