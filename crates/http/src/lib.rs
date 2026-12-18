@@ -2635,7 +2635,7 @@ mod tests {
         let cookie = sign_in_with(&fx, ALICE).await;
         let headers = json_headers(&cookie);
         seed_show(&fx, 3);
-        let not_aired = r#"{"error":"Episode has not aired"}"#;
+        let not_markable = r#"{"error":"cannot be marked as Watched"}"#;
         let no_episode = r#"{"error":"unknown Episode"}"#;
         let no_show = r#"{"error":"unknown Show"}"#;
         for (method, path, status, body) in [
@@ -2643,7 +2643,7 @@ mod tests {
                 "PUT",
                 "4/episodes/1/5/watched",
                 S::CONFLICT,
-                Some(not_aired),
+                Some(not_markable),
             ),
             (
                 "PUT",

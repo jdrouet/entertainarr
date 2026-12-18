@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::imports::{completed, import_download};
+use crate::watched::user_of;
 use crate::{
     AirDate, Download, Downloads, EpisodeImports, Error, Indexer, InfoHash, LastSearch, Library,
-    LibraryPath, Metadata, MovieName, MovieQuery, Pause, ReleaseRules, SearchOutcome, ShowStore,
-    Subscribed, TmdbId, TorrentClient,
+    LibraryPath, Metadata, MovieName, MovieQuery, Pause, Principal, ReleaseRules, SearchOutcome,
+    ShowStore, Subscribed, TmdbId, TorrentClient, WatchedStore,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -731,6 +732,100 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
     }
 }
 
+/// A Movie as one signed-in person sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovieView {
+    pub movie: Movie,
+    pub status: MovieStatus,
+    pub download: Option<Download>,
+    pub watched: bool,
+}
+
+/// Marks Movies as Watched for each User.
+#[derive(Debug)]
+pub struct MovieWatching<S, W, I, C> {
+    store: S,
+    marks: W,
+    downloads: Arc<MovieDownloads<S, I, C>>,
+    now: fn() -> i64,
+}
+
+impl<S: MovieStore, W: WatchedStore, I: Indexer, C: TorrentClient> MovieWatching<S, W, I, C> {
+    /// `now` supplies the unix time in seconds.
+    #[must_use]
+    pub fn new(
+        store: S,
+        marks: W,
+        downloads: Arc<MovieDownloads<S, I, C>>,
+        now: fn() -> i64,
+    ) -> Self {
+        Self {
+            store,
+            marks,
+            downloads,
+            now,
+        }
+    }
+
+    /// The Movies as `by` sees them. The Admin has no marks, so no row is watched.
+    ///
+    /// # Errors
+    /// Whatever [`MovieDownloads::movies`] returns, or a store error.
+    pub async fn movies(&self, by: &Principal) -> Result<Vec<MovieView>, Error> {
+        let user = user_of(by).ok();
+        let rows = self.downloads.movies().await?;
+        let marked = match user {
+            Some(user) => self.marks.watched_movies(user).await?,
+            None => Vec::new(),
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(movie, status, download)| MovieView {
+                watched: marked.contains(&movie.summary.id),
+                movie,
+                status,
+                download,
+            })
+            .collect())
+    }
+
+    /// Marks one Movie as Watched. The mark outlives the Subscription.
+    ///
+    /// # Errors
+    /// `NotAUser` for the Admin, `UnknownMovie`, `NotMarkable`, `Clock`, or a store error.
+    pub async fn mark(&self, by: &Principal, id: TmdbId) -> Result<(), Error> {
+        let user = user_of(by)?;
+        let now = (self.now)();
+        let movies = self.store.list_movies().await?;
+        let movie = movies
+            .iter()
+            .find(|m| m.summary.id == id)
+            .ok_or(Error::UnknownMovie)?;
+        let today = AirDate::from_unix_secs(now).ok_or(Error::Clock)?;
+        let library = self.store.library_movies().await?;
+        if !library.contains(&id)
+            && MovieStatus::of(movie.digital_release, movie.physical_release, today)
+                != MovieStatus::Released
+        {
+            return Err(Error::NotMarkable);
+        }
+        self.marks.mark_movie_watched(user, id).await
+    }
+
+    /// Removes the User's mark on one Movie. A stored but unmarked Movie is `Ok`.
+    ///
+    /// # Errors
+    /// `NotAUser` for the Admin, `UnknownMovie`, or a store error.
+    pub async fn unmark(&self, by: &Principal, id: TmdbId) -> Result<(), Error> {
+        let user = user_of(by)?;
+        let movies = self.store.list_movies().await?;
+        if !movies.iter().any(|m| m.summary.id == id) {
+            return Err(Error::UnknownMovie);
+        }
+        self.marks.unmark_movie_watched(user, id).await
+    }
+}
+
 /// Copies the main video of each completed Movie download into the Library.
 #[derive(Debug)]
 pub struct MovieImports<S, C, L> {
@@ -799,10 +894,12 @@ impl<S: MovieStore, C: TorrentClient, L: Library> MovieImports<S, C, L> {
 mod tests {
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::downloads::NoPause;
+    use crate::fakes::{FakeWatched, admin, alice, bob};
     use crate::{DownloadedFile, Show, ShowSummary, block_on};
 
     const MAY_31: i64 = 1_717_156_800;
@@ -2886,5 +2983,223 @@ mod tests {
             };
             assert_eq!(client_calls(&failing), calls, "{call}");
         }
+    }
+
+    type TestWatching = MovieWatching<FakeMovieStore, FakeWatched, FakeIndexer, FakeClient>;
+
+    fn watching(rig: &Rig, marks: &FakeWatched, now: fn() -> i64) -> TestWatching {
+        MovieWatching::new(
+            rig.store.clone(),
+            marks.clone(),
+            Arc::clone(&rig.downloads),
+            now,
+        )
+    }
+
+    fn watched_ids(w: &TestWatching, by: &Principal) -> Vec<u32> {
+        block_on(w.movies(by))
+            .expect("movies")
+            .iter()
+            .filter(|v| v.watched)
+            .map(|v| v.movie.summary.id.get())
+            .collect()
+    }
+
+    /// Movie 1 is Released, 2 comes out tomorrow, and 4 has no dates but is in the Library.
+    fn shelf() -> Rig {
+        let rig = rig_with(
+            vec![
+                stub(1),
+                movie_with_id(2, Some("2024-06-02"), None),
+                movie_with_id(4, None, None),
+            ],
+            FakeMovieStore::default(),
+            fixed,
+        );
+        rig.store.library.lock().expect("lock").push(tmdb(4));
+        rig
+    }
+
+    fn seed_mark(marks: &FakeWatched, user: i64, movie: u32) {
+        marks
+            .movie_marks
+            .lock()
+            .expect("lock")
+            .insert((user, movie));
+    }
+
+    #[test]
+    fn marking_a_released_movie_shows_it_watched_for_that_user_only() {
+        let rig = shelf();
+        let marks = FakeWatched::default();
+        let w = watching(&rig, &marks, fixed);
+        block_on(w.mark(&alice(), tmdb(1))).expect("mark");
+        assert_eq!(watched_ids(&w, &alice()), [1]);
+        assert_eq!(watched_ids(&w, &bob()), Vec::<u32>::new());
+        assert_eq!(watched_ids(&w, &admin()), Vec::<u32>::new());
+        let rows: Vec<_> = block_on(w.movies(&alice()))
+            .expect("movies")
+            .into_iter()
+            .map(|v| (v.movie, v.status, v.download))
+            .collect();
+        assert_eq!(rows, block_on(rig.downloads.movies()).expect("movies"));
+        seed_mark(&marks, 1, 4);
+        assert_eq!(watched_ids(&w, &alice()), [1, 4]);
+    }
+
+    #[test]
+    fn unmarking_a_movie_undoes_only_that_mark() {
+        let rig = shelf();
+        let w = watching(&rig, &FakeWatched::default(), fixed);
+        for id in [1, 4] {
+            block_on(w.mark(&alice(), tmdb(id))).expect("mark");
+        }
+        block_on(w.mark(&bob(), tmdb(1))).expect("mark");
+        for attempt in ["first", "again"] {
+            let result = block_on(w.unmark(&alice(), tmdb(4)));
+            assert!(result.is_ok(), "{attempt}");
+        }
+        assert_eq!(watched_ids(&w, &alice()), [1]);
+        assert_eq!(watched_ids(&w, &bob()), [1]);
+        assert!(block_on(w.unmark(&alice(), tmdb(2))).is_ok());
+    }
+
+    #[test]
+    fn a_library_movie_without_dates_is_markable_but_an_unreleased_one_is_not() {
+        let rig = shelf();
+        let marks = FakeWatched::default();
+        let w = watching(&rig, &marks, fixed);
+        assert!(block_on(w.mark(&alice(), tmdb(4))).is_ok(), "in Library");
+        assert!(
+            matches!(block_on(w.mark(&alice(), tmdb(2))), Err(Error::NotMarkable)),
+            "out tomorrow"
+        );
+        let marked = marks.movie_marks.lock().expect("lock").clone();
+        assert_eq!(marked, BTreeSet::from([(1, 4)]));
+    }
+
+    #[test]
+    fn unknown_movies_cannot_be_marked_or_unmarked() {
+        let rig = shelf();
+        let marks = FakeWatched::default();
+        seed_mark(&marks, 1, 99);
+        let w = watching(&rig, &marks, fixed);
+        assert!(
+            matches!(
+                block_on(w.mark(&alice(), tmdb(99))),
+                Err(Error::UnknownMovie)
+            ),
+            "mark"
+        );
+        assert!(
+            matches!(
+                block_on(w.unmark(&alice(), tmdb(99))),
+                Err(Error::UnknownMovie)
+            ),
+            "unmark"
+        );
+        assert!(marks.movie_marks.lock().expect("lock").contains(&(1, 99)));
+    }
+
+    #[test]
+    fn the_admin_has_no_movie_marks_and_cannot_mark() {
+        let rig = shelf();
+        let marks = FakeWatched::default();
+        seed_mark(&marks, 1, 1);
+        let w = watching(&rig, &marks, fixed);
+        let rows = block_on(w.movies(&admin())).expect("movies");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|v| !v.watched));
+        assert_eq!(marks.reads.load(Ordering::SeqCst), 0);
+        let store = FakeMovieStore {
+            fail_list: true,
+            ..Default::default()
+        };
+        let broken = rig_with(vec![stub(1)], store, fixed);
+        let w = watching(&broken, &marks, fixed);
+        assert!(
+            matches!(block_on(w.mark(&admin(), tmdb(1))), Err(Error::NotAUser)),
+            "mark"
+        );
+        assert!(
+            matches!(block_on(w.unmark(&admin(), tmdb(1))), Err(Error::NotAUser)),
+            "unmark"
+        );
+        let marked = marks.movie_marks.lock().expect("lock").clone();
+        assert_eq!(marked, BTreeSet::from([(1, 1)]));
+    }
+
+    #[test]
+    fn movie_store_marks_and_clock_failures_reach_the_caller() {
+        let cases = [
+            (
+                "marks",
+                true,
+                FakeMovieStore::default(),
+                vec!["movies", "mark", "unmark"],
+            ),
+            (
+                "list",
+                false,
+                FakeMovieStore {
+                    fail_list: true,
+                    ..Default::default()
+                },
+                vec!["movies", "mark", "unmark"],
+            ),
+            (
+                "library",
+                false,
+                FakeMovieStore {
+                    fail_library: true,
+                    ..Default::default()
+                },
+                vec!["mark"],
+            ),
+        ];
+        for (label, fail, store, calls) in cases {
+            let rig = rig_with(vec![stub(1)], store, fixed);
+            let marks = FakeWatched {
+                fail,
+                ..Default::default()
+            };
+            let w = watching(&rig, &marks, fixed);
+            for call in calls {
+                let result = match call {
+                    "movies" => block_on(w.movies(&alice())).map(drop),
+                    "mark" => block_on(w.mark(&alice(), tmdb(1))),
+                    _ => block_on(w.unmark(&alice(), tmdb(1))),
+                };
+                assert!(matches!(result, Err(Error::Store)), "{label} {call}");
+            }
+        }
+        let rig = rig();
+        let w = watching(&rig, &FakeWatched::default(), out_of_range);
+        assert!(
+            matches!(block_on(w.mark(&alice(), tmdb(1))), Err(Error::Clock)),
+            "clock"
+        );
+        assert!(
+            matches!(
+                block_on(w.mark(&alice(), tmdb(99))),
+                Err(Error::UnknownMovie)
+            ),
+            "unknown before clock"
+        );
+    }
+
+    #[test]
+    fn a_movie_removed_and_stored_again_shows_its_mark() {
+        let rig = rig();
+        let w = watching(&rig, &FakeWatched::default(), fixed);
+        block_on(w.mark(&alice(), tmdb(1))).expect("mark");
+        rig.store
+            .rows
+            .lock()
+            .expect("lock")
+            .retain(|m| m.summary.id != tmdb(1));
+        assert_eq!(block_on(w.movies(&alice())).expect("movies").len(), 0);
+        rig.store.rows.lock().expect("lock").push(stub(1));
+        assert_eq!(watched_ids(&w, &alice()), [1]);
     }
 }
