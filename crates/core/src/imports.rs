@@ -279,7 +279,7 @@ const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "avi", "m4v", "mov", "ts", "w
 pub fn main_video(files: &[DownloadedFile]) -> Option<(&DownloadedFile, &'static str)> {
     let mut best: Option<(&DownloadedFile, &'static str)> = None;
     for file in files {
-        let Some(ext) = video_extension(&file.path) else {
+        let Some(ext) = known_extension(&file.path, &VIDEO_EXTENSIONS) else {
             continue;
         };
         if is_sample(&file.name) {
@@ -292,10 +292,71 @@ pub fn main_video(files: &[DownloadedFile]) -> Option<(&DownloadedFile, &'static
     best
 }
 
-fn video_extension(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?;
-    VIDEO_EXTENSIONS
+const AUDIO_EXTENSIONS: [&str; 5] = ["flac", "mp3", "m4a", "ogg", "opus"];
+
+/// The audio files of a download in its most common format, sorted by name, each with its
+/// whitelisted lowercase extension. A tie between formats goes to the earlier whitelist entry.
+#[must_use]
+pub fn album_tracks(files: &[DownloadedFile]) -> Vec<(&DownloadedFile, &'static str)> {
+    let audio: Vec<_> = files
+        .iter()
+        .filter(|file| {
+            !file
+                .name
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+        })
+        .filter_map(|file| Some((file, known_extension(&file.path, &AUDIO_EXTENSIONS)?)))
+        .collect();
+    let count = |format: &str| audio.iter().filter(|(_, ext)| *ext == format).count();
+    let Some(format) = AUDIO_EXTENSIONS
         .into_iter()
+        .rev()
+        .max_by_key(|format| count(format))
+    else {
+        return Vec::new();
+    };
+    let mut tracks: Vec<_> = audio
+        .into_iter()
+        .filter(|(_, ext)| *ext == format)
+        .collect();
+    tracks.sort_by_key(|(file, _)| &file.name);
+    tracks
+}
+
+const COVER_STEMS: [&str; 3] = ["cover", "folder", "front"];
+const COVER_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
+
+/// The cover image of a download, with `"jpg"` or `"png"` as its extension. A file named
+/// `cover`, `folder` or `front` wins in that order, then the shallowest, then JPEG over PNG, then path order.
+#[must_use]
+pub fn cover_art(files: &[DownloadedFile]) -> Option<(&DownloadedFile, &'static str)> {
+    files
+        .iter()
+        .filter_map(|file| {
+            let ext = known_extension(&file.path, &COVER_EXTENSIONS)?;
+            let stem = file.name.file_stem()?.to_str()?;
+            let rank = COVER_STEMS
+                .iter()
+                .position(|known| known.eq_ignore_ascii_case(stem))?;
+            Some((file, if ext == "png" { "png" } else { "jpg" }, rank))
+        })
+        .min_by_key(|(file, ext, rank)| {
+            (
+                *rank,
+                file.name.components().count(),
+                *ext == "png",
+                &file.name,
+            )
+        })
+        .map(|(file, ext, _)| (file, ext))
+}
+
+fn known_extension(path: &Path, known: &[&'static str]) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    known
+        .iter()
+        .copied()
         .find(|known| known.eq_ignore_ascii_case(ext))
 }
 
@@ -619,6 +680,119 @@ mod tests {
     fn download_without_a_video_file_has_no_main_video() {
         let files = [file("a.nfo", 9), file("b.srt", 1)];
         assert_eq!(main_video(&files), None);
+    }
+
+    fn tracks(names: &[&str]) -> Vec<(String, &'static str)> {
+        let files: Vec<_> = names.iter().map(|name| file(name, 1)).collect();
+        album_tracks(&files)
+            .into_iter()
+            .map(|(chosen, ext)| (chosen.name.display().to_string(), ext))
+            .collect()
+    }
+
+    #[test]
+    fn album_tracks_keep_the_most_common_format_sorted_by_name() {
+        let got = tracks(&[
+            "CD2/01.flac",
+            "x.mp3",
+            "CD1/02.FLAC",
+            "cover.jpg",
+            "y.mp3",
+            "info.nfo",
+            "CD1/01.flac",
+        ]);
+        assert_eq!(
+            got,
+            [
+                ("CD1/01.flac".to_owned(), "flac"),
+                ("CD1/02.FLAC".to_owned(), "flac"),
+                ("CD2/01.flac".to_owned(), "flac"),
+            ]
+        );
+    }
+
+    #[test]
+    fn apple_double_files_are_not_tracks() {
+        let got = tracks(&["01.mp3", "x/CD1/._01.flac", "._02.flac"]);
+        assert_eq!(got, [("01.mp3".to_owned(), "mp3")]);
+    }
+
+    #[test]
+    fn audio_format_ties_go_to_whitelist_order() {
+        let table: [(&[&str], &[&str], &str); 8] = [
+            (
+                &["b.mp3", "a.flac", "d.mp3", "c.flac"],
+                &["a.flac", "c.flac"],
+                "flac",
+            ),
+            (&["a.mp3", "b.flac", "c.mp3"], &["a.mp3", "c.mp3"], "mp3"),
+            (&["a.opus", "b.ogg"], &["b.ogg"], "ogg"),
+            (&["x.m4a"], &["x.m4a"], "m4a"),
+            (&["x.ogg"], &["x.ogg"], "ogg"),
+            (&["x.opus"], &["x.opus"], "opus"),
+            (&["x.mp3"], &["x.mp3"], "mp3"),
+            (&["x.flac"], &["x.flac"], "flac"),
+        ];
+        for (input, names, ext) in table {
+            let want: Vec<_> = names.iter().map(|n| ((*n).to_owned(), ext)).collect();
+            assert_eq!(tracks(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn download_without_audio_has_no_tracks() {
+        assert_eq!(tracks(&["cover.jpg", "a.nfo", "a.flac.txt"]), []);
+        assert_eq!(tracks(&[]), []);
+    }
+
+    #[test]
+    fn cover_art_ranks_by_name_then_depth_then_format_then_path() {
+        let table: [(&[&str], &str, &str); 10] = [
+            (&["folder.jpg", "scans/cover.jpg"], "scans/cover.jpg", "jpg"),
+            (&["folder.jpg", "cover.png"], "cover.png", "png"),
+            (&["front.jpg", "folder.png"], "folder.png", "png"),
+            (&["front.png"], "front.png", "png"),
+            (&["scans/cover.jpg", "cover.png"], "cover.png", "png"),
+            (&["a/cover.png", "b/cover.jpg"], "b/cover.jpg", "jpg"),
+            (&["b/cover.jpg", "a/cover.jpg"], "a/cover.jpg", "jpg"),
+            (&["Cover.JPEG"], "Cover.JPEG", "jpg"),
+            (&["FOLDER.PNG"], "FOLDER.PNG", "png"),
+            (
+                &[
+                    "backcover.jpg",
+                    "coverart.png",
+                    "cover.gif",
+                    "cover/x.jpg",
+                    "front.png",
+                ],
+                "front.png",
+                "png",
+            ),
+        ];
+        for (input, name, ext) in table {
+            let files: Vec<_> = input.iter().map(|n| file(n, 1)).collect();
+            let (chosen, got) = cover_art(&files).expect("a cover");
+            assert_eq!(
+                (chosen.name.clone(), got),
+                (PathBuf::from(name), ext),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_without_cover_art_has_none() {
+        let files: Vec<_> = [
+            "backcover.jpg",
+            "coverart.png",
+            "cover.gif",
+            "cover/x.jpg",
+            "cover",
+        ]
+        .iter()
+        .map(|n| file(n, 1))
+        .collect();
+        assert_eq!(cover_art(&files), None);
     }
 
     const ABBEY: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
