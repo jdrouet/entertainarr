@@ -75,7 +75,9 @@ bin=target/debug/entertainarr
 python3 scripts/tmdb-stub.py 2>"$dir/stub.log" >"$dir/stub.out" &
 spid=$!
 stub=$(listen_addr "$dir/stub.out" "$spid" "TMDB stub")
-python3 scripts/musicbrainz-stub.py 2>"$dir/musicbrainz-stub.log" >"$dir/musicbrainz-stub.out" &
+# A copy, so the schedule section can add an Album between refresh passes.
+cp -r scripts/musicbrainz-fixtures "$dir/musicbrainz"
+python3 scripts/musicbrainz-stub.py "$dir/musicbrainz" 2>"$dir/musicbrainz-stub.log" >"$dir/musicbrainz-stub.out" &
 mpid=$!
 mbstub=$(listen_addr "$dir/musicbrainz-stub.out" "$mpid" "MusicBrainz stub")
 # Every start uses the stub, never the real MusicBrainz.
@@ -569,6 +571,7 @@ show_requests() { grep -cF '"GET /3/tv/7 HTTP' "$dir/tmdb-schedule.log" || true;
 search_requests() { grep -cF 'GET /api/v1/search' "$dir/schedule-download.log" || true; }
 movie_requests() { grep -cF '"GET /3/movie/13?' "$dir/tmdb-schedule.log" || true; }
 person_requests() { grep -cF '"GET /3/person/22?' "$dir/tmdb-schedule.log" || true; }
+artist_requests() { grep -cF '"GET /ws/2/artist/5e2e0000-0000-4000-8000-000000000001?' "$dir/musicbrainz-stub.log" || true; }
 # Fails unless the schedule run's list says Movie 13 is "$2" (true or false).
 expect_movie_13() {
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$1: movie list request"
@@ -590,6 +593,8 @@ expect_status 201 "$s" "schedule movie subscribe"
 expect_movie_13 "schedule movie subscribe" false
 s=$(req POST /api/person-subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":22}') || fail "schedule person subscribe request"
 expect_status 201 "$s" "schedule person subscribe"
+s=$(req POST /api/artist-subscriptions -H "cookie: $cookie" -H "$json" -d '{"mbid":"5e2e0000-0000-4000-8000-000000000001"}') || fail "schedule artist subscribe request"
+expect_status 201 "$s" "schedule artist subscribe"
 s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "schedule movie list request"
 expect_status 200 "$s" "schedule movie list"
 if grep -qF '"tmdb_id":12,' "$dir/b"; then fail "Movie 12 is listed before the refresh: $(cat "$dir/b")"; fi
@@ -602,11 +607,13 @@ baseline=$(show_requests)
 searches=$(search_requests)
 movies_seen=$(movie_requests)
 people_seen=$(person_requests)
+artists_seen=$(artist_requests)
 start
 sleep 1
 [ "$(show_requests)" = "$baseline" ] || fail "a restart refreshed before the day was up"
 [ "$(movie_requests)" = "$movies_seen" ] || fail "a restart refreshed the Movies before the day was up"
 [ "$(person_requests)" = "$people_seen" ] || fail "a restart refreshed the People before the day was up"
+[ "$(artist_requests)" = "$artists_seen" ] || fail "a restart refreshed the Artists before the day was up"
 expect_movie_13 "restart before the day was up" false
 [ "$(search_requests)" = "$searches" ] || fail "a restart searched before the interval was up"
 stop
@@ -614,6 +621,9 @@ stop
 # Backdating the row makes the refresh overdue: the next start runs it once, then waits a day.
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-100000 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" refresh || fail "the first start did not record the refresh schedule"
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-100000 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" movie_refresh || fail "the first start did not record the movie refresh schedule"
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-100000 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" artist_refresh || fail "the first start did not record the artist refresh schedule"
+sed -i -e 's|"release-group-count":3|"release-group-count":4|' \
+  -e 's|"release-groups":\[|"release-groups":[{"id":"5e2e0000-0000-4000-8000-000000000005","title":"New Album","primary-type":"Album","secondary-types":[],"first-release-date":"2021"},|' "$dir/musicbrainz/ws_2_release-group.json"
 sed -i 's|"release_dates":\[{"type":3|"release_dates":[{"type":4,"release_date":"2020-01-01T00:00:00.000Z"},{"type":3|' "$dir/tmdb-schedule/3_movie_13.json"
 sed -i 's|"name":"Future","air_date":"2099-01-01"|"name":"Future","air_date":"2020-05-08"|' "$dir/tmdb-schedule/3_tv_7_season_1.json"
 sed -i 's|"episodes":\[|"episodes":[{"season_number":2,"episode_number":2,"name":"Second","air_date":"2021-05-08"},|' "$dir/tmdb-schedule/3_tv_7_season_2.json"
@@ -621,6 +631,7 @@ sed -i 's|"cast":\[\]|"cast":[{"id":12,"character":"Lead"}]|' "$dir/tmdb-schedul
 baseline=$(show_requests)
 searches=$(search_requests)
 people_seen=$(person_requests)
+artists_seen=$(artist_requests)
 start
 future='"title":"Future","air_date":"2020-05-08"'
 second='"season":2,"number":2,"title":"Second"'
@@ -655,6 +666,16 @@ done
 [ -n "$covered" ] || fail "the refresh did not add the Person's new Credit: $(cat "$dir/b")"
 sleep 1
 [ "$(person_requests)" = "$((people_seen + 1))" ] || fail "the overdue refresh did not read Person 22 exactly once"
+# The overdue refresh adds an Artist's new Album, Wanted, and keeps the stored ones.
+artist_albums='[{"mbid":"5e2e0000-0000-4000-8000-000000000002","title":"Stub Album","year":2020,"in_library":false},{"mbid":"5e2e0000-0000-4000-8000-000000000005","title":"New Album","year":2021,"in_library":false},{"mbid":"5e2e0000-0000-4000-8000-000000000003","title":"Undated Album","year":null,"in_library":false}]'
+for _ in $(seq 50); do
+  s=$(req GET /api/artist-subscriptions/5e2e0000-0000-4000-8000-000000000001/albums -H "cookie: $cookie") || fail "artist refresh: albums request"
+  expect_status 200 "$s" "artist refresh: albums"
+  [ "$(cat "$dir/b")" != "$artist_albums" ] || break
+  sleep 0.1
+done
+[ "$(cat "$dir/b")" = "$artist_albums" ] || fail "the artist refresh did not add the new Album: $(cat "$dir/b")"
+[ "$(artist_requests)" = "$((artists_seen + 1))" ] || fail "the overdue refresh did not read the Artist exactly once"
 [ "$(search_requests)" = "$searches" ] || fail "the movie refresh pass searched"
 # Removing the only Person covering unreleased Movie 12 drops it, keeps the direct Movie 13 and starts no download.
 adds=$(curl -s --max-time 5 "http://$xstub/stub/adds") || fail "adds request before the Person removal"

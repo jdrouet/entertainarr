@@ -2485,6 +2485,10 @@ mod tests {
             .set_last_run(Job::MovieRefresh, 40)
             .await
             .expect("movie refresh");
+        store
+            .set_last_run(Job::ArtistRefresh, 50)
+            .await
+            .expect("artist refresh");
         drop(store);
         let store = open_in(&dir).await;
         assert_eq!(store.last_run(Job::Search).await.expect("read"), Some(10));
@@ -2492,6 +2496,10 @@ mod tests {
         assert_eq!(
             store.last_run(Job::MovieRefresh).await.expect("read"),
             Some(40)
+        );
+        assert_eq!(
+            store.last_run(Job::ArtistRefresh).await.expect("read"),
+            Some(50)
         );
         store
             .set_last_run(Job::Search, 30)
@@ -2505,7 +2513,12 @@ mod tests {
     async fn unknown_job_has_no_last_run() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_in(&dir).await;
-        for job in [Job::Refresh, Job::MovieRefresh, Job::Search] {
+        for job in [
+            Job::Refresh,
+            Job::MovieRefresh,
+            Job::ArtistRefresh,
+            Job::Search,
+        ] {
             assert_eq!(store.last_run(job).await.expect("read"), None);
         }
     }

@@ -1542,17 +1542,8 @@ mod tests {
             artists.push(artist.clone());
             Ok(true)
         }
-        async fn cover_albums(&self, id: &MusicBrainzId, albums: &[Album]) -> Result<bool, Error> {
-            let mut artists = self.artists.lock().expect("lock");
-            let Some(stored) = artists.iter_mut().find(|a| a.summary.id == *id) else {
-                return Ok(false);
-            };
-            for album in albums {
-                if !stored.albums.iter().any(|a| a.id == album.id) {
-                    stored.albums.push(album.clone());
-                }
-            }
-            Ok(true)
+        async fn cover_albums(&self, _: &MusicBrainzId, _: &[Album]) -> Result<bool, Error> {
+            Ok(false)
         }
         async fn artists(&self) -> Result<Vec<ArtistSummary>, Error> {
             let artists = self.artists.lock().expect("lock");
