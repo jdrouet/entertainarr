@@ -13,9 +13,9 @@ use std::task::Poll;
 
 use crate::{
     AddError, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer,
-    InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery, Release, ScheduleStore,
+    InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery, Principal, Release, ScheduleStore,
     SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient,
-    TorrentSource, UserId, WatchedStore,
+    TorrentSource, User, UserId, Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -410,6 +410,25 @@ impl Library for FakeLibrary {
         );
         Ok(())
     }
+}
+
+pub(crate) fn user(n: i64, name: &str) -> Principal {
+    Principal::User(User {
+        id: UserId::new(n),
+        username: Username::new(name.into()).expect("username"),
+    })
+}
+
+pub(crate) fn alice() -> Principal {
+    user(1, "alice")
+}
+
+pub(crate) fn bob() -> Principal {
+    user(2, "bob")
+}
+
+pub(crate) fn admin() -> Principal {
+    Principal::Admin(Username::new("admin".into()).expect("username"))
 }
 
 type Marks = Arc<Mutex<BTreeSet<(i64, u32, SeasonNumber, EpisodeNumber)>>>;

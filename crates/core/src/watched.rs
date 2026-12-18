@@ -90,7 +90,7 @@ pub struct Watching<S, W, I, C> {
     now: fn() -> i64,
 }
 
-fn user_of(by: &Principal) -> Result<UserId, Error> {
+pub(crate) fn user_of(by: &Principal) -> Result<UserId, Error> {
     match by {
         Principal::User(user) => Ok(user.id),
         Principal::Admin(_) => Err(Error::NotAUser),
@@ -267,8 +267,8 @@ mod tests {
 
     use super::*;
     use crate::block_on;
-    use crate::fakes::{FakeClient, FakeIndexer, FakeStore, FakeWatched, hash};
-    use crate::{LastSearch, ReleaseRules, SearchOutcome, Show, ShowSummary, User, Username};
+    use crate::fakes::{FakeClient, FakeIndexer, FakeStore, FakeWatched, admin, alice, bob, hash};
+    use crate::{LastSearch, ReleaseRules, SearchOutcome, Show, ShowSummary};
 
     const NOW: i64 = 1_718_452_800;
 
@@ -282,25 +282,6 @@ mod tests {
 
     fn k(season: u16, number: u16) -> Key {
         (SeasonNumber::new(season), EpisodeNumber::new(number))
-    }
-
-    fn alice() -> Principal {
-        user(1, "alice")
-    }
-
-    fn bob() -> Principal {
-        user(2, "bob")
-    }
-
-    fn admin() -> Principal {
-        Principal::Admin(Username::new("admin".into()).expect("username"))
-    }
-
-    fn user(n: i64, name: &str) -> Principal {
-        Principal::User(User {
-            id: UserId::new(n),
-            username: Username::new(name.into()).expect("username"),
-        })
     }
 
     fn ep(season: u16, number: u16, air_date: Option<&str>) -> Episode {

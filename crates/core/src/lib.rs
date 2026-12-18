@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 pub use downloads::{Download, Downloads, Pause};
 pub use imports::{DownloadedFile, EpisodeImports, Library, LibraryPath, main_video};
 pub use movies::{
-    Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, Movies, Person,
-    PersonStore, PersonSummary, import_completed, search_wanted,
+    Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
+    MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
 };
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, MovieName, MovieQuery, Release,
@@ -112,8 +112,8 @@ pub enum Error {
     /// The Show has no such Episode.
     #[error("unknown Episode")]
     UnknownEpisode,
-    /// The Episode has not aired, or is a special.
-    #[error("Episode has not aired")]
+    /// The Episode has not aired or is a special, or the Movie is not released.
+    #[error("cannot be marked as Watched")]
     NotMarkable,
     /// The Admin is not a User and has no Watched marks.
     #[error("only a User has Watched marks")]
