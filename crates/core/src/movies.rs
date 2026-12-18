@@ -112,7 +112,8 @@ pub trait MovieStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Gives up a claim after a failed add: if the Movie is claimed under `hash`, clears it and
     /// records a `Failed` search at `at` and clears its import error. Any other claim is left as
-    /// it was, and so is a Movie already in the Library.
+    /// it was, and so is a Movie already in the Library. Then removes every Movie no Subscription
+    /// covers any more that is not in the Library and has no sent download.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -182,6 +183,21 @@ pub trait PersonStore: Send + Sync + 'static {
         id: TmdbId,
         movies: &[Movie],
     ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Each stored Person's id and name, ordered by name, then id.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn subscribed_people(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(TmdbId, String)>, Error>> + Send;
+    /// In one transaction, removes the Person and every stored Movie no Subscription covers any
+    /// more. A Movie stays if it is directly subscribed, covered by another Person, in the Library
+    /// or has a sent download. No file is touched. `false`, nothing changed, if the Person is not
+    /// stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written; nothing is changed then.
+    fn delete_person(&self, id: TmdbId) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
 /// A Movie's state today: in the Library, else whether a digital or physical release date has
@@ -1077,6 +1093,29 @@ mod tests {
                 }
             }
             Ok(true)
+        }
+        async fn subscribed_people(&self) -> Result<Vec<(TmdbId, String)>, Error> {
+            if self.fail_list {
+                return Err(Error::Store);
+            }
+            let mut found: Vec<_> = self
+                .people
+                .lock()
+                .expect("lock")
+                .iter()
+                .map(|p| (p.id, p.name.clone()))
+                .collect();
+            found.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+            Ok(found)
+        }
+        async fn delete_person(&self, id: TmdbId) -> Result<bool, Error> {
+            if self.fail_writes {
+                return Err(Error::Store);
+            }
+            let mut people = self.people.lock().expect("lock");
+            let before = people.len();
+            people.retain(|p| p.id != id);
+            Ok(people.len() < before)
         }
     }
 

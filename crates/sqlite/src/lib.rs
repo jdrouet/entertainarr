@@ -603,6 +603,11 @@ impl MovieStore for Sqlite {
         hash: &InfoHash,
         at: i64,
     ) -> Result<(), CoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
         sqlx::query(
             "UPDATE movies SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
              import_error = NULL \
@@ -611,10 +616,14 @@ impl MovieStore for Sqlite {
         .bind(at)
         .bind(i64::from(id.get()))
         .bind(hash.as_str())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map(|_| ())
-        .map_err(store_err)
+        .map_err(store_err)?;
+        sqlx::query(SWEEP)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        tx.commit().await.map_err(store_err)
     }
 
     async fn library_movies(&self) -> Result<Vec<TmdbId>, CoreError> {
@@ -734,7 +743,47 @@ impl PersonStore for Sqlite {
         tx.commit().await.map_err(store_err)?;
         Ok(true)
     }
+
+    async fn subscribed_people(&self) -> Result<Vec<(TmdbId, String)>, CoreError> {
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT tmdb_id, name FROM people ORDER BY name, tmdb_id")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(id, name)| Ok((tmdb_id(id)?, name)))
+            .collect()
+    }
+
+    async fn delete_person(&self, id: TmdbId) -> Result<bool, CoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        let removed = sqlx::query("DELETE FROM people WHERE tmdb_id = ?1")
+            .bind(i64::from(id.get()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?
+            .rows_affected()
+            == 1;
+        if !removed {
+            return Ok(false);
+        }
+        sqlx::query(SWEEP)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        tx.commit().await.map_err(store_err)?;
+        Ok(true)
+    }
 }
+
+// Movies no Subscription wants any more; In Library or sent ones stay.
+const SWEEP: &str = "DELETE FROM movies WHERE direct = 0 AND in_library = 0 \
+     AND torrent_hash IS NULL \
+     AND NOT EXISTS (SELECT 1 FROM person_movies pm WHERE pm.movie_id = movies.tmdb_id)";
 
 async fn cover(
     tx: &mut sqlx::SqliteConnection,
@@ -3116,6 +3165,182 @@ mod tests {
             raw_exec(&path, sql).await;
             assert!(
                 matches!(store.people().await, Err(CoreError::Store)),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_person_removes_only_the_movies_nobody_else_wants() {
+        let (_dir, path, store) = store_with_movies(&[10]).await;
+        let m = |id| movie(id, "M", [None, None, None]);
+        assert!(subscribe_person(&store, 1, &[m(10), m(11), m(12), m(13), m(14)]).await);
+        assert!(subscribe_person(&store, 2, &[m(12)]).await);
+        assert!(claim_movie(&store, 13, 'a', 5).await);
+        raw_exec(
+            &path,
+            "UPDATE movies SET in_library = 1 WHERE tmdb_id = 14; \
+             INSERT INTO movies (tmdb_id, title, direct) VALUES (20, 'M', 0)",
+        )
+        .await;
+        assert!(store.delete_person(tmdb(1)).await.expect("delete"));
+        assert_eq!(movie_ids(&store).await, [10, 12, 13, 14]);
+        assert_eq!(person_movies(&path).await, [(2, 12)]);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM people").await, 1);
+        assert_eq!(direct_flags(&path).await[0], (10, 1));
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [(13, sent_movie(5, 'a', None))]
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_unstored_person_changes_nothing() {
+        let (_dir, path, store) = store_with_movies(&[]).await;
+        assert!(subscribe_person(&store, 1, &[movie(11, "M", [None, None, None])]).await);
+        raw_exec(
+            &path,
+            "INSERT INTO movies (tmdb_id, title, direct) VALUES (20, 'Orphan', 0)",
+        )
+        .await;
+        assert!(!store.delete_person(tmdb(9)).await.expect("delete"));
+        assert_eq!(movie_ids(&store).await, [11, 20]);
+        assert_eq!(person_movies(&path).await, [(1, 11)]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_person_removal_changes_nothing() {
+        let cases = [
+            (
+                "people",
+                "CREATE TRIGGER refuse BEFORE DELETE ON people \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            ),
+            (
+                "movies",
+                "CREATE TRIGGER refuse BEFORE DELETE ON movies WHEN OLD.tmdb_id = 12 \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            ),
+        ];
+        for (case, trigger) in cases {
+            let (_dir, path, store) = store_with_movies(&[]).await;
+            let m = |id| movie(id, "M", [None, None, None]);
+            assert!(subscribe_person(&store, 1, &[m(11), m(12)]).await);
+            raw_exec(&path, trigger).await;
+            let result = store.delete_person(tmdb(1)).await;
+            assert!(matches!(result, Err(CoreError::Store)), "{case}");
+            assert_eq!(
+                count(&path, "SELECT COUNT(*) FROM people").await,
+                1,
+                "{case}"
+            );
+            assert_eq!(person_movies(&path).await, [(1, 11), (1, 12)], "{case}");
+            assert_eq!(movie_ids(&store).await, [11, 12], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribed_people_are_listed_by_name_then_id() {
+        let (_dir, _path, store) = store_with_movies(&[]).await;
+        for (id, name) in [(3, "Ann"), (1, "Bob"), (2, "Ann")] {
+            assert!(
+                store
+                    .insert_person(tmdb(id), name, None, &[])
+                    .await
+                    .expect("insert")
+            );
+        }
+        let listed: Vec<_> = store
+            .subscribed_people()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|(id, name)| (id.get(), name))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (2, "Ann".to_owned()),
+                (3, "Ann".to_owned()),
+                (1, "Bob".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_an_unreadable_person_is_a_store_error() {
+        let cases = [
+            (
+                "id",
+                "INSERT INTO people (tmdb_id, name) VALUES (0, 'Zero')",
+            ),
+            ("table", "DROP TABLE person_movies; DROP TABLE people"),
+        ];
+        for (case, sql) in cases {
+            let (_dir, path, store) = store_with_movies(&[]).await;
+            raw_exec(&path, sql).await;
+            assert!(
+                matches!(store.subscribed_people().await, Err(CoreError::Store)),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_released_claim_on_a_movie_nobody_wants_removes_it() {
+        let (_dir, _path, store) = store_with_movies(&[10]).await;
+        let m = |id| movie(id, "M", [None, None, None]);
+        assert!(subscribe_person(&store, 1, &[m(10), m(11), m(12), m(13)]).await);
+        assert!(subscribe_person(&store, 2, &[m(12)]).await);
+        for (id, hash) in [(10, 'a'), (11, 'b'), (12, 'c'), (13, 'd')] {
+            assert!(claim_movie(&store, id, hash, 5).await);
+        }
+        assert!(store.delete_person(tmdb(1)).await.expect("delete"));
+        for (id, hash) in [(10, 'a'), (11, 'b'), (12, 'c'), (13, 'e')] {
+            store
+                .release_movie_download(tmdb(id), &infohash(hash), 6)
+                .await
+                .expect("release");
+        }
+        assert_eq!(movie_ids(&store).await, [10, 12, 13]);
+        assert_eq!(
+            movie_searches_sorted(&store).await,
+            [
+                (10, at(6, SearchOutcome::Failed)),
+                (12, at(6, SearchOutcome::Failed)),
+                (13, sent_movie(5, 'd', None)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_changes_nothing() {
+        let cases = [
+            (
+                "delete",
+                "CREATE TRIGGER refuse BEFORE DELETE ON movies \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            ),
+            (
+                "update",
+                "CREATE TRIGGER refuse BEFORE UPDATE ON movies \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            ),
+        ];
+        for (case, trigger) in cases {
+            let (_dir, path, store) = store_with_movies(&[]).await;
+            assert!(subscribe_person(&store, 1, &[movie(11, "M", [None, None, None])]).await);
+            assert!(claim_movie(&store, 11, 'b', 5).await);
+            assert!(store.delete_person(tmdb(1)).await.expect("delete"));
+            raw_exec(&path, trigger).await;
+            let result = store
+                .release_movie_download(tmdb(11), &infohash('b'), 6)
+                .await;
+            assert!(matches!(result, Err(CoreError::Store)), "{case}");
+            assert_eq!(movie_ids(&store).await, [11], "{case}");
+            assert_eq!(
+                movie_searches_sorted(&store).await,
+                [(11, sent_movie(5, 'b', None))],
                 "{case}"
             );
         }

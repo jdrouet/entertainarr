@@ -1157,6 +1157,12 @@ mod tests {
         async fn cover_movies(&self, _: TmdbId, _: &[Movie]) -> Result<bool, Error> {
             Ok(false)
         }
+        async fn subscribed_people(&self) -> Result<Vec<(TmdbId, String)>, Error> {
+            Ok(Vec::new())
+        }
+        async fn delete_person(&self, _: TmdbId) -> Result<bool, Error> {
+            Ok(false)
+        }
     }
 
     struct FakeMetadata {
