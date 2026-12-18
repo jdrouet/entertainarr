@@ -125,7 +125,10 @@ fn plays_a_role(character: &str) -> bool {
     !lower.split('/').any(|role| {
         let role = role.split(" - ").next().unwrap_or_default();
         let role = role.split('(').next().unwrap_or_default().trim();
-        matches!(role, "self" | "himself" | "herself")
+        matches!(
+            role,
+            "self" | "himself" | "herself" | "themselves" | "themself"
+        )
     })
 }
 
@@ -1046,6 +1049,12 @@ mod tests {
                 {"id":107,"character":"Self - Guest"},
                 {"id":108,"character":"Narrator / Himself"},
                 {"id":109,"character":"Herself (voice)"},
+                {"id":120,"character":"Themselves"},
+                {"id":121,"character":"themself"},
+                {"id":122,"character":"THEMSELVES - Host"},
+                {"id":123,"character":"Themself (voice)"},
+                {"id":124,"character":"Narrator / Themselves"},
+                {"id":125,"character":"Themselves (archive footage)"},
                 {"id":199,"character":"Marty McFly"}],"crew":[]}}"#,
         )
         .await;
@@ -1062,7 +1071,9 @@ mod tests {
                 {"id":113,"character":""},
                 {"id":114},
                 {"id":115,"character":"Archive Keeper"},
-                {"id":116,"character":null}],"crew":[]}}"#,
+                {"id":116,"character":null},
+                {"id":130,"character":"Themselves Alone"},
+                {"id":131,"character":"Themselfie"}],"crew":[]}}"#,
         )
         .await;
         assert_eq!(
@@ -1074,7 +1085,9 @@ mod tests {
                 id(113),
                 id(114),
                 id(115),
-                id(116)
+                id(116),
+                id(130),
+                id(131)
             ]
         );
     }
