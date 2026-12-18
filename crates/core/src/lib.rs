@@ -25,7 +25,9 @@ use argon2::password_hash::{
 use sha2::{Digest, Sha256};
 
 pub use downloads::{Download, Downloads, Pause};
-pub use imports::{DownloadedFile, EpisodeImports, Library, LibraryPath, main_video};
+pub use imports::{
+    DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, main_video,
+};
 pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,

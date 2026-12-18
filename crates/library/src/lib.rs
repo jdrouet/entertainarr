@@ -5,16 +5,20 @@
 )]
 
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use entertainarr_core::{Error, Library, LibraryPath};
+use entertainarr_core::{Error, Library, LibraryPath, TagReader, TrackTags};
+use lofty::config::ParseOptions;
+use lofty::prelude::{Accessor, TaggedFileExt};
+use lofty::probe::Probe;
 use tempfile::{Builder, NamedTempFile};
 
 const NOT_A_FILE: &str = "the download's file is not a regular file";
 const MISSING_ROOT: &str = "the Library folder is missing";
 const INTERRUPTED: &str = "the copy was interrupted";
+const TAGS_INTERRUPTED: &str = "the tag read was interrupted";
 
 /// The Library folder; it must already exist.
 #[derive(Debug, Clone)]
@@ -85,6 +89,45 @@ fn place(reader: impl Read, parent: &Path, target: &Path) -> io::Result<()> {
 fn write_whole(mut reader: impl Read, temp: &mut NamedTempFile) -> io::Result<()> {
     io::copy(&mut reader, temp.as_file_mut())?;
     temp.as_file().sync_all()
+}
+
+/// Reads track tags from local files with `lofty`, never writing them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiskTags;
+
+impl TagReader for DiskTags {
+    async fn tags(&self, file: &Path) -> Result<TrackTags, Error> {
+        let file = file.to_path_buf();
+        tokio::task::spawn_blocking(move || tags_blocking(&file))
+            .await
+            .map_err(|_| Error::Library(TAGS_INTERRUPTED.to_owned()))?
+            .map_err(Error::Library)
+    }
+}
+
+/// Only a failure to open the file is an error; a `lofty` failure reads as no tags.
+fn tags_blocking(file: &Path) -> Result<TrackTags, String> {
+    let opened = File::open(file).map_err(|e| os_text(&e))?;
+    let probe =
+        Probe::new(BufReader::new(opened)).options(ParseOptions::new().read_properties(false));
+    let Ok(guessed) = probe.guess_file_type() else {
+        return Ok(TrackTags::default());
+    };
+    let Ok(tagged) = guessed.read() else {
+        return Ok(TrackTags::default());
+    };
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return Ok(TrackTags::default());
+    };
+    let title = tag
+        .title()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    Ok(TrackTags {
+        title,
+        track: tag.track().filter(|n| *n != 0),
+        disc: tag.disk().filter(|n| *n != 0),
+    })
 }
 
 /// The OS error text, or the error kind: neither carries a path.
@@ -282,5 +325,148 @@ mod tests {
     fn error_without_an_os_code_is_reduced_to_its_kind() {
         let error = io::Error::other("/secret/path");
         assert_eq!(os_text(&error), "other error");
+    }
+
+    fn synchsafe(n: usize) -> [u8; 4] {
+        let n = u32::try_from(n).expect("small");
+        [21, 14, 7, 0].map(|shift| u8::try_from((n >> shift) & 0x7f).expect("masked"))
+    }
+
+    fn flac_block(last: bool, kind: u8, body: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(body.len()).expect("small").to_be_bytes();
+        let mut block = vec![kind | if last { 0x80 } else { 0 }, len[1], len[2], len[3]];
+        block.extend_from_slice(body);
+        block
+    }
+
+    fn flac_with(comments: &[&str]) -> Vec<u8> {
+        let rate_channels_bits: u64 = (44_100 << 44) | (1 << 41) | (15 << 36);
+        let mut info = vec![0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0];
+        info.extend_from_slice(&rate_channels_bits.to_be_bytes());
+        info.extend_from_slice(&[0; 16]);
+        let mut bytes = b"fLaC".to_vec();
+        bytes.extend(flac_block(comments.is_empty(), 0, &info));
+        if !comments.is_empty() {
+            let mut body = 0_u32.to_le_bytes().to_vec();
+            body.extend(u32::try_from(comments.len()).expect("small").to_le_bytes());
+            for comment in comments {
+                body.extend(u32::try_from(comment.len()).expect("small").to_le_bytes());
+                body.extend_from_slice(comment.as_bytes());
+            }
+            bytes.extend(flac_block(true, 4, &body));
+        }
+        bytes
+    }
+
+    fn mpeg_frame() -> Vec<u8> {
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(417, 0);
+        frame
+    }
+
+    fn mp3_with(frames: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, text) in frames {
+            body.extend_from_slice(id.as_bytes());
+            body.extend(synchsafe(text.len() + 1));
+            body.extend_from_slice(&[0, 0, 3]);
+            body.extend_from_slice(text.as_bytes());
+        }
+        let mut bytes = b"ID3\x04\x00\x00".to_vec();
+        bytes.extend(synchsafe(body.len()));
+        bytes.extend(body);
+        bytes.extend(mpeg_frame());
+        bytes
+    }
+
+    fn id3v1_only(title: &str) -> Vec<u8> {
+        let mut tag = b"TAG".to_vec();
+        tag.extend_from_slice(title.as_bytes());
+        tag.resize(33, 0);
+        tag.resize(127, 0);
+        tag.push(255);
+        let mut bytes = mpeg_frame();
+        bytes.extend(tag);
+        bytes
+    }
+
+    async fn read(bytes: &[u8]) -> TrackTags {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("track");
+        fs::write(&path, bytes).expect("write");
+        DiskTags.tags(&path).await.expect("tags")
+    }
+
+    fn tags(title: Option<&str>, track: Option<u32>, disc: Option<u32>) -> TrackTags {
+        TrackTags {
+            title: title.map(str::to_owned),
+            track,
+            disc,
+        }
+    }
+
+    #[tokio::test]
+    async fn flac_tags_give_title_track_and_disc() {
+        let flac = flac_with(&["TITLE=Airbag", "TRACKNUMBER=1", "DISCNUMBER=2"]);
+        assert_eq!(read(&flac).await, tags(Some("Airbag"), Some(1), Some(2)));
+    }
+
+    #[tokio::test]
+    async fn mp3_track_of_a_total_gives_the_track_number() {
+        let mp3 = mp3_with(&[
+            ("TIT2", "Paranoid Android"),
+            ("TRCK", "3/12"),
+            ("TPOS", "1/2"),
+        ]);
+        assert_eq!(
+            read(&mp3).await,
+            tags(Some("Paranoid Android"), Some(3), Some(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn file_without_readable_tags_reads_as_none() {
+        let mut garbage = b"fLaC".to_vec();
+        garbage.extend_from_slice(&[0xff; 12]);
+        let rows: [(&str, Vec<u8>); 4] = [
+            ("no tag", flac_with(&[])),
+            ("unknown type", b"not audio at all".to_vec()),
+            ("empty", Vec::new()),
+            ("unparsable", garbage),
+        ];
+        for (row, bytes) in rows {
+            assert_eq!(read(&bytes).await, TrackTags::default(), "{row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_title_and_zero_numbers_read_as_none() {
+        let blank = flac_with(&["TITLE=   ", "TRACKNUMBER=0", "DISCNUMBER=0"]);
+        assert_eq!(read(&blank).await, TrackTags::default());
+        let padded = flac_with(&["TITLE=  Airbag ", "TRACKNUMBER=10", "DISCNUMBER=1"]);
+        assert_eq!(read(&padded).await, tags(Some("Airbag"), Some(10), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn tags_beyond_the_primary_one_are_read() {
+        let found = read(&id3v1_only("Karma Police")).await;
+        assert_eq!(found.title.as_deref(), Some("Karma Police"));
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_a_library_error_without_its_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = DiskTags
+            .tags(&dir.path().join("gone.flac"))
+            .await
+            .expect_err("missing");
+        assert!(matches!(err, Error::Library(_)));
+        let message = err.to_string();
+        assert_eq!(
+            message,
+            "Library write failed: No such file or directory (os error 2)"
+        );
+        assert!(!message.contains(dir.path().to_str().expect("utf8")));
+        assert!(!message.contains("gone"));
     }
 }

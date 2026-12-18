@@ -90,6 +90,23 @@ pub trait Library: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+/// What a track's embedded tags say; each field is `None` when absent, blank or zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackTags {
+    pub title: Option<String>,
+    pub track: Option<u32>,
+    pub disc: Option<u32>,
+}
+
+/// Port to the tags embedded in a downloaded audio file.
+pub trait TagReader: Send + Sync + 'static {
+    /// Reads `file`'s tags. A file whose tags cannot be parsed reads as having none.
+    ///
+    /// # Errors
+    /// Returns [`Error::Library`], with a message that names no path, if `file` cannot be opened.
+    fn tags(&self, file: &Path) -> impl Future<Output = Result<TrackTags, Error>> + Send;
+}
+
 /// Why a completed download could not be imported; its text is what the Episode keeps.
 #[derive(Debug, thiserror::Error)]
 enum ImportError {
