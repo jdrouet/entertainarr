@@ -1,0 +1,88 @@
+//! Artists and their Albums, from `MusicBrainz`.
+
+use crate::{CountryCode, Error};
+
+const ID_LEN: usize = 36;
+const HYPHENS: [usize; 4] = [8, 13, 18, 23];
+
+/// A `MusicBrainz` id: a UUID, stored lowercase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicBrainzId(String);
+
+impl MusicBrainzId {
+    /// Returns `None` unless `s` is a hyphenated UUID of hex digits.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        let valid = s.len() == ID_LEN
+            && s.bytes().enumerate().all(|(i, b)| {
+                if HYPHENS.contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            });
+        valid.then(|| Self(s.to_ascii_lowercase()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What an Artist search lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistSummary {
+    pub id: MusicBrainzId,
+    pub name: String,
+    /// `MusicBrainz`'s artist type: Person, Group, Orchestra…
+    pub kind: Option<String>,
+    pub country: Option<CountryCode>,
+    /// `MusicBrainz`'s free-text comment that tells same-named Artists apart.
+    pub disambiguation: Option<String>,
+}
+
+/// Port to the source of Artist and Album data (ADR-0005).
+pub trait MusicMetadata: Send + Sync + 'static {
+    /// The query arrives trimmed and non-empty. No match is `Ok` with an empty list.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn search_artists(
+        &self,
+        query: &str,
+    ) -> impl Future<Output = Result<Vec<ArtistSummary>, Error>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn musicbrainz_id_is_a_uuid_kept_lowercase() {
+        let upper = MusicBrainzId::parse("A74B1B7F-71A5-4011-9441-D0B5E4122711").expect("id");
+        assert_eq!(upper.as_str(), "a74b1b7f-71a5-4011-9441-d0b5e4122711");
+        let lower = MusicBrainzId::parse("a74b1b7f-71a5-4011-9441-d0b5e4122711").expect("id");
+        assert_eq!(lower.as_str(), "a74b1b7f-71a5-4011-9441-d0b5e4122711");
+    }
+
+    #[test]
+    fn musicbrainz_id_rejects_what_is_not_a_uuid() {
+        for (case, input) in [
+            ("empty", ""),
+            ("no hyphens", "a74b1b7f71a540119441d0b5e4122711"),
+            ("35 chars", "a74b1b7f-71a5-4011-9441-d0b5e412271"),
+            ("37 chars", "a74b1b7f-71a5-4011-9441-d0b5e41227111"),
+            ("hyphen moved", "a74b1b7-f71a5-4011-9441-d0b5e4122711"),
+            (
+                "hex digit for a hyphen",
+                "a74b1b7fa71a5-4011-9441-d0b5e4122711",
+            ),
+            ("not hex", "g74b1b7f-71a5-4011-9441-d0b5e4122711"),
+            ("braces", "{74b1b7f-71a5-4011-9441-d0b5e412271}"),
+            ("leading space", " a74b1b7f-71a5-4011-9441-d0b5e412271"),
+        ] {
+            assert_eq!(MusicBrainzId::parse(input), None, "{case}");
+        }
+    }
+}
