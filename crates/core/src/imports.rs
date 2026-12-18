@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::movies::Movie;
-use crate::music::{Album, ArtistSummary};
+use crate::music::Album;
 use crate::releases::{InfoHash, TorrentClient};
 use crate::shows::{Episode, SearchOutcome, ShowStore, ShowSummary};
 
@@ -66,12 +66,12 @@ impl LibraryPath {
         Self(vec![name.clone(), name])
     }
 
-    /// A file of `album` by `artist`: `<Artist>/<Title> (<Year>)/<stem>.<ext>`. The folders fall back
-    /// to `Unknown Artist` and `MusicBrainz <id>` when a name sanitises to nothing. `stem` and `ext`
-    /// are used as given: the stem comes from [`track_stems`], or is `cover`.
+    /// A file of `album` by the Artist named `artist`: `<Artist>/<Title> (<Year>)/<stem>.<ext>`. The
+    /// folders fall back to `Unknown Artist` and `MusicBrainz <id>` when a name sanitises to
+    /// nothing. `stem` and `ext` are used as given: the stem comes from [`track_stems`], or is `cover`.
     #[must_use]
-    pub fn album_file(artist: &ArtistSummary, album: &Album, stem: &str, ext: &str) -> Self {
-        let mut artist_name = album_name(&artist.name);
+    pub fn album_file(artist: &str, album: &Album, stem: &str, ext: &str) -> Self {
+        let mut artist_name = album_name(artist);
         if artist_name.is_empty() {
             "Unknown Artist".clone_into(&mut artist_name);
         }
@@ -486,7 +486,7 @@ mod tests {
     use crate::block_on;
     use crate::fakes::{FakeClient, FakeLibrary, FakeStore, hash};
     use crate::movies::MovieSummary;
-    use crate::music::{Album, ArtistSummary, MusicBrainzId};
+    use crate::music::{Album, MusicBrainzId};
     use crate::shows::{AirDate, EpisodeNumber, LastSearch, SeasonNumber, Show, TmdbId};
 
     fn show(title: &str, first_air_date: Option<&str>) -> ShowSummary {
@@ -797,16 +797,6 @@ mod tests {
 
     const ABBEY: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
 
-    fn artist(name: &str) -> ArtistSummary {
-        ArtistSummary {
-            id: MusicBrainzId::parse("5b11f4ce-a62d-471e-81fc-a69a8278c7da").expect("valid id"),
-            name: name.to_owned(),
-            kind: None,
-            country: None,
-            disambiguation: None,
-        }
-    }
-
     fn album(title: &str, year: Option<u16>) -> Album {
         Album {
             id: MusicBrainzId::parse(ABBEY).expect("valid id"),
@@ -816,15 +806,10 @@ mod tests {
     }
 
     fn album_path(artist_name: &str, title: &str, year: Option<u16>) -> String {
-        LibraryPath::album_file(
-            &artist(artist_name),
-            &album(title, year),
-            "01 - Airbag",
-            "flac",
-        )
-        .components()
-        .collect::<Vec<_>>()
-        .join("/")
+        LibraryPath::album_file(artist_name, &album(title, year), "01 - Airbag", "flac")
+            .components()
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     fn tags(title: Option<&str>, track: Option<u32>, disc: Option<u32>) -> TrackTags {
