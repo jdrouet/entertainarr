@@ -35,6 +35,11 @@
     }
   }
 
+  function stateText(a: Album) {
+    if (a.in_library) return a.needs_check ? 'In Library · Needs check' : 'In Library'
+    return a.import_error === null ? 'Wanted' : `Wanted · Import failed: ${a.import_error}`
+  }
+
   void loadAlbums()
   void loadTitle()
 </script>
@@ -54,7 +59,7 @@
   {:else}
     <ul>
       {#each albums as a (a.mbid)}
-        <li>{a.title} · {a.year ?? 'Unknown year'} · {a.in_library ? 'In Library' : 'Wanted'}</li>
+        <li>{a.title} · {a.year ?? 'Unknown year'} · {stateText(a)}</li>
       {/each}
     </ul>
   {/if}

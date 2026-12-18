@@ -458,9 +458,16 @@ test('a User subscribes to the stub Artist and opens its Artist page', async ({
   await expect(page.getByText('Stub Live')).toHaveCount(0)
 })
 
-function album(n: number, title: string, year: number | null, in_library = false) {
+function album(
+  n: number,
+  title: string,
+  year: number | null,
+  in_library = false,
+  needs_check = false,
+  import_error: string | null = null,
+) {
   const mbid = `00000000-0000-4000-8000-1${String(n).padStart(11, '0')}`
-  return { mbid, title, year, in_library }
+  return { mbid, title, year, in_library, needs_check, import_error }
 }
 
 async function openArtist(page: Page, id: string) {
@@ -540,17 +547,59 @@ for (const [name, answerWith] of [
   })
 }
 
+test('the Artist page shows an Album that Needs check and an Album whose Import failed', async ({
+  page,
+}) => {
+  await fakeArtists(page, [], {
+    list: () => [ra],
+    albums: () => [
+      album(1, 'Plain Wanted', 2001),
+      album(2, 'Plain Kept', 2002, true),
+      album(3, 'Short Box', 2003, true, true),
+      album(4, 'Broken Rip', null, false, false, 'the download has no audio file'),
+      album(5, 'Odd Wanted', 2005, false, true),
+      album(6, 'Odd Kept', 2006, true, false, 'stale'),
+    ],
+  })
+  await openArtist(page, ra.mbid)
+  await expect(albumRows(page)).toHaveText([
+    'Plain Wanted · 2001 · Wanted',
+    'Plain Kept · 2002 · In Library',
+    'Short Box · 2003 · In Library · Needs check',
+    'Broken Rip · Unknown year · Wanted · Import failed: the download has no audio file',
+    'Odd Wanted · 2005 · Wanted',
+    'Odd Kept · 2006 · In Library',
+  ])
+  await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
 test('the Artist page alerts on a malformed Album', async ({ page }) => {
   const good = album(1, 'Good', 2000)
+  const without = (field: string) =>
+    Object.fromEntries(Object.entries(good).filter(([k]) => k !== field))
   const bodies = [
     [good, { ...good, mbid: 1 }],
     [good, { ...good, title: 1 }],
     [good, { ...good, year: '2000' }],
     [good, { ...good, in_library: 'false' }],
+    [good, { ...good, needs_check: 'false' }],
+    [good, without('needs_check')],
+    [good, { ...good, import_error: 1 }],
+    [good, without('import_error')],
   ]
   await fakeArtists(page, [], { list: () => [ra], albums: (n) => bodies[n] })
   await signInAsAdmin(page)
-  for (const field of ['mbid', 'title', 'year', 'in_library']) {
+  const fields = [
+    'mbid',
+    'title',
+    'year',
+    'in_library',
+    'needs_check',
+    'needs_check missing',
+    'import_error',
+    'import_error missing',
+  ]
+  for (const field of fields) {
     await test.step(field, async () => {
       await page.goto(`/artists/${ra.mbid}`)
       await expect(page.getByRole('alert')).toHaveText(failed)
