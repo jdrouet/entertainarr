@@ -145,7 +145,6 @@ pub trait AlbumStore: Send + Sync + 'static {
     /// Returns an error if the store cannot be read or holds an unreadable row.
     fn wanted_albums(&self) -> impl Future<Output = Result<Vec<(Album, String)>, Error>> + Send;
     /// Each Album's last search, in no set order; never-searched Albums are absent.
-    /// `import_error` is always `None`.
     ///
     /// # Errors
     /// Returns an error if the store cannot be read or holds an unreadable row.
@@ -164,7 +163,7 @@ pub trait AlbumStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Atomically claims the Album under `hash`; `true` only for the one caller that finds it
     /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Album.
-    /// A won claim records `Sent(hash)` at `at`.
+    /// A won claim records `Sent(hash)` at `at`, with no import error.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -175,8 +174,8 @@ pub trait AlbumStore: Send + Sync + 'static {
         at: i64,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Gives up a claim after a failed add: if the Album is claimed under `hash` and not in the
-    /// Library, clears the claim and records a `Failed` search at `at`. Any other Album is left
-    /// as it was.
+    /// Library, clears the claim and its import error and records a `Failed` search at `at`. Any
+    /// other Album is left as it was.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -185,6 +184,29 @@ pub trait AlbumStore: Send + Sync + 'static {
         id: &MusicBrainzId,
         hash: &InfoHash,
         at: i64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Puts the Album in the Library with `needs_check` and clears its import error, only if it
+    /// is claimed under `hash` and not in the Library yet; `true` only then. Otherwise `false`,
+    /// nothing changed. The hash stays, so the Album is never searched again.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn mark_album_imported(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        needs_check: bool,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    /// Stores `error` on the Album only if it is claimed under `hash` and not in the Library.
+    /// Any other Album is left as it was, with `Ok`.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn record_album_import_failure(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        error: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 

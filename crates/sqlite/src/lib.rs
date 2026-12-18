@@ -966,15 +966,15 @@ impl AlbumStore for Sqlite {
     }
 
     async fn album_searches(&self) -> Result<Vec<(MusicBrainzId, LastSearch)>, CoreError> {
-        let rows: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
-            "SELECT mbid, searched_at, search_failed, torrent_hash FROM albums \
+        let rows: Vec<AlbumSearchRow> = sqlx::query_as(
+            "SELECT mbid, searched_at, search_failed, torrent_hash, import_error FROM albums \
              WHERE searched_at IS NOT NULL",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(store_err)?;
         rows.into_iter()
-            .map(|(id, at, failed, hash)| {
+            .map(|(id, at, failed, hash, import_error)| {
                 let outcome = match (hash, failed) {
                     (Some(hash), 0) => {
                         SearchOutcome::Sent(InfoHash::parse(&hash).ok_or(CoreError::Store)?)
@@ -988,7 +988,7 @@ impl AlbumStore for Sqlite {
                     LastSearch {
                         at,
                         outcome,
-                        import_error: None,
+                        import_error,
                     },
                 ))
             })
@@ -1025,7 +1025,8 @@ impl AlbumStore for Sqlite {
         at: i64,
     ) -> Result<bool, CoreError> {
         sqlx::query(
-            "UPDATE albums SET torrent_hash = ?1, searched_at = ?2, search_failed = 0 \
+            "UPDATE albums SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
+             import_error = NULL \
              WHERE mbid = ?3 AND torrent_hash IS NULL",
         )
         .bind(hash.as_str())
@@ -1044,10 +1045,49 @@ impl AlbumStore for Sqlite {
         at: i64,
     ) -> Result<(), CoreError> {
         sqlx::query(
-            "UPDATE albums SET torrent_hash = NULL, search_failed = 1, searched_at = ?1 \
+            "UPDATE albums SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
+             import_error = NULL \
              WHERE mbid = ?2 AND torrent_hash = ?3 AND in_library = 0",
         )
         .bind(at)
+        .bind(id.as_str())
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_err)
+    }
+
+    async fn mark_album_imported(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        needs_check: bool,
+    ) -> Result<bool, CoreError> {
+        sqlx::query(
+            "UPDATE albums SET in_library = 1, needs_check = ?1, import_error = NULL \
+             WHERE mbid = ?2 AND torrent_hash = ?3 AND in_library = 0",
+        )
+        .bind(needs_check)
+        .bind(id.as_str())
+        .bind(hash.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(store_err)
+    }
+
+    async fn record_album_import_failure(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        error: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE albums SET import_error = ?1 \
+             WHERE mbid = ?2 AND torrent_hash = ?3 AND in_library = 0",
+        )
+        .bind(error)
         .bind(id.as_str())
         .bind(hash.as_str())
         .execute(&self.pool)
@@ -1246,6 +1286,8 @@ type MovieRow = (
 
 /// `movies` search columns: id, searched at, search failed, hash, import error.
 type MovieSearchRow = (i64, i64, i64, Option<String>, Option<String>);
+/// `albums` search columns: id, searched at, search failed, hash, import error.
+type AlbumSearchRow = (String, i64, i64, Option<String>, Option<String>);
 
 /// `episodes` columns: season, number, searched at, search failed, hash, import error.
 type SearchRow = (i64, i64, i64, i64, Option<String>, Option<String>);
@@ -1335,8 +1377,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 14);
-        assert_eq!(succeeded, 14);
+        assert_eq!(applied, 15);
+        assert_eq!(succeeded, 15);
     }
 
     #[tokio::test]
@@ -4725,8 +4767,208 @@ mod tests {
         let release = store
             .release_album_download(&mbid(10), &infohash('a'), 5)
             .await;
-        for (case, result) in [("record", record), ("claim", claim), ("release", release)] {
+        let mark = store
+            .mark_album_imported(&mbid(10), &infohash('a'), true)
+            .await
+            .map(|_| ());
+        let import_failure = store
+            .record_album_import_failure(&mbid(10), &infohash('a'), "boom")
+            .await;
+        for (case, result) in [
+            ("record", record),
+            ("claim", claim),
+            ("release", release),
+            ("mark", mark),
+            ("import failure", import_failure),
+        ] {
             assert!(matches!(result, Err(CoreError::Store)), "{case}");
         }
+    }
+
+    async fn album_import_rows(path: &Path) -> Vec<ImportRow> {
+        sqlx::query_as(
+            "SELECT mbid, in_library, needs_check, import_error FROM albums ORDER BY mbid",
+        )
+        .fetch_all(&mut raw(path).await)
+        .await
+        .expect("album import rows")
+    }
+
+    fn import_row(n: u8, in_library: i64, needs_check: i64, error: Option<&str>) -> ImportRow {
+        (sid(n), in_library, needs_check, error.map(str::to_owned))
+    }
+
+    type ImportRow = (String, i64, i64, Option<String>);
+
+    async fn mark_album(store: &Sqlite, n: u8, hash: char, needs_check: bool) -> bool {
+        store
+            .mark_album_imported(&mbid(n), &infohash(hash), needs_check)
+            .await
+            .expect("mark")
+    }
+
+    async fn fail_import(store: &Sqlite, n: u8, hash: char, error: &str) {
+        store
+            .record_album_import_failure(&mbid(n), &infohash(hash), error)
+            .await
+            .expect("import failure");
+    }
+
+    #[tokio::test]
+    async fn album_imports_migration_keeps_existing_albums() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0015").await;
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO artists (mbid, name) VALUES ('{}', 'One'); \
+                 INSERT INTO albums (mbid, title, in_library, searched_at, torrent_hash) \
+                 VALUES ('{}', 'Ten', 0, 5, '{}'); \
+                 INSERT INTO albums (mbid, title, in_library) VALUES ('{}', 'Eleven', 1); \
+                 INSERT INTO artist_albums (artist_id, album_id) VALUES ('{}', '{}'); \
+                 INSERT INTO artist_albums (artist_id, album_id) VALUES ('{}', '{}')",
+                sid(1),
+                sid(10),
+                "a".repeat(40),
+                sid(11),
+                sid(1),
+                sid(10),
+                sid(1),
+                sid(11)
+            ),
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+
+        assert_eq!(
+            album_import_rows(&path).await,
+            [import_row(10, 0, 0, None), import_row(11, 1, 0, None)]
+        );
+        assert_eq!(album_searches_sorted(&store).await, [sent(10, 5, 'a')]);
+        let bad = sqlx::query("UPDATE albums SET needs_check = 2")
+            .execute(&mut raw(&path).await)
+            .await;
+        assert!(bad.is_err());
+        assert!(mark_album(&store, 10, 'a', true).await);
+    }
+
+    #[tokio::test]
+    async fn an_imported_album_is_in_the_library_with_its_flag_and_no_error() {
+        let (_dir, path, store) = store_with_albums(&[10, 11, 12]).await;
+        for (n, hash) in [(10, 'a'), (11, 'b'), (12, 'c')] {
+            assert!(claim_album(&store, n, hash, 5).await);
+            fail_import(&store, n, hash, "boom").await;
+        }
+
+        assert!(mark_album(&store, 10, 'a', true).await);
+        assert!(mark_album(&store, 11, 'b', false).await);
+
+        assert_eq!(
+            album_import_rows(&path).await,
+            [
+                import_row(10, 1, 1, None),
+                import_row(11, 1, 0, None),
+                import_row(12, 0, 0, Some("boom")),
+            ]
+        );
+        let searches = album_searches_sorted(&store).await;
+        assert_eq!(searches[0], sent(10, 5, 'a'));
+        assert_eq!(searches[1], sent(11, 5, 'b'));
+        assert_eq!(searches[2].1.import_error.as_deref(), Some("boom"));
+        let wanted = store.wanted_albums().await.expect("wanted");
+        assert_eq!(wanted, [(album(12, "A", None), "One".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn marking_an_album_needs_its_own_claim_and_a_wanted_album() {
+        let (_dir, path, store) = store_with_albums(&[10, 11]).await;
+        assert!(claim_album(&store, 10, 'a', 5).await);
+        let before = album_import_rows(&path).await;
+
+        assert!(!mark_album(&store, 10, 'b', true).await);
+        assert_eq!(album_import_rows(&path).await, before);
+        assert!(!mark_album(&store, 11, 'a', true).await);
+        assert_eq!(album_import_rows(&path).await, before);
+        assert!(!mark_album(&store, 99, 'a', true).await);
+        assert_eq!(album_import_rows(&path).await, before);
+
+        assert!(mark_album(&store, 10, 'a', true).await);
+        assert!(!mark_album(&store, 10, 'a', false).await);
+        assert_eq!(
+            album_import_rows(&path).await,
+            [import_row(10, 1, 1, None), import_row(11, 0, 0, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_album_import_failure_needs_its_own_claim_and_a_wanted_album() {
+        let (_dir, path, store) = store_with_albums(&[10, 11, 12]).await;
+        for (n, hash) in [(10, 'a'), (11, 'a'), (12, 'c')] {
+            assert!(claim_album(&store, n, hash, 5).await);
+        }
+        raw_exec(
+            &path,
+            &format!(
+                "UPDATE albums SET in_library = 1 WHERE mbid = '{}'",
+                sid(12)
+            ),
+        )
+        .await;
+
+        fail_import(&store, 10, 'b', "e0").await;
+        assert_eq!(
+            album_import_rows(&path).await,
+            [
+                import_row(10, 0, 0, None),
+                import_row(11, 0, 0, None),
+                import_row(12, 1, 0, None)
+            ]
+        );
+        fail_import(&store, 10, 'a', "e1").await;
+        let searches = album_searches_sorted(&store).await;
+        assert_eq!(searches[0].1.import_error.as_deref(), Some("e1"));
+        assert_eq!(searches[1].1.import_error, None);
+        fail_import(&store, 12, 'c', "e3").await;
+        assert_eq!(
+            album_import_rows(&path).await,
+            [
+                import_row(10, 0, 0, Some("e1")),
+                import_row(11, 0, 0, None),
+                import_row(12, 1, 0, None)
+            ]
+        );
+        fail_import(&store, 10, 'a', "e2").await;
+        assert_eq!(
+            album_import_rows(&path).await[0],
+            import_row(10, 0, 0, Some("e2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_released_or_new_album_claim_starts_with_no_error() {
+        let (_dir, path, store) = store_with_albums(&[10, 11]).await;
+        assert!(claim_album(&store, 10, 'a', 5).await);
+        fail_import(&store, 10, 'a', "e").await;
+        store
+            .release_album_download(&mbid(10), &infohash('a'), 6)
+            .await
+            .expect("release");
+        assert_eq!(
+            album_searches_sorted(&store).await,
+            [(mbid(10), at(6, SearchOutcome::Failed))]
+        );
+
+        raw_exec(
+            &path,
+            &format!(
+                "UPDATE albums SET import_error = 'old' WHERE mbid = '{}'",
+                sid(11)
+            ),
+        )
+        .await;
+        assert!(claim_album(&store, 11, 'b', 7).await);
+        let searches = album_searches_sorted(&store).await;
+        assert_eq!(searches[1], sent(11, 7, 'b'));
     }
 }
