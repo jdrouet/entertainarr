@@ -1,12 +1,17 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::movies::Movie;
+use crate::music::{Album, ArtistSummary};
 use crate::releases::{InfoHash, TorrentClient};
 use crate::shows::{Episode, SearchOutcome, ShowStore, ShowSummary};
 
 /// The most characters of an import failure the store keeps.
 pub(crate) const IMPORT_ERROR_MAX_CHARS: usize = 200;
+
+const ALBUM_NAME_MAX_BYTES: usize = 120;
 
 /// A file of a completed download: `name` is relative to the download's save path, `path` is where
 /// this process reads it.
@@ -59,6 +64,26 @@ impl LibraryPath {
             None => title,
         };
         Self(vec![name.clone(), name])
+    }
+
+    /// A file of `album` by `artist`: `<Artist>/<Title> (<Year>)/<stem>.<ext>`. The folders fall back
+    /// to `Unknown Artist` and `MusicBrainz <id>` when a name sanitises to nothing. `stem` and `ext`
+    /// are used as given: the stem comes from [`track_stems`], or is `cover`.
+    #[must_use]
+    pub fn album_file(artist: &ArtistSummary, album: &Album, stem: &str, ext: &str) -> Self {
+        let mut artist_name = album_name(&artist.name);
+        if artist_name.is_empty() {
+            "Unknown Artist".clone_into(&mut artist_name);
+        }
+        let mut title = album_name(&album.title);
+        if title.is_empty() {
+            title = format!("MusicBrainz {}", album.id.as_str());
+        }
+        let folder = match album.year {
+            Some(year) => format!("{title} ({year})"),
+            None => title,
+        };
+        Self(vec![artist_name, folder, format!("{stem}.{ext}")])
     }
 
     #[must_use]
@@ -298,6 +323,80 @@ fn is_sample(path: &Path) -> bool {
             .any(|token| token.eq_ignore_ascii_case("sample"))
 }
 
+/// One file stem per track of an Album, in input order. A track is named `NN - Title`, or `NN`
+/// when its title is empty; the title is the tag, else the file's own stem.
+///
+/// The number is the tag's when every track has one and no two share a disc and number. It
+/// counts across discs in (disc, track) order when the tags span several discs, and follows the
+/// download's path order when a number is missing or repeated.
+#[must_use]
+pub fn track_stems(tracks: &[(&DownloadedFile, TrackTags)]) -> Vec<String> {
+    tracks
+        .iter()
+        .zip(track_numbers(tracks))
+        .map(|((file, tags), number)| {
+            let raw: Cow<'_, str> = tags.title.as_deref().map_or_else(
+                || file.name.file_stem().unwrap_or_default().to_string_lossy(),
+                Cow::Borrowed,
+            );
+            let title = album_name(&raw);
+            if title.is_empty() {
+                format!("{number:02}")
+            } else {
+                format!("{number:02} - {title}")
+            }
+        })
+        .collect()
+}
+
+fn track_numbers(tracks: &[(&DownloadedFile, TrackTags)]) -> Vec<u32> {
+    let keys: Option<Vec<(u32, u32)>> = tracks
+        .iter()
+        .map(|(_, tags)| tags.track.map(|track| (tags.disc.unwrap_or(1), track)))
+        .collect();
+    let order: Vec<usize> = match keys {
+        Some(keys) if distinct(&keys) => {
+            if !spans_discs(&keys) {
+                return keys.into_iter().map(|(_, track)| track).collect();
+            }
+            indices_in_order(keys)
+        }
+        _ => indices_in_order(tracks.iter().map(|(file, _)| &file.name)),
+    };
+    let mut numbered: Vec<_> = order.into_iter().zip(1u32..).collect();
+    numbered.sort_unstable();
+    numbered.into_iter().map(|(_, number)| number).collect()
+}
+
+fn distinct(keys: &[(u32, u32)]) -> bool {
+    keys.iter().collect::<BTreeSet<_>>().len() == keys.len()
+}
+
+fn spans_discs(keys: &[(u32, u32)]) -> bool {
+    keys.iter()
+        .map(|&(disc, _)| disc)
+        .collect::<BTreeSet<_>>()
+        .len()
+        > 1
+}
+
+/// The positions of `items`, from the smallest item to the largest.
+fn indices_in_order<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<usize> {
+    let mut order: Vec<_> = items.into_iter().zip(0usize..).collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, index)| index).collect()
+}
+
+/// A name for an Album's folder or track: sanitised, not hidden, and short.
+// A leading dot hides the entry on samba; the cap keeps whole paths short for samba clients and Sonos.
+// ponytail: fixed byte cap, make it configurable if a player needs less.
+fn album_name(raw: &str) -> String {
+    let clean = sanitise(raw);
+    let visible = clean.trim_start_matches(['.', ' ']);
+    let cut = &visible[..visible.floor_char_boundary(ALBUM_NAME_MAX_BYTES)];
+    cut.trim_end_matches([' ', '.']).to_owned()
+}
+
 /// Sonarr's default replacement of characters a file name cannot hold.
 fn sanitise(name: &str) -> String {
     let replaced = name.replace(": ", " - ");
@@ -326,6 +425,7 @@ mod tests {
     use crate::block_on;
     use crate::fakes::{FakeClient, FakeLibrary, FakeStore, hash};
     use crate::movies::MovieSummary;
+    use crate::music::{Album, ArtistSummary, MusicBrainzId};
     use crate::shows::{AirDate, EpisodeNumber, LastSearch, SeasonNumber, Show, TmdbId};
 
     fn show(title: &str, first_air_date: Option<&str>) -> ShowSummary {
@@ -519,6 +619,270 @@ mod tests {
     fn download_without_a_video_file_has_no_main_video() {
         let files = [file("a.nfo", 9), file("b.srt", 1)];
         assert_eq!(main_video(&files), None);
+    }
+
+    const ABBEY: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+
+    fn artist(name: &str) -> ArtistSummary {
+        ArtistSummary {
+            id: MusicBrainzId::parse("5b11f4ce-a62d-471e-81fc-a69a8278c7da").expect("valid id"),
+            name: name.to_owned(),
+            kind: None,
+            country: None,
+            disambiguation: None,
+        }
+    }
+
+    fn album(title: &str, year: Option<u16>) -> Album {
+        Album {
+            id: MusicBrainzId::parse(ABBEY).expect("valid id"),
+            title: title.to_owned(),
+            year,
+        }
+    }
+
+    fn album_path(artist_name: &str, title: &str, year: Option<u16>) -> String {
+        LibraryPath::album_file(
+            &artist(artist_name),
+            &album(title, year),
+            "01 - Airbag",
+            "flac",
+        )
+        .components()
+        .collect::<Vec<_>>()
+        .join("/")
+    }
+
+    fn tags(title: Option<&str>, track: Option<u32>, disc: Option<u32>) -> TrackTags {
+        TrackTags {
+            title: title.map(str::to_owned),
+            track,
+            disc,
+        }
+    }
+
+    fn stems(rows: &[(&str, TrackTags)]) -> Vec<String> {
+        let files: Vec<_> = rows.iter().map(|(name, _)| file(name, 1)).collect();
+        let tracks: Vec<_> = files
+            .iter()
+            .zip(rows)
+            .map(|(file, (_, tags))| (file, tags.clone()))
+            .collect();
+        track_stems(&tracks)
+    }
+
+    #[test]
+    fn album_path_is_artist_then_album_and_year_then_track() {
+        assert_eq!(
+            album_path("Radiohead", "OK Computer", Some(1997)),
+            "Radiohead/OK Computer (1997)/01 - Airbag.flac"
+        );
+    }
+
+    #[test]
+    fn album_folder_names_are_sanitised_with_fallbacks() {
+        let rows = [
+            (
+                "no year",
+                "Radiohead",
+                "OK Computer",
+                None,
+                "Radiohead/OK Computer",
+            ),
+            (
+                "dots artist",
+                "..",
+                "X",
+                Some(2000),
+                "Unknown Artist/X (2000)",
+            ),
+            (
+                "empty artist",
+                "",
+                "X",
+                Some(2000),
+                "Unknown Artist/X (2000)",
+            ),
+            (
+                "empty title",
+                "A",
+                "<>",
+                Some(2000),
+                "A/MusicBrainz a74b1b7f-71a5-4011-9441-d0b5e4122711 (2000)",
+            ),
+            (
+                "slash and colon",
+                "A",
+                "AC/DC: Live",
+                Some(1992),
+                "A/AC+DC - Live (1992)",
+            ),
+            (
+                "hidden artist",
+                ".hidden",
+                "X",
+                Some(2000),
+                "hidden/X (2000)",
+            ),
+            (
+                "leading dots title",
+                "A",
+                "...And Justice for All",
+                Some(1988),
+                "A/And Justice for All (1988)",
+            ),
+            ("dot then space", ". A", "X", Some(2000), "A/X (2000)"),
+        ];
+        for (row, artist_name, title, year, folder) in rows {
+            assert_eq!(
+                album_path(artist_name, title, year),
+                format!("{folder}/01 - Airbag.flac"),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_names_are_cut_at_a_char_boundary() {
+        let rows = [
+            ("ascii", "a".repeat(300), "a".repeat(120)),
+            (
+                "trailing space",
+                format!("{} {}", "a".repeat(119), "b".repeat(50)),
+                "a".repeat(119),
+            ),
+            (
+                "trailing dot",
+                format!("{}.{}", "a".repeat(119), "b".repeat(50)),
+                "a".repeat(119),
+            ),
+            ("two byte chars", "é".repeat(100), "é".repeat(60)),
+            (
+                "limit inside a char",
+                format!("a{}", "é".repeat(100)),
+                format!("a{}", "é".repeat(59)),
+            ),
+        ];
+        for (row, raw, cut) in rows {
+            assert_eq!(
+                album_path(&raw, &raw, None),
+                format!("{cut}/{cut}/01 - Airbag.flac"),
+                "{row} folder"
+            );
+            assert_eq!(
+                stems(&[("a.flac", tags(Some(&raw), Some(1), None))]),
+                [format!("01 - {cut}")],
+                "{row} track"
+            );
+        }
+    }
+
+    #[test]
+    fn track_names_come_from_tags_then_file_stem_then_number() {
+        let rows = [
+            ("tag title", "x.flac", Some("Airbag"), 1, "01 - Airbag"),
+            ("file stem", "a/03 Lucky.flac", None, 3, "03 - 03 Lucky"),
+            ("nothing left", "x.flac", Some("<>"), 3, "03"),
+            (
+                "illegal characters",
+                "x.flac",
+                Some("A/B: C"),
+                1,
+                "01 - A+B - C",
+            ),
+            ("leading dot", "x.flac", Some(".Hidden"), 1, "01 - Hidden"),
+            ("only dots", "x.flac", Some(".."), 2, "02"),
+        ];
+        for (row, name, title, track, stem) in rows {
+            assert_eq!(
+                stems(&[(name, tags(title, Some(track), None))]),
+                [stem],
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn unique_tag_numbers_are_kept_whatever_the_path_order() {
+        let stems = stems(&[
+            ("b.flac", tags(Some("B"), Some(3), None)),
+            ("a.flac", tags(Some("A"), Some(5), None)),
+        ]);
+        assert_eq!(stems, ["03 - B", "05 - A"]);
+    }
+
+    #[test]
+    fn missing_or_repeated_numbers_fall_back_to_path_order() {
+        let rows = [
+            (
+                "no number",
+                vec![
+                    ("c.flac", tags(Some("C"), Some(1), None)),
+                    ("a.flac", tags(Some("A"), Some(2), None)),
+                    ("b.flac", tags(Some("B"), None, None)),
+                ],
+                ["03 - C", "01 - A", "02 - B"],
+            ),
+            (
+                "repeated pair",
+                vec![
+                    ("c.flac", tags(Some("C"), Some(1), None)),
+                    ("a.flac", tags(Some("A"), Some(2), None)),
+                    ("b.flac", tags(Some("B"), Some(2), None)),
+                ],
+                ["03 - C", "01 - A", "02 - B"],
+            ),
+            (
+                "repeated pair with a missing disc",
+                vec![
+                    ("c.flac", tags(Some("C"), Some(3), None)),
+                    ("a.flac", tags(Some("A"), Some(1), Some(1))),
+                    ("b.flac", tags(Some("B"), Some(3), Some(1))),
+                ],
+                ["03 - C", "01 - A", "02 - B"],
+            ),
+        ];
+        for (row, input, expected) in rows {
+            assert_eq!(stems(&input), expected, "{row}");
+        }
+    }
+
+    #[test]
+    fn two_discs_are_numbered_across_discs() {
+        let stems = stems(&[
+            ("a.flac", tags(Some("A"), Some(1), Some(2))),
+            ("c.flac", tags(Some("C"), Some(2), Some(1))),
+            ("b.flac", tags(Some("B"), Some(1), Some(1))),
+        ]);
+        assert_eq!(stems, ["03 - A", "02 - C", "01 - B"]);
+    }
+
+    #[test]
+    fn missing_disc_counts_as_disc_one() {
+        let stems = stems(&[
+            ("a.flac", tags(Some("A"), Some(4), None)),
+            ("b.flac", tags(Some("B"), Some(2), Some(1))),
+        ]);
+        assert_eq!(stems, ["04 - A", "02 - B"]);
+    }
+
+    #[test]
+    fn missing_number_wins_over_two_discs() {
+        let stems = stems(&[
+            ("b.flac", tags(Some("B"), Some(1), Some(2))),
+            ("c.flac", tags(Some("C"), Some(1), Some(1))),
+            ("a.flac", tags(Some("A"), None, Some(1))),
+        ]);
+        assert_eq!(stems, ["02 - B", "03 - C", "01 - A"]);
+    }
+
+    #[test]
+    fn numbers_are_padded_and_never_cut() {
+        let stems = stems(&[
+            ("a.flac", tags(Some("A"), Some(7), None)),
+            ("b.flac", tags(Some("B"), Some(112), None)),
+        ]);
+        assert_eq!(stems, ["07 - A", "112 - B"]);
     }
 
     #[derive(Clone)]
