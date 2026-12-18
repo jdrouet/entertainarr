@@ -15,11 +15,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    AirDate, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer,
-    Metadata, MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching, Movies, Pause,
-    PersonStore, PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore,
-    ShowSummary, Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore,
-    WatchedStore, Watching,
+    AirDate, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads, EpisodeNumber,
+    EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MovieStatus, MovieStore, MovieSummary,
+    MovieView, MovieWatching, Movies, MusicBrainzId, MusicMetadata, Pause, PersonStore,
+    PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary,
+    Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore, WatchedStore,
+    Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -140,6 +141,37 @@ impl From<&PersonSummary> for PersonBody {
     }
 }
 
+#[derive(Deserialize)]
+struct SubscribeArtist {
+    mbid: String,
+}
+
+#[derive(Serialize)]
+struct ArtistBody {
+    mbid: String,
+    name: String,
+    kind: Option<String>,
+    country: Option<String>,
+    disambiguation: Option<String>,
+}
+
+impl From<&ArtistSummary> for ArtistBody {
+    fn from(artist: &ArtistSummary) -> Self {
+        Self {
+            mbid: artist.id.as_str().to_owned(),
+            name: artist.name.clone(),
+            kind: artist.kind.clone(),
+            country: artist.country.as_ref().map(|c| c.as_str().to_owned()),
+            disambiguation: artist.disambiguation.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ArtistIdBody<'a> {
+    mbid: &'a str,
+}
+
 #[derive(Serialize)]
 struct MovieSubscriptionBody {
     #[serde(flatten)]
@@ -251,6 +283,7 @@ fn user_error(e: &Error) -> Response {
         | Error::UnknownShow
         | Error::UnknownMovie
         | Error::UnknownPerson
+        | Error::UnknownArtist
         | Error::UnknownEpisode => error(StatusCode::NOT_FOUND, &e.to_string()),
         Error::Metadata => error(StatusCode::BAD_GATEWAY, &e.to_string()),
         _ => internal_error(),
@@ -258,6 +291,10 @@ fn user_error(e: &Error) -> Response {
 }
 
 /// Builds the application router; every route except the public paths needs a session.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one Arc per use case; the binary wires it once"
+)]
 pub fn router<
     S: SessionStore + UserStore,
     M: Metadata,
@@ -267,10 +304,13 @@ pub fn router<
     I: Indexer,
     C: TorrentClient,
     P: Pause + Clone,
+    A: MusicMetadata,
+    R: ArtistStore,
 >(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
     movies: Arc<Movies<M, V, I, C, P>>,
+    artists: Arc<Artists<A, R>>,
     movie_watching: Arc<MovieWatching<V, W, I, C>>,
     downloads: Arc<Downloads<T, I, C>>,
     watching: Arc<Watching<T, W, I, C>>,
@@ -326,9 +366,12 @@ pub fn router<
             "/person-subscriptions/{tmdb_id}",
             delete(unsubscribe_person::<M, V, I, C, P>),
         )
+        .route("/artists", get(search_artists::<A, R>))
+        .route("/artist-subscriptions", post(subscribe_to_artist::<A, R>))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
+        .layer(Extension(artists))
         .layer(Extension(movie_watching))
         .layer(Extension(downloads))
         .layer(Extension(watching));
@@ -652,6 +695,46 @@ async fn unsubscribe_person<
     }
 }
 
+type SharedArtists<A, R> = Arc<Artists<A, R>>;
+
+/// Lists the Artists a search finds, in the source's order.
+async fn search_artists<A: MusicMetadata, R: ArtistStore>(
+    Extension(artists): Extension<SharedArtists<A, R>>,
+    Query(search): Query<Search>,
+) -> Response {
+    match artists.search(&search.query).await {
+        Ok(found) => Json(found.iter().map(ArtistBody::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+/// Answers the id the Artist is stored under, which differs from the asked one after a merge.
+async fn subscribe_to_artist<A: MusicMetadata, R: ArtistStore>(
+    Extension(artists): Extension<SharedArtists<A, R>>,
+    Json(body): Json<SubscribeArtist>,
+) -> Response {
+    let Some(id) = MusicBrainzId::parse(&body.mbid) else {
+        return user_error(&Error::UnknownArtist);
+    };
+    match artists.subscribe(&id).await {
+        Ok((stored, created)) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(ArtistIdBody {
+                    mbid: stored.as_str(),
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => user_error(&e),
+    }
+}
+
 async fn search_shows<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
     Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
     Query(search): Query<Search>,
@@ -856,10 +939,10 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        AddError, Admin, DownloadLink, DownloadedFile, Episode, EpisodeQuery, InfoHash, LastSearch,
-        Movie, MovieDownloads, MovieQuery, MovieStore, MovieSummary, PasswordHash, Person,
-        PersonSummary, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, Torrent,
-        User, UserId, Username, hash_password,
+        AddError, Admin, Album, Artist, CountryCode, DownloadLink, DownloadedFile, Episode,
+        EpisodeQuery, InfoHash, LastSearch, Movie, MovieDownloads, MovieQuery, MovieStore,
+        MovieSummary, PasswordHash, Person, PersonSummary, Release, ReleaseRules, SearchOutcome,
+        SeasonNumber, Session, Show, Torrent, User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -1357,6 +1440,86 @@ mod tests {
         }
     }
 
+    struct FakeMusic {
+        found: Vec<ArtistSummary>,
+        artists: Vec<(MusicBrainzId, Artist)>,
+        down: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl MusicMetadata for FakeMusic {
+        async fn search_artists(&self, query: &str) -> Result<Vec<ArtistSummary>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Metadata);
+            }
+            // Only the exact trimmed query matches, so an untrimmed one fails here.
+            if query != "artist" {
+                return Ok(vec![]);
+            }
+            Ok(self.found.clone())
+        }
+        async fn artist(&self, id: &MusicBrainzId) -> Result<Option<Artist>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Metadata);
+            }
+            Ok(self
+                .artists
+                .iter()
+                .find(|(known, _)| known == id)
+                .map(|(_, artist)| artist.clone()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeArtistStore {
+        artists: Arc<Mutex<Vec<Artist>>>,
+        in_library: Arc<Mutex<Vec<MusicBrainzId>>>,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl ArtistStore for FakeArtistStore {
+        async fn insert_artist(&self, artist: &Artist) -> Result<bool, Error> {
+            let mut artists = self.artists.lock().expect("lock");
+            if artists.iter().any(|a| a.summary.id == artist.summary.id) {
+                return Ok(false);
+            }
+            artists.push(artist.clone());
+            Ok(true)
+        }
+        async fn cover_albums(&self, id: &MusicBrainzId, albums: &[Album]) -> Result<bool, Error> {
+            let mut artists = self.artists.lock().expect("lock");
+            let Some(stored) = artists.iter_mut().find(|a| a.summary.id == *id) else {
+                return Ok(false);
+            };
+            for album in albums {
+                if !stored.albums.iter().any(|a| a.id == album.id) {
+                    stored.albums.push(album.clone());
+                }
+            }
+            Ok(true)
+        }
+        async fn artists(&self) -> Result<Vec<ArtistSummary>, Error> {
+            let artists = self.artists.lock().expect("lock");
+            Ok(artists.iter().map(|a| a.summary.clone()).collect())
+        }
+        async fn albums(&self, id: &MusicBrainzId) -> Result<Option<Vec<(Album, bool)>>, Error> {
+            let artists = self.artists.lock().expect("lock");
+            let in_library = self.in_library.lock().expect("lock");
+            Ok(artists.iter().find(|a| a.summary.id == *id).map(|a| {
+                a.albums
+                    .iter()
+                    .map(|album| (album.clone(), in_library.contains(&album.id)))
+                    .collect()
+            }))
+        }
+    }
+
     #[derive(Default)]
     struct FakeIndexer {
         movie_searches: Arc<AtomicUsize>,
@@ -1537,6 +1700,61 @@ mod tests {
         ]
     }
 
+    fn mbid(n: u32) -> MusicBrainzId {
+        MusicBrainzId::parse(&format!("00000000-0000-4000-8000-{n:012}")).expect("id")
+    }
+
+    fn artist_summary(n: u32, name: &str) -> ArtistSummary {
+        ArtistSummary {
+            id: mbid(n),
+            name: name.to_owned(),
+            kind: None,
+            country: None,
+            disambiguation: None,
+        }
+    }
+
+    // Source order (32, 31) is neither name nor id order; Artist 30 is a merged id of 31.
+    fn artist_catalogue() -> FakeMusic {
+        let zulu = ArtistSummary {
+            kind: Some("Group".to_owned()),
+            country: CountryCode::parse("GB"),
+            disambiguation: Some("UK rock band".to_owned()),
+            ..artist_summary(32, "Zulu Band")
+        };
+        let alpha = Artist {
+            summary: artist_summary(31, "Alpha Solo"),
+            albums: vec![Album {
+                id: mbid(41),
+                title: "First Album".to_owned(),
+                year: Some(2001),
+            }],
+        };
+        FakeMusic {
+            found: vec![zulu.clone(), alpha.summary.clone()],
+            artists: vec![
+                (mbid(31), alpha.clone()),
+                (
+                    mbid(32),
+                    Artist {
+                        summary: zulu,
+                        albums: vec![],
+                    },
+                ),
+                (mbid(30), alpha),
+            ],
+            down: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn artists(down: &Arc<AtomicBool>) -> Arc<Artists<FakeMusic, FakeArtistStore>> {
+        let music = FakeMusic {
+            down: Arc::clone(down),
+            ..artist_catalogue()
+        };
+        Arc::new(Artists::new(music, FakeArtistStore::default()))
+    }
+
     struct Reply {
         status: StatusCode,
         headers: HeaderMap,
@@ -1554,8 +1772,9 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    static COUNTER: AtomicU8 = AtomicU8::new(0);
+
     async fn fixture() -> Fixture {
-        static COUNTER: AtomicU8 = AtomicU8::new(0);
         let dir = tempfile::tempdir().expect("tempdir");
         let web_dir = dir.path().join("web");
         std::fs::create_dir_all(web_dir.join("assets")).expect("mkdir");
@@ -1635,6 +1854,7 @@ mod tests {
                 Arc::new(auth),
                 Arc::new(subscriptions),
                 Arc::new(movies),
+                artists(&metadata_down),
                 Arc::new(MovieWatching::new(
                     fake_movies.clone(),
                     FakeWatched::default(),
@@ -3300,6 +3520,98 @@ mod tests {
         let r = send(&fx.app, "GET", "/api/people?query=person", &headers, "").await;
         assert_eq!(r.status, StatusCode::OK);
         let r = subscribe_to_person_id(&fx, &headers, 21).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+
+    async fn subscribe_to_artist_id(fx: &Fixture, headers: &[(&str, &str)], mbid: &str) -> Reply {
+        let body = format!(r#"{{"mbid":"{mbid}"}}"#);
+        send(&fx.app, "POST", "/api/artist-subscriptions", headers, &body).await
+    }
+
+    #[tokio::test]
+    async fn artist_search_lists_name_kind_country_and_disambiguation() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/artists?query=%20artist%20",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        let zulu = r#"{"mbid":"00000000-0000-4000-8000-000000000032","name":"Zulu Band","kind":"Group","country":"gb","disambiguation":"UK rock band"}"#;
+        let alpha = r#"{"mbid":"00000000-0000-4000-8000-000000000031","name":"Alpha Solo","kind":null,"country":null,"disambiguation":null}"#;
+        assert_eq!(r.body, format!("[{zulu},{alpha}]"));
+        let r = send(&fx.app, "GET", "/api/artists?query=nothing", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, "[]"));
+    }
+
+    #[tokio::test]
+    async fn blank_artist_search_is_400() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/artists?query=%20%20",
+            &json_headers(&cookie),
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.body, r#"{"error":"search must not be empty"}"#);
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_an_artist_twice_is_201_then_200_with_its_stored_id() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let stored = r#"{"mbid":"00000000-0000-4000-8000-000000000031"}"#;
+        let r = subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::CREATED, stored));
+        let r = subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, stored));
+        let r = subscribe_to_artist_id(&fx, &headers, mbid(30).as_str()).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, stored));
+    }
+
+    #[tokio::test]
+    async fn subscribing_to_an_unknown_artist_is_404() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        for id in [mbid(99).as_str(), "not-a-uuid", ""] {
+            let r = subscribe_to_artist_id(&fx, &headers, id).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{id}");
+            assert_eq!(r.body, r#"{"error":"unknown Artist"}"#, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn artist_metadata_failure_is_502() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let down = r#"{"error":"metadata source failed"}"#;
+        let r = send(&fx.app, "GET", "/api/artists?query=artist", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
+        let r = subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
+    }
+
+    #[tokio::test]
+    async fn admin_may_search_artists_and_subscribe_to_one() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let r = send(&fx.app, "GET", "/api/artists?query=artist", &headers, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        let r = subscribe_to_artist_id(&fx, &headers, mbid(32).as_str()).await;
         assert_eq!(r.status, StatusCode::CREATED);
     }
 }

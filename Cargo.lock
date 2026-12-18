@@ -304,6 +304,7 @@ dependencies = [
  "entertainarr-core",
  "entertainarr-http",
  "entertainarr-library",
+ "entertainarr-musicbrainz",
  "entertainarr-prowlarr",
  "entertainarr-qbittorrent",
  "entertainarr-sqlite",
