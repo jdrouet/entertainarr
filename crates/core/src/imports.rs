@@ -141,6 +141,8 @@ pub(crate) enum ImportError {
     NoVideo,
     #[error("the download has no audio file")]
     NoAudio,
+    #[error("MusicBrainz did not list the Album's track counts")]
+    TrackCounts,
     #[error("could not read the track tags: {0}")]
     Tags(String),
     #[error("could not copy into the Library: {0}")]

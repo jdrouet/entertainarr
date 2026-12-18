@@ -288,6 +288,8 @@ pub(crate) struct FakeAlbumStore {
     pub(crate) albums: AlbumRows,
     pub(crate) library: Arc<Mutex<Vec<MusicBrainzId>>>,
     pub(crate) searches: AlbumSearches,
+    /// Albums marked imported as Needs check.
+    pub(crate) needs_check: Arc<Mutex<Vec<MusicBrainzId>>>,
     pub(crate) fail_wanted: bool,
     pub(crate) fail_searches: bool,
     pub(crate) fail_writes: bool,
@@ -388,7 +390,7 @@ impl AlbumStore for FakeAlbumStore {
         &self,
         id: &MusicBrainzId,
         hash: &InfoHash,
-        _needs_check: bool,
+        needs_check: bool,
     ) -> Result<bool, Error> {
         if self.fail_writes {
             return Err(Error::Store);
@@ -403,6 +405,9 @@ impl AlbumStore for FakeAlbumStore {
         };
         last.import_error = None;
         library.push(id.clone());
+        if needs_check {
+            self.needs_check.lock().expect("lock").push(id.clone());
+        }
         Ok(true)
     }
     async fn record_album_import_failure(

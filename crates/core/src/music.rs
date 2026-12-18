@@ -323,26 +323,31 @@ impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
 
 /// Copies the tracks and cover of each completed Album download into the Library.
 #[derive(Debug)]
-pub struct AlbumImports<S, C, L, T> {
+pub struct AlbumImports<S, C, L, T, M> {
     store: S,
     client: C,
     library: L,
     tags: T,
+    metadata: M,
 }
 
-impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader> AlbumImports<S, C, L, T> {
+impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader, M: MusicMetadata>
+    AlbumImports<S, C, L, T, M>
+{
     #[must_use]
-    pub fn new(store: S, client: C, library: L, tags: T) -> Self {
+    pub fn new(store: S, client: C, library: L, tags: T, metadata: M) -> Self {
         Self {
             store,
             client,
             library,
             tags,
+            metadata,
         }
     }
 
     /// One pass over the Wanted Albums with a sent download. An import that fails keeps the
-    /// Album Wanted and claimed with its error, and the next pass copies every file again.
+    /// Album Wanted and claimed with its error, and the next pass copies every file again. An
+    /// Album whose track count matches no release is imported as Needs check.
     ///
     /// # Errors
     /// Returns an error if the store or the torrent client's progress call fails.
@@ -372,8 +377,8 @@ impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader> AlbumImports<S, 
             }
             let (store, id) = (&self.store, &album.id);
             match self.import(album, artist, hash).await {
-                Ok(()) => {
-                    store.mark_album_imported(id, hash, false).await?;
+                Ok(needs_check) => {
+                    store.mark_album_imported(id, hash, needs_check).await?;
                 }
                 Err(error) => {
                     let text = error.stored();
@@ -389,7 +394,7 @@ impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader> AlbumImports<S, 
         album: &Album,
         artist: &str,
         hash: &InfoHash,
-    ) -> Result<(), ImportError> {
+    ) -> Result<bool, ImportError> {
         let files = self
             .client
             .files(hash)
@@ -399,6 +404,12 @@ impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader> AlbumImports<S, 
         if tracks.is_empty() {
             return Err(ImportError::NoAudio);
         }
+        let counts = self
+            .metadata
+            .track_counts(&album.id)
+            .await
+            .map_err(|_| ImportError::TrackCounts)?;
+        let needs_check = !u32::try_from(tracks.len()).is_ok_and(|count| counts.contains(&count));
         let mut tagged = Vec::with_capacity(tracks.len());
         for (file, _) in &tracks {
             let tags = self
@@ -420,7 +431,7 @@ impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader> AlbumImports<S, 
                 .await
                 .map_err(|error| ImportError::Copy(library_message(error)))?;
         }
-        Ok(())
+        Ok(needs_check)
     }
 }
 
@@ -552,6 +563,8 @@ mod tests {
         fail: bool,
         failing: Vec<MusicBrainzId>,
         asked: Arc<Mutex<Vec<MusicBrainzId>>>,
+        counted: Arc<Mutex<Vec<MusicBrainzId>>>,
+        counts: Vec<(MusicBrainzId, Vec<u32>)>,
     }
 
     #[expect(
@@ -577,8 +590,16 @@ mod tests {
                 .find(|(asked, _)| asked == id)
                 .map(|(_, artist)| artist.clone()))
         }
-        async fn track_counts(&self, _album: &MusicBrainzId) -> Result<Vec<u32>, Error> {
-            Ok(vec![])
+        async fn track_counts(&self, album: &MusicBrainzId) -> Result<Vec<u32>, Error> {
+            self.counted.lock().expect("lock").push(album.clone());
+            if self.fail || self.failing.contains(album) {
+                return Err(Error::Metadata);
+            }
+            Ok(self
+                .counts
+                .iter()
+                .find(|(asked, _)| asked == album)
+                .map_or_else(Vec::new, |(_, totals)| totals.clone()))
         }
     }
 
@@ -1361,6 +1382,7 @@ mod tests {
         client: FakeClient,
         library: FakeLibrary,
         tags: FakeTagReader,
+        metadata: FakeMusicMetadata,
     }
 
     fn import_rig(albums: Vec<(Album, &str)>) -> ImportRig {
@@ -1374,6 +1396,7 @@ mod tests {
             client: FakeClient::default(),
             library: FakeLibrary::default(),
             tags: FakeTagReader::default(),
+            metadata: FakeMusicMetadata::default(),
         }
     }
 
@@ -1423,6 +1446,7 @@ mod tests {
             rig.client.clone(),
             rig.library.clone(),
             rig.tags.clone(),
+            rig.metadata.clone(),
         );
         block_on(imports.run())
     }
@@ -1446,6 +1470,18 @@ mod tests {
         rig.store.library.lock().expect("lock").clone()
     }
 
+    fn counts(rig: &mut ImportRig, album: u32, totals: &[u32]) {
+        rig.metadata.counts.push((mbid(album), totals.to_vec()));
+    }
+
+    fn needing_check(rig: &ImportRig) -> Vec<MusicBrainzId> {
+        rig.store.needs_check.lock().expect("lock").clone()
+    }
+
+    fn lookups(rig: &ImportRig) -> Vec<MusicBrainzId> {
+        rig.metadata.counted.lock().expect("lock").clone()
+    }
+
     fn client_calls(rig: &ImportRig) -> Vec<&'static str> {
         rig.client.calls.lock().expect("lock").clone()
     }
@@ -1462,7 +1498,9 @@ mod tests {
 
     #[test]
     fn completed_albums_are_copied_under_their_tag_names_and_marked() {
-        let rig = two_albums();
+        let mut rig = two_albums();
+        counts(&mut rig, 1, &[3, 2]);
+        counts(&mut rig, 2, &[1]);
         sent(&rig, 1, 1);
         sent(&rig, 2, 2);
         let names = [
@@ -1488,13 +1526,34 @@ mod tests {
             ]
         );
         assert_eq!(imported(&rig), [mbid(1), mbid(2)]);
+        assert_eq!(needing_check(&rig), []);
+        assert_eq!(lookups(&rig), [mbid(1), mbid(2)]);
         assert_eq!((import_error(&rig, 1), import_error(&rig, 2)), (None, None));
         assert_eq!(client_calls(&rig), ["progress", "files", "files"]);
     }
 
     #[test]
+    fn album_whose_track_count_matches_no_release_is_imported_as_needs_check() {
+        let rows: [(&str, &[u32]); 2] = [("other totals", &[3, 1]), ("no release", &[])];
+        for (row, totals) in rows {
+            let mut rig = two_albums();
+            sent(&rig, 1, 1);
+            sent(&rig, 2, 2);
+            downloaded(&rig, 1, 100, &["a.flac", "b.flac"]);
+            downloaded(&rig, 2, 100, &["x.flac"]);
+            counts(&mut rig, 1, totals);
+            counts(&mut rig, 2, &[1]);
+            import_pass(&rig).expect("pass");
+            assert_eq!(imported(&rig), [mbid(1), mbid(2)], "{row}");
+            assert_eq!(needing_check(&rig), [mbid(1)], "{row}");
+            assert_eq!(import_error(&rig, 1), None, "{row}");
+            assert_eq!(album_copies(&rig).len(), 3, "{row}");
+        }
+    }
+
+    #[test]
     fn failed_album_import_stores_its_error_and_copies_nothing() {
-        let rows: [(&[&str], &str); 3] = [
+        let rows: [(&[&str], &str); 4] = [
             (
                 &["x/cover.jpg", "x/notes.txt"],
                 "the download has no audio file",
@@ -1507,13 +1566,20 @@ mod tests {
                 &["x/1.flac", "x/2.flac"],
                 "could not read the track tags: cannot open the file",
             ),
+            (
+                &["x/1.flac", "x/2.flac"],
+                "MusicBrainz did not list the Album's track counts",
+            ),
         ];
         for (names, error) in rows {
-            let rig = import_rig(vec![(album(1, "OK Computer", None), "Radiohead")]);
+            let mut rig = import_rig(vec![(album(1, "OK Computer", None), "Radiohead")]);
             sent(&rig, 1, 1);
             downloaded(&rig, 1, 100, names);
-            *rig.client.files_down.lock().expect("lock") = error.contains("did not list");
-            if error.contains("track tags") {
+            *rig.client.files_down.lock().expect("lock") = error.contains("torrent client");
+            if error.contains("MusicBrainz") {
+                rig.metadata.failing = vec![mbid(1)];
+            }
+            if error.contains("track tags") || error.contains("MusicBrainz") {
                 let unreadable = Path::new("/downloads/x/2.flac");
                 rig.tags.tags.lock().expect("lock").remove(unreadable);
             }
@@ -1521,6 +1587,9 @@ mod tests {
             assert_eq!(import_error(&rig, 1).as_deref(), Some(error), "{error}");
             assert!(album_copies(&rig).is_empty(), "{error}");
             assert_eq!(imported(&rig), [], "{error}");
+            let reached = error.contains("track tags") || error.contains("MusicBrainz");
+            let expected = if reached { vec![mbid(1)] } else { vec![] };
+            assert_eq!(lookups(&rig), expected, "{error}");
         }
     }
 
@@ -1657,6 +1726,7 @@ mod tests {
                 rig.client.clone(),
                 library,
                 rig.tags.clone(),
+                rig.metadata.clone(),
             );
             block_on(imports.run()).expect("pass");
             let row = format!("reclaim {reclaim}, copy fails {copy_fails}");
@@ -1668,6 +1738,7 @@ mod tests {
             } else {
                 assert_eq!(imported(&rig), [mbid(1)], "{row}");
             }
+            assert_eq!(needing_check(&rig), [], "{row}");
             assert_eq!(import_error(&rig, 1), None, "{row}");
         }
     }
