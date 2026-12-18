@@ -38,11 +38,15 @@ async function fakePeople(
     search?: Answer | ((query: string) => Answer | Promise<Answer>)
     post?: number | 'abort' | (() => number | Promise<number>)
     list?: (gets: number) => unknown[]
+    subscribed?: (gets: number) => Answer | Promise<Answer>
+    remove?: (id: number) => Answer | Promise<Answer>
   } = {},
 ) {
   const queries: string[] = []
   const bodies: unknown[] = []
+  const deletes: { id: number; contentType: string | undefined }[] = []
   let gets = 0
+  let peopleGets = 0
   await page.route(
     (url) => url.pathname === '/api/people',
     async (route) => {
@@ -61,6 +65,10 @@ async function fakePeople(
   await page.route(
     (url) => url.pathname === '/api/person-subscriptions',
     async (route) => {
+      if (route.request().method() === 'GET') {
+        const n = peopleGets++
+        return answer(route, (await o.subscribed?.(n)) ?? [])
+      }
       if (route.request().method() !== 'POST') {
         unexpected.push(`${route.request().method()} ${route.request().url()}`)
         return route.abort()
@@ -68,6 +76,18 @@ async function fakePeople(
       bodies.push(route.request().postDataJSON())
       const post = typeof o.post === 'function' ? await o.post() : (o.post ?? 201)
       return answer(route, post)
+    },
+  )
+  await page.route(
+    (url) => /^\/api\/person-subscriptions\/\d+$/.test(url.pathname),
+    async (route) => {
+      if (route.request().method() !== 'DELETE') {
+        unexpected.push(`${route.request().method()} ${route.request().url()}`)
+        return route.abort()
+      }
+      const id = Number(new URL(route.request().url()).pathname.split('/').pop())
+      deletes.push({ id, contentType: route.request().headers()['content-type'] })
+      return answer(route, (await o.remove?.(id)) ?? 204)
     },
   )
   await page.route(
@@ -82,7 +102,29 @@ async function fakePeople(
       return answer(route, list)
     },
   )
-  return { queries, bodies, gets: () => gets }
+  return { queries, bodies, deletes, gets: () => gets, peopleGets: () => peopleGets }
+}
+
+function removeButton(page: Page, name: string) {
+  return page.getByRole('button', { name: `Remove ${name}`, exact: true })
+}
+
+function peopleList(page: Page) {
+  return page.getByRole('list', { name: 'Subscribed People' })
+}
+
+const subscribedPerson = (id: number, name: string) => ({ tmdb_id: id, name })
+
+function movieRow(id: number, title: string) {
+  return {
+    tmdb_id: id,
+    title,
+    year: 2021,
+    poster_url: null,
+    released: true,
+    in_library: false,
+    download: null,
+  }
 }
 
 function overflow(page: Page) {
@@ -171,9 +213,11 @@ test('a User subscribes to a Person once and the list reloads', async ({ page },
             },
           ]
         : [],
+    subscribed: () => (posts > 0 ? [subscribedPerson(21, 'Quentin Tarantino')] : []),
   })
   await openMovies(page, testInfo)
   await expect(page.getByText('No Movies yet. Find a Movie above to subscribe.')).toBeVisible()
+  await expect(page.getByText('No People subscribed.')).toBeVisible()
   await searchPeople(page, 'quentin')
   const button = personButton(page, 'Quentin Tarantino')
   const status = page.getByRole('status')
@@ -183,6 +227,7 @@ test('a User subscribes to a Person once and the list reloads', async ({ page },
   await expect(status).toHaveText('Subscribing to Quentin Tarantino…')
   await expect(button).toBeDisabled()
   const before = fake.gets()
+  const peopleBefore = fake.peopleGets()
   await page.evaluate('document.activeElement?.blur()')
   await expect(button).not.toBeFocused()
   post.release()
@@ -190,14 +235,17 @@ test('a User subscribes to a Person once and the list reloads', async ({ page },
   await expect(
     page.getByRole('list', { name: 'Subscribed Movies' }).getByRole('listitem'),
   ).toContainText('Stub Credit (2021)')
+  await expect(peopleList(page).getByRole('listitem')).toContainText('Quentin Tarantino')
   await expect(button).toBeFocused()
   expect(fake.gets()).toBe(before + 1)
+  expect(fake.peopleGets()).toBe(peopleBefore + 1)
   expect(fake.bodies).toEqual([{ tmdb_id: 21 }])
 
   await button.click()
   await expect(status).toHaveText('Quentin Tarantino is already subscribed.')
   await page.waitForTimeout(250)
   expect(fake.gets()).toBe(before + 1)
+  expect(fake.peopleGets()).toBe(peopleBefore + 2)
   expect(fake.bodies).toEqual([{ tmdb_id: 21 }, { tmdb_id: 21 }])
 })
 
@@ -270,4 +318,145 @@ test('the Person section fits the screen and keeps keyboard order', async ({ pag
     await page.keyboard.press('Tab')
     await expect(target).toBeFocused()
   }
+})
+
+const ann = subscribedPerson(1, 'Ann')
+const bob = subscribedPerson(2, 'Bob')
+
+test('a User removes a Person and both lists reload', async ({ page }, testInfo) => {
+  const del = hold()
+  let removed = false
+  const fake = await fakePeople(page, {
+    list: () =>
+      removed ? [movieRow(51, 'Direct')] : [movieRow(50, 'Person Only'), movieRow(51, 'Direct')],
+    subscribed: () => (removed ? [bob] : [ann, bob]),
+    remove: async () => {
+      del.hit()
+      await del.released
+      removed = true
+      return 204
+    },
+  })
+  await openMovies(page, testInfo)
+  const movies = page.getByRole('list', { name: 'Subscribed Movies' })
+  await expect(movies).toContainText('Person Only (2021)')
+  await expect(removeButton(page, 'Ann')).toBeVisible()
+  const heading = page.getByRole('heading', { name: 'Subscribed People' })
+
+  await removeButton(page, 'Ann').click()
+  await del.heldHit
+  const peopleBefore = fake.peopleGets()
+  const moviesBefore = fake.gets()
+  await page.evaluate('document.activeElement?.blur()')
+  await expect(heading).not.toBeFocused()
+  del.release()
+
+  await expect(removeButton(page, 'Ann')).toHaveCount(0)
+  await expect(removeButton(page, 'Bob')).toBeVisible()
+  await expect(movies).toContainText('Direct (2021)')
+  await expect(movies).not.toContainText('Person Only')
+  await expect(page.getByRole('status')).toHaveText('Removed Ann.')
+  await expect(heading).toBeFocused()
+  expect(fake.deletes).toEqual([{ id: 1, contentType: 'application/json' }])
+  expect(fake.peopleGets()).toBe(peopleBefore + 1)
+  await expect.poll(() => fake.gets()).toBe(moviesBefore + 1)
+})
+
+test('removing a Person already gone reloads the lists', async ({ page }, testInfo) => {
+  const fake = await fakePeople(page, {
+    subscribed: (gets) => (gets === 0 ? [ann] : []),
+    remove: () => 404,
+  })
+  await openMovies(page, testInfo)
+  const heading = page.getByRole('heading', { name: 'Subscribed People' })
+  await expect(removeButton(page, 'Ann')).toBeVisible()
+  const moviesBefore = fake.gets()
+  await page.evaluate('document.activeElement?.blur()')
+  await expect(heading).not.toBeFocused()
+  await removeButton(page, 'Ann').click()
+  await expect(page.getByText('No People subscribed.')).toBeVisible()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText('Removed Ann.')
+  await expect(heading).toBeFocused()
+  await expect.poll(() => fake.gets()).toBe(moviesBefore + 1)
+})
+
+for (const [name, remove] of [
+  ['a server error', 500],
+  ['a network error', 'abort'],
+] as const) {
+  test(`a Person removal that fails says so: ${name}`, async ({ page }, testInfo) => {
+    const fake = await fakePeople(page, { subscribed: () => [ann], remove: () => remove })
+    await openMovies(page, testInfo)
+    await expect(removeButton(page, 'Ann')).toBeVisible()
+    const peopleBefore = fake.peopleGets()
+    const moviesBefore = fake.gets()
+    await removeButton(page, 'Ann').click()
+    await expect(page.getByRole('alert')).toHaveText(failed)
+    await page.waitForTimeout(250)
+    expect(fake.peopleGets()).toBe(peopleBefore)
+    expect(fake.gets()).toBe(moviesBefore)
+    await expect(removeButton(page, 'Ann')).toBeVisible()
+    await expect(page.getByRole('status')).toHaveText('')
+  })
+}
+
+for (const [name, subscribed] of [
+  ['empty', []],
+  ['a server error', 500],
+  ['a malformed item', [{ tmdb_id: '1', name: 'x' }]],
+  ['a network error', 'abort'],
+] as const) {
+  test(`the Subscribed People list shows its state: ${name}`, async ({ page }, testInfo) => {
+    await fakePeople(page, { subscribed: () => subscribed })
+    await openMovies(page, testInfo)
+    if (name === 'empty') {
+      await expect(page.getByText('No People subscribed.')).toBeVisible()
+      await expect(page.getByRole('alert')).toHaveCount(0)
+    } else {
+      await expect(page.getByRole('alert')).toHaveText(failed)
+      await expect(page.getByText('Loading People…')).toHaveCount(0)
+    }
+  })
+}
+
+test('a stale Subscribed People list never replaces a newer one', async ({ page }, testInfo) => {
+  const old = hold()
+  await fakePeople(page, {
+    search: [tarantino],
+    subscribed: async (gets) => {
+      if (gets > 0) return [bob]
+      old.hit()
+      await old.released
+      return [subscribedPerson(9, 'Old')]
+    },
+  })
+  await openMovies(page, testInfo)
+  await old.heldHit
+  await searchPeople(page, 'quentin')
+  await personButton(page, 'Quentin Tarantino').click()
+  await expect(removeButton(page, 'Bob')).toBeVisible()
+  await releaseAndSettle(page, '/api/person-subscriptions', old.release)
+  expect(await removeButton(page, 'Old').count()).toBe(0)
+  expect(await removeButton(page, 'Bob').count()).toBe(1)
+})
+
+test('the Subscribed People section fits the screen and sits after Find a Person', async ({
+  page,
+}, testInfo) => {
+  const name = 'p'.repeat(120)
+  await fakePeople(page, { subscribed: () => [subscribedPerson(30, name)] })
+  await openMovies(page, testInfo)
+  await expect(removeButton(page, name)).toBeVisible()
+  expect(await overflow(page)).toBeLessThanOrEqual(0)
+
+  const box = await removeButton(page, name).boundingBox()
+  expect(box?.height).toBeGreaterThanOrEqual(24)
+  expect(box?.width).toBeGreaterThanOrEqual(24)
+
+  const search = await page.getByRole('search', { name: 'Find a Person' }).boundingBox()
+  const heading = await page.getByRole('heading', { name: 'Subscribed People' }).boundingBox()
+  const movies = await page.getByRole('heading', { name: 'Subscribed Movies' }).boundingBox()
+  expect(heading?.y).toBeGreaterThan((search?.y ?? NaN) + (search?.height ?? NaN))
+  expect(heading?.y).toBeLessThan(movies?.y ?? NaN)
 })

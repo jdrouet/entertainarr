@@ -2,7 +2,7 @@
   import { tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { call, isMovie, isMovieRow, movieLabel, note, type Movie, type MovieRow } from './api'
-  import { isPerson, type Person } from './api'
+  import { isPerson, isSubscribedPerson, type Person, type SubscribedPerson } from './api'
 
   const failed = 'Something went wrong. Try again.'
   const tmdbDown = 'TMDB is not responding. Try again later.'
@@ -102,8 +102,11 @@
       if (res.status === 201) {
         status = `Subscribed to ${person.name}. Their Movies are listed below.`
         void load()
-      } else if (res.status === 200) status = `${person.name} is already subscribed.`
-      else if (res.status === 404) actionError = 'TMDB no longer knows this Person.'
+        void loadPeople()
+      } else if (res.status === 200) {
+        status = `${person.name} is already subscribed.`
+        void loadPeople()
+      } else if (res.status === 404) actionError = 'TMDB no longer knows this Person.'
       else if (res.status === 502) actionError = tmdbDown
       else if (res.status !== 401) actionError = failed
     } catch {
@@ -113,6 +116,44 @@
       subscribing = false
       await tick()
       button.focus()
+    }
+  }
+
+  let subscribed = $state<SubscribedPerson[] | null>(null)
+  let peopleError = $state('')
+  let peopleHeading: HTMLHeadingElement | undefined
+  let peopleLoads = 0
+
+  async function loadPeople() {
+    const n = ++peopleLoads
+    try {
+      const res = await call('GET', '/api/person-subscriptions')
+      const body: unknown = res.ok ? await res.json() : null
+      if (n !== peopleLoads) return
+      if (Array.isArray(body) && body.every(isSubscribedPerson)) {
+        subscribed = body
+        peopleError = ''
+      } else if (res.status !== 401) peopleError = failed
+    } catch {
+      if (n !== peopleLoads) return
+      peopleError = failed
+    }
+  }
+
+  async function removePerson(p: SubscribedPerson) {
+    status = ''
+    peopleError = ''
+    try {
+      const res = await call('DELETE', `/api/person-subscriptions/${String(p.tmdb_id)}`)
+      if (res.status === 204 || res.status === 404) {
+        status = `Removed ${p.name}.`
+        void loadPeople()
+        void load()
+        await tick()
+        peopleHeading?.focus()
+      } else if (res.status !== 401) peopleError = failed
+    } catch {
+      peopleError = failed
     }
   }
 
@@ -163,6 +204,7 @@
   }
 
   void load()
+  void loadPeople()
 </script>
 
 {#snippet poster(m: Movie)}
@@ -239,6 +281,26 @@
           onclick={(e) => subscribePerson(p, e.currentTarget)}
         >
           Subscribe
+        </button>
+      </li>
+    {/each}
+  </ul>
+{/if}
+<h2 id="subscribed-people" tabindex="-1" bind:this={peopleHeading}>Subscribed People</h2>
+{#if peopleError}
+  <p role="alert">{peopleError}</p>
+{/if}
+{#if subscribed === null}
+  {#if !peopleError}<p>Loading People…</p>{/if}
+{:else if subscribed.length === 0}
+  <p>No People subscribed.</p>
+{:else}
+  <ul aria-labelledby="subscribed-people">
+    {#each subscribed as p (p.tmdb_id)}
+      <li>
+        {p.name}
+        <button type="button" aria-label="Remove {p.name}" onclick={() => removePerson(p)}>
+          Remove
         </button>
       </li>
     {/each}
