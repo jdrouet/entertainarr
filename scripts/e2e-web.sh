@@ -2,7 +2,7 @@
 # Browser e2e in the pinned Playwright image, with host networking because the server binds 127.0.0.1.
 set -euo pipefail
 
-pid= spid= dpid=
+pid= spid= dpid= mpid=
 dir=$(mktemp -d)
 cleanup() {
   status=$?
@@ -13,6 +13,10 @@ cleanup() {
   if [ -n "$dpid" ]; then
     kill "$dpid" 2>/dev/null || true
     wait "$dpid" 2>/dev/null || true
+  fi
+  if [ -n "$mpid" ]; then
+    kill "$mpid" 2>/dev/null || true
+    wait "$mpid" 2>/dev/null || true
   fi
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true
@@ -58,6 +62,23 @@ if [ -z "$dstub" ]; then
   echo "e2e-web: download stub did not report a listen address" >&2
   exit 1
 fi
+python3 scripts/musicbrainz-stub.py 2>"$dir/musicbrainz-stub.log" >"$dir/musicbrainz-stub.out" &
+mpid=$!
+mbstub=
+for _ in $(seq 50); do
+  mbstub=$(sed -n 's/^listening on //p' "$dir/musicbrainz-stub.out")
+  [ -z "$mbstub" ] || break
+  if ! kill -0 "$mpid" 2>/dev/null; then
+    echo "e2e-web: MusicBrainz stub exited before listening" >&2
+    cat "$dir/musicbrainz-stub.log" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ -z "$mbstub" ]; then
+  echo "e2e-web: MusicBrainz stub did not report a listen address" >&2
+  exit 1
+fi
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
 mkdir "$dir/library" "$dir/movies"
 cat >"$dir/config.toml" <<CONFIG
@@ -75,7 +96,7 @@ password_hash = "$hash"
 CONFIG
 
 log="$dir/log"
-ENTERTAINARR_CONFIG="$dir/config.toml" env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL \
+ENTERTAINARR_CONFIG="$dir/config.toml" ENTERTAINARR_MUSICBRAINZ_BASE_URL="http://$mbstub" env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL \
   -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD -u ENTERTAINARR_LIBRARY_TV -u ENTERTAINARR_LIBRARY_MOVIES \
   -u ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS -u ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS "$bin" 2>"$log" &
 pid=$!
