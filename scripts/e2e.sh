@@ -547,7 +547,7 @@ expect_status 200 "$s" "artist list"
 [ "$(cat "$dir/b")" = "[$artist]" ] || fail "artist list: unexpected body: $(cat "$dir/b")"
 s=$(req GET /api/artist-subscriptions/5e2e0000-0000-4000-8000-000000000001/albums -H "cookie: $bob_cookie") || fail "artist albums request"
 expect_status 200 "$s" "artist albums"
-[ "$(cat "$dir/b")" = '[{"mbid":"5e2e0000-0000-4000-8000-000000000002","title":"Stub Album","year":2020,"in_library":false},{"mbid":"5e2e0000-0000-4000-8000-000000000003","title":"Undated Album","year":null,"in_library":false}]' ] || fail "artist albums: unexpected body: $(cat "$dir/b")"
+[ "$(cat "$dir/b")" = '[{"mbid":"5e2e0000-0000-4000-8000-000000000002","title":"Stub Album","year":2020,"in_library":false,"needs_check":false,"import_error":null},{"mbid":"5e2e0000-0000-4000-8000-000000000003","title":"Undated Album","year":null,"in_library":false,"needs_check":false,"import_error":null}]' ] || fail "artist albums: unexpected body: $(cat "$dir/b")"
 stop
 
 # The refresh schedule runs on its own stubs and database. A first start waits a full day and an
@@ -667,7 +667,7 @@ done
 sleep 1
 [ "$(person_requests)" = "$((people_seen + 1))" ] || fail "the overdue refresh did not read Person 22 exactly once"
 # The overdue refresh adds an Artist's new Album, Wanted, and keeps the stored ones.
-artist_albums='[{"mbid":"5e2e0000-0000-4000-8000-000000000002","title":"Stub Album","year":2020,"in_library":false},{"mbid":"5e2e0000-0000-4000-8000-000000000005","title":"New Album","year":2021,"in_library":false},{"mbid":"5e2e0000-0000-4000-8000-000000000003","title":"Undated Album","year":null,"in_library":false}]'
+artist_albums='[{"mbid":"5e2e0000-0000-4000-8000-000000000002","title":"Stub Album","year":2020,"in_library":false,"needs_check":false,"import_error":null},{"mbid":"5e2e0000-0000-4000-8000-000000000005","title":"New Album","year":2021,"in_library":false,"needs_check":false,"import_error":null},{"mbid":"5e2e0000-0000-4000-8000-000000000003","title":"Undated Album","year":null,"in_library":false,"needs_check":false,"import_error":null}]'
 for _ in $(seq 50); do
   s=$(req GET /api/artist-subscriptions/5e2e0000-0000-4000-8000-000000000001/albums -H "cookie: $cookie") || fail "artist refresh: albums request"
   expect_status 200 "$s" "artist refresh: albums"

@@ -57,6 +57,15 @@ pub struct Album {
     pub year: Option<u16>,
 }
 
+/// Where an Album stands: Wanted, with the error of its last failed Import, or in the Library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlbumState {
+    /// Wanted, with the stored error of its last failed Import, if there was one.
+    Wanted { import_error: Option<String> },
+    /// In the Library; `needs_check` if its track count matches no `MusicBrainz` release.
+    InLibrary { needs_check: bool },
+}
+
 /// An Artist and their Albums, in the source's order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artist {
@@ -126,15 +135,15 @@ pub trait ArtistStore: Send + Sync + 'static {
     /// Returns an error if the store cannot be read or holds an unreadable row.
     fn artists(&self) -> impl Future<Output = Result<Vec<ArtistSummary>, Error>> + Send;
 
-    /// The Albums the stored Artist `id` covers, each with whether it is in the Library, by
-    /// year with unknown years last, then title, then id. `None` if the Artist is not stored.
+    /// The Albums the stored Artist `id` covers, each with its state, by year with unknown
+    /// years last, then title, then id. `None` if the Artist is not stored.
     ///
     /// # Errors
     /// Returns an error if the store cannot be read or holds an unreadable row.
     fn albums(
         &self,
         id: &MusicBrainzId,
-    ) -> impl Future<Output = Result<Option<Vec<(Album, bool)>>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Vec<(Album, AlbumState)>>, Error>> + Send;
 }
 
 /// Port to the download state of Albums.
@@ -483,12 +492,12 @@ impl<M: MusicMetadata, S: ArtistStore> Artists<M, S> {
         self.store.artists().await
     }
 
-    /// A subscribed Artist's Albums, each with whether it is in the Library (else Wanted), by
-    /// year with unknown years last, then title, then id.
+    /// A subscribed Artist's Albums, each with its state, by year with unknown years last,
+    /// then title, then id.
     ///
     /// # Errors
     /// `UnknownArtist` if the Artist is not subscribed, or a store error.
-    pub async fn albums(&self, id: &MusicBrainzId) -> Result<Vec<(Album, bool)>, Error> {
+    pub async fn albums(&self, id: &MusicBrainzId) -> Result<Vec<(Album, AlbumState)>, Error> {
         self.store.albums(id).await?.ok_or(Error::UnknownArtist)
     }
 
@@ -618,19 +627,23 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeArtistStore {
         artists: Arc<Mutex<Vec<StoredArtist>>>,
-        albums: Arc<Mutex<Vec<(Album, bool)>>>,
+        albums: Arc<Mutex<Vec<(Album, AlbumState)>>>,
         fail_reads: bool,
         fail_writes: bool,
     }
 
-    fn cover(stored: &mut Vec<(Album, bool)>, covered: &mut Vec<MusicBrainzId>, albums: &[Album]) {
+    fn cover(
+        stored: &mut Vec<(Album, AlbumState)>,
+        covered: &mut Vec<MusicBrainzId>,
+        albums: &[Album],
+    ) {
         for album in albums {
             match stored.iter_mut().find(|(a, _)| a.id == album.id) {
                 Some((a, _)) => {
                     a.title.clone_from(&album.title);
                     a.year = album.year;
                 }
-                None => stored.push((album.clone(), false)),
+                None => stored.push((album.clone(), wanted())),
             }
             if !covered.contains(&album.id) {
                 covered.push(album.id.clone());
@@ -685,7 +698,10 @@ mod tests {
             found.sort_by_key(|a| (a.name.clone(), a.id.as_str().to_owned()));
             Ok(found)
         }
-        async fn albums(&self, id: &MusicBrainzId) -> Result<Option<Vec<(Album, bool)>>, Error> {
+        async fn albums(
+            &self,
+            id: &MusicBrainzId,
+        ) -> Result<Option<Vec<(Album, AlbumState)>>, Error> {
             if self.fail_reads {
                 return Err(Error::Store);
             }
@@ -731,11 +747,19 @@ mod tests {
 
     fn put_in_library(store: &FakeArtistStore, n: u32) {
         let id = mbid(n);
-        for (album, in_library) in store.albums.lock().expect("lock").iter_mut() {
+        for (album, state) in store.albums.lock().expect("lock").iter_mut() {
             if album.id == id {
-                *in_library = true;
+                *state = in_library();
             }
         }
+    }
+
+    fn wanted() -> AlbumState {
+        AlbumState::Wanted { import_error: None }
+    }
+
+    fn in_library() -> AlbumState {
+        AlbumState::InLibrary { needs_check: false }
     }
 
     #[test]
@@ -804,9 +828,9 @@ mod tests {
         assert_eq!(
             block_on(artists.albums(&mbid(1))).expect("albums"),
             [
-                (album(10, "OK Computer", Some(1997)), false),
-                (album(11, "Kid A", Some(2000)), true),
-                (album(12, "Amnesiac", None), false),
+                (album(10, "OK Computer", Some(1997)), wanted()),
+                (album(11, "Kid A", Some(2000)), in_library()),
+                (album(12, "Amnesiac", None), wanted()),
             ]
         );
     }
@@ -903,7 +927,7 @@ mod tests {
         ));
         assert_eq!(
             block_on(artists.albums(&mbid(2))).expect("albums"),
-            [(album(20, "Showbiz", Some(1999)), false)]
+            [(album(20, "Showbiz", Some(1999)), wanted())]
         );
     }
 
@@ -926,7 +950,7 @@ mod tests {
         block_on(artists.albums(&mbid(n)))
             .expect("albums")
             .into_iter()
-            .map(|(album, in_library)| (album.id, in_library))
+            .map(|(album, state)| (album.id, matches!(state, AlbumState::InLibrary { .. })))
             .collect()
     }
 
@@ -954,9 +978,9 @@ mod tests {
         assert_eq!(
             block_on(artists.albums(&mbid(1))).expect("albums"),
             [
-                (album(11, "Kid A", Some(2000)), true),
-                (album(13, "In Rainbows", Some(2007)), false),
-                (album(10, "OK Computer OKNOTOK", Some(2017)), false),
+                (album(11, "Kid A", Some(2000)), in_library()),
+                (album(13, "In Rainbows", Some(2007)), wanted()),
+                (album(10, "OK Computer OKNOTOK", Some(2017)), wanted()),
             ]
         );
         assert_eq!(stored_albums(&store, 2), [(mbid(20), false)]);
