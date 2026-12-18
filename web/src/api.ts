@@ -64,6 +64,19 @@ export function isPerson(v: unknown): v is Person {
   )
 }
 
+export type SubscribedPerson = { tmdb_id: number; name: string }
+
+export function isSubscribedPerson(v: unknown): v is SubscribedPerson {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    'tmdb_id' in v &&
+    typeof v.tmdb_id === 'number' &&
+    'name' in v &&
+    typeof v.name === 'string'
+  )
+}
+
 export type Download =
   | { state: 'searching' }
   | { state: 'downloading'; progress: number | null }

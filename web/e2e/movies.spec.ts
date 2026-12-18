@@ -181,6 +181,26 @@ test('a User subscribes to a Person and gets their Movies', async ({ page }, tes
   await expect(items).toHaveCount(2)
   await expect(items.filter({ hasText: 'Stub Credit (2021)' })).toHaveCount(1)
   await expect(items.filter({ hasText: 'Stub Movie (2021)' })).toHaveCount(1)
+
+  await expect(
+    page.getByRole('list', { name: 'Subscribed People' }).getByRole('listitem'),
+  ).toContainText('Stub Director')
+  await expect(items.filter({ hasText: 'Stub Credit (2021)' })).toContainText('Downloading', {
+    timeout: 15_000,
+  })
+  const removed = page.waitForResponse(
+    (r) => r.request().method() === 'DELETE' && r.url().includes('/api/person-subscriptions/'),
+  )
+  const reloaded = page.waitForResponse(
+    (r) => r.request().method() === 'GET' && r.url().endsWith('/api/movie-subscriptions'),
+  )
+  await page.getByRole('button', { name: 'Remove Stub Director', exact: true }).click()
+  expect((await removed).status()).toBe(204)
+  await reloaded
+  await expect(page.getByText('No People subscribed.')).toBeVisible()
+  await expect(items).toHaveCount(2)
+  await expect(items.filter({ hasText: 'Stub Credit (2021)' })).toHaveCount(1)
+  await expect(items.filter({ hasText: 'Stub Movie (2021)' })).toHaveCount(1)
 })
 
 test('each subscribed Movie says Released or Not released', async ({ page }, testInfo) => {
