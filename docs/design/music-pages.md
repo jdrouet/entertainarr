@@ -90,7 +90,43 @@ Affected surfaces (hints): `web/src/App.svelte` (home link, `/artists` route), `
 
 ## Artist page `/artists/<mbid>`
 
-The Artist page section lands with the Artist page.
+`App.svelte` routes any path starting with `/artists/` to the page, with the rest of the path as `id`. The page calls `GET /api/artist-subscriptions/{encodeURIComponent(id)}/albums` and `GET /api/artist-subscriptions` in parallel; the second only supplies the title.
+
+```
+h1  Radiohead          (name from the list; "Albums" until it loads or if the id is absent from it)
+a   Back to Artists    (href=/artists)
+ul  (API order)
+  li  OK Computer · 1997 · In Library
+  li  Undated Album · Unknown year · Wanted
+```
+
+- Album line: `<title> · <year or "Unknown year"> · <"In Library" or "Wanted">`. The state is text, never color only.
+- A failed list call, or an id absent from the list, leaves the h1 as `Albums`, with no alert: the Albums are the content.
+
+| State | What the user sees |
+|---|---|
+| loading | h1 `Albums`, then `Loading Albums…` |
+| 200, empty | `No Albums yet.` |
+| 200 | Albums list. |
+| 404 (not subscribed, removed, or malformed id) | h1 `This Artist is not in the Subscriptions.` plus Back to Artists. |
+| other or network | Alert: `Something went wrong. Try again.` |
+
+One load per page view, so no overlap handling. Long titles wrap (`overflow-wrap: anywhere` on `h1` and `li`). Tab order: Back to Artists only.
+
+### Playwright targets
+
+Stub Albums: `Stub Album · 2020 · Wanted` then `Undated Album · Unknown year · Wanted`; `Stub Live` (secondary type Live) is never listed. No stub Album is in the Library.
+
+`getByRole('heading', { name: 'Stub Artist' })` · `getByRole('listitem').filter({ hasText: 'Stub Album' })` · `getByRole('link', { name: 'Back to Artists' })`.
+
+### UI acceptance criteria
+
+1. The Subscribed Artist link opens `/artists/<mbid>` with h1 `Stub Artist`, `Stub Album · 2020 · Wanted` before `Undated Album · Unknown year · Wanted`, and no `Stub Live`. An Album in the Library reads `In Library`.
+2. `/artists/00000000-0000-4000-8000-000000000099` and `/artists/not-a-uuid` show `This Artist is not in the Subscriptions.`
+
+### Affected surfaces (hints)
+
+`web/src/App.svelte` (route `/artists/<id>`), a new Albums page component, Artist-page cases in `web/e2e/artists.spec.ts`.
 
 ## Open questions
 

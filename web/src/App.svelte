@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Albums from './Albums.svelte'
   import Artists from './Artists.svelte'
   import Episodes from './Episodes.svelte'
   import Movies from './Movies.svelte'
@@ -11,6 +12,7 @@
   const movies = location.pathname === '/movies'
   const artists = location.pathname === '/artists'
   const showId = location.pathname.startsWith('/shows/') ? location.pathname.slice(7) : null
+  const artistId = location.pathname.startsWith('/artists/') ? location.pathname.slice(9) : null
 
   let username = $state('')
   let password = $state('')
@@ -100,6 +102,8 @@
     <Artists />
   {:else if me !== null && showId !== null}
     <Episodes id={showId} watching={!me.admin} />
+  {:else if me !== null && artistId !== null}
+    <Albums id={artistId} />
   {:else if me !== null}
     <h1>Entertainarr</h1>
     <p>Signed in as {me.username}</p>
