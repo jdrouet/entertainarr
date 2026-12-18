@@ -9,6 +9,7 @@ mod downloads;
 mod fakes;
 mod imports;
 mod movies;
+mod music;
 mod releases;
 mod schedule;
 mod shows;
@@ -29,6 +30,7 @@ pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
 };
+pub use music::{ArtistSummary, MusicBrainzId, MusicMetadata};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, MovieName, MovieQuery, Release,
     ReleaseRules, Resolution, ShowName, Torrent, TorrentClient, TorrentSource,
