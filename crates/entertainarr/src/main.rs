@@ -11,12 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job, MovieDownloads,
-    MovieImports, MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS, Schedule, ScheduleStore,
-    Subscriptions, Watching, hash_password, import_completed, search_wanted,
+    Admin, Artists, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job,
+    MovieDownloads, MovieImports, MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS, Schedule,
+    ScheduleStore, Subscriptions, Watching, hash_password, import_completed, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::DiskLibrary;
+use entertainarr_musicbrainz::MusicBrainz;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
 use entertainarr_sqlite::Sqlite;
@@ -237,6 +238,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&movie_downloads),
         now,
     ));
+    let artists = Arc::new(Artists::new(
+        MusicBrainz::new(&config.musicbrainz_base_url)?,
+        store.clone(),
+    ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     spawn_schedules(
         schedule,
@@ -256,6 +261,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             auth,
             subscriptions,
             movies,
+            artists,
             movie_watching,
             downloads,
             watching,

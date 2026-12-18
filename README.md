@@ -59,6 +59,7 @@ Each key can be overridden by an environment variable, which takes precedence ov
 | `admin.password_hash`           | `ENTERTAINARR_ADMIN_PASSWORD_HASH`           | required                     |
 | `tmdb.base_url`                 | `ENTERTAINARR_TMDB_BASE_URL`                 | `https://api.themoviedb.org` |
 | `tmdb.access_token`             | `ENTERTAINARR_TMDB_ACCESS_TOKEN`             | required                     |
+| `musicbrainz.base_url`          | `ENTERTAINARR_MUSICBRAINZ_BASE_URL`          | `https://musicbrainz.org`    |
 | `prowlarr.url`                  | `ENTERTAINARR_PROWLARR_URL`                  | required                     |
 | `prowlarr.api_key`              | `ENTERTAINARR_PROWLARR_API_KEY`              | required                     |
 | `torrent.url`                   | `ENTERTAINARR_TORRENT_URL`                   | required                     |

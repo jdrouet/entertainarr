@@ -71,6 +71,7 @@ pub(crate) struct Config {
     pub admin_password_hash: PasswordHash,
     pub tmdb_base_url: String,
     pub tmdb_access_token: Secret,
+    pub musicbrainz_base_url: String,
     pub prowlarr_url: String,
     pub prowlarr_api_key: Secret,
     pub torrent_url: String,
@@ -90,6 +91,7 @@ struct Raw {
     web_dir: Option<String>,
     admin: Option<RawAdmin>,
     tmdb: Option<RawTmdb>,
+    musicbrainz: Option<RawMusicBrainz>,
     prowlarr: Option<RawProwlarr>,
     torrent: Option<RawTorrent>,
     releases: Option<RawReleases>,
@@ -109,6 +111,12 @@ struct RawAdmin {
 struct RawTmdb {
     base_url: Option<String>,
     access_token: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMusicBrainz {
+    base_url: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -325,6 +333,7 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
     let raw: Raw = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
     let admin = raw.admin.unwrap_or_default();
     let tmdb = raw.tmdb.unwrap_or_default();
+    let musicbrainz = raw.musicbrainz.unwrap_or_default();
     let prowlarr = raw.prowlarr.unwrap_or_default();
     let torrent = raw.torrent.unwrap_or_default();
     let library = raw.library.unwrap_or_default();
@@ -398,6 +407,12 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         tmdb_base_url: field(&env, "ENTERTAINARR_TMDB_BASE_URL", tmdb.base_url)
             .unwrap_or_else(|| "https://api.themoviedb.org".into()),
         tmdb_access_token: access_token,
+        musicbrainz_base_url: field(
+            &env,
+            "ENTERTAINARR_MUSICBRAINZ_BASE_URL",
+            musicbrainz.base_url,
+        )
+        .unwrap_or_else(|| "https://musicbrainz.org".into()),
         prowlarr_url,
         prowlarr_api_key,
         torrent_url,
@@ -438,6 +453,9 @@ library = { tv = "/file-tv", movies = "/file-movies" }
 base_url = "http://file-tmdb"
 access_token = "file-token-123"
 
+[musicbrainz]
+base_url = "http://file-musicbrainz"
+
 [prowlarr]
 url = "http://file-prowlarr"
 api_key = "file-prowlarr-key"
@@ -460,7 +478,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         }
     }
 
-    fn summary(c: &Config) -> [String; 14] {
+    fn summary(c: &Config) -> [String; 15] {
         let (user, password) = c.torrent_credentials.as_ref().expect("credentials");
         [
             c.listen.to_string(),
@@ -477,10 +495,11 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             password.as_str().to_owned(),
             c.library_tv.display().to_string(),
             c.library_movies.display().to_string(),
+            c.musicbrainz_base_url.clone(),
         ]
     }
 
-    const FILE_VALUES: [&str; 14] = [
+    const FILE_VALUES: [&str; 15] = [
         "10.0.0.1:8080",
         "/file.db",
         "/file-web",
@@ -495,6 +514,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         "file-pass-789",
         "/file-tv",
         "/file-movies",
+        "http://file-musicbrainz",
     ];
 
     #[test]
@@ -531,6 +551,10 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ("ENTERTAINARR_TORRENT_PASSWORD", "env-pass"),
             ("ENTERTAINARR_LIBRARY_TV", "/env-tv"),
             ("ENTERTAINARR_LIBRARY_MOVIES", "/env-movies"),
+            (
+                "ENTERTAINARR_MUSICBRAINZ_BASE_URL",
+                "http://env-musicbrainz",
+            ),
         ];
         for (i, row) in rows.iter().enumerate() {
             let c = parse(FULL, env_of(&[*row])).expect("parse");
@@ -614,10 +638,12 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
     fn defaults() {
         let text = FULL
             .replace("web_dir = \"/file-web\"\n", "")
-            .replace("base_url = \"http://file-tmdb\"\n", "");
+            .replace("base_url = \"http://file-tmdb\"\n", "")
+            .replace("base_url = \"http://file-musicbrainz\"\n", "");
         let c = parse(&text, env_of(&[])).expect("parse");
         assert_eq!(c.web_dir, PathBuf::from("web/dist"));
         assert_eq!(c.tmdb_base_url, "https://api.themoviedb.org");
+        assert_eq!(c.musicbrainz_base_url, "https://musicbrainz.org");
     }
 
     const RELEASES: &str = "\n[releases]\npreferred_resolution = \"2160p\"\nfallback_resolution = \"1080p\"\nmax_size_mib = 4096\n";
@@ -802,6 +828,11 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
         assert!(matches!(err, Error::Toml { .. }), "{err:?}");
         let unknown_tmdb_key = FULL.replace("[tmdb]\n", "[tmdb]\ncolour = 1\n");
         let err = parse(&unknown_tmdb_key, env_of(&[])).expect_err("unknown tmdb key");
+        assert!(matches!(err, Error::Toml { .. }), "{err:?}");
+        let unknown_musicbrainz_key =
+            FULL.replace("[musicbrainz]\n", "[musicbrainz]\ncolour = 1\n");
+        let err =
+            parse(&unknown_musicbrainz_key, env_of(&[])).expect_err("unknown musicbrainz key");
         assert!(matches!(err, Error::Toml { .. }), "{err:?}");
         // A typo must fail even when the env supplies the real key.
         let typo = FULL.replace("password_hash", "pasword_hash");
