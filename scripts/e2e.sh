@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= spid= dpid= tpid= xpid= log= addr= base=
+n=0 pid= spid= dpid= tpid= xpid= mpid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
@@ -9,6 +9,7 @@ cleanup() {
   [ -z "${dpid:-}" ] || kill "$dpid" 2>/dev/null || true
   [ -z "${tpid:-}" ] || kill "$tpid" 2>/dev/null || true
   [ -z "${xpid:-}" ] || kill "$xpid" 2>/dev/null || true
+  [ -z "${mpid:-}" ] || kill "$mpid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -74,6 +75,11 @@ bin=target/debug/entertainarr
 python3 scripts/tmdb-stub.py 2>"$dir/stub.log" >"$dir/stub.out" &
 spid=$!
 stub=$(listen_addr "$dir/stub.out" "$spid" "TMDB stub")
+python3 scripts/musicbrainz-stub.py 2>"$dir/musicbrainz-stub.log" >"$dir/musicbrainz-stub.out" &
+mpid=$!
+mbstub=$(listen_addr "$dir/musicbrainz-stub.out" "$mpid" "MusicBrainz stub")
+# Every start uses the stub, never the real MusicBrainz.
+app_env+=(ENTERTAINARR_MUSICBRAINZ_BASE_URL="http://$mbstub")
 # One download for the import section: its folder under the downloads root is what the stub lists.
 release="$dir/downloads/Stub.Show.S01E01.1080p.WEB"
 mkdir -p "$release/Sample" "$dir/library" "$dir/movies"
@@ -523,6 +529,23 @@ done
 s=$(req GET /api/person-subscriptions -H "cookie: $bob_cookie") || fail "person list after removal request"
 expect_status 200 "$s" "person list after removal"
 [ "$(cat "$dir/b")" = '[{"tmdb_id":22,"name":"Stub Actor"}]' ] || fail "person list after removal: unexpected body: $(cat "$dir/b")"
+# The MusicBrainz stub answers 403 without the descriptive User-Agent, so a 200 proves it was sent.
+artist='{"mbid":"5e2e0000-0000-4000-8000-000000000001","name":"Stub Artist","kind":"Group","country":"gb","disambiguation":"e2e band"}'
+s=$(req GET "/api/artists?query=stub" -H "cookie: $bob_cookie") || fail "artist search request"
+expect_status 200 "$s" "artist search"
+[ "$(cat "$dir/b")" = "[$artist]" ] || fail "artist search: unexpected body: $(cat "$dir/b")"
+s=$(req POST /api/artist-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"mbid":"5e2e0000-0000-4000-8000-000000000001"}') || fail "artist subscribe request"
+expect_status 201 "$s" "artist subscribe"
+[ "$(cat "$dir/b")" = '{"mbid":"5e2e0000-0000-4000-8000-000000000001"}' ] || fail "artist subscribe: unexpected body: $(cat "$dir/b")"
+s=$(req POST /api/artist-subscriptions -H "cookie: $bob_cookie" -H "$json" -d '{"mbid":"5e2e0000-0000-4000-8000-000000000001"}') || fail "second artist subscribe request"
+expect_status 200 "$s" "second artist subscribe"
+[ "$(cat "$dir/b")" = '{"mbid":"5e2e0000-0000-4000-8000-000000000001"}' ] || fail "second artist subscribe: unexpected body: $(cat "$dir/b")"
+s=$(req GET /api/artist-subscriptions -H "cookie: $bob_cookie") || fail "artist list request"
+expect_status 200 "$s" "artist list"
+[ "$(cat "$dir/b")" = "[$artist]" ] || fail "artist list: unexpected body: $(cat "$dir/b")"
+s=$(req GET /api/artist-subscriptions/5e2e0000-0000-4000-8000-000000000001/albums -H "cookie: $bob_cookie") || fail "artist albums request"
+expect_status 200 "$s" "artist albums"
+[ "$(cat "$dir/b")" = '[{"mbid":"5e2e0000-0000-4000-8000-000000000002","title":"Stub Album","year":2020,"in_library":false},{"mbid":"5e2e0000-0000-4000-8000-000000000003","title":"Undated Album","year":null,"in_library":false}]' ] || fail "artist albums: unexpected body: $(cat "$dir/b")"
 stop
 
 # The refresh schedule runs on its own stubs and database. A first start waits a full day and an
