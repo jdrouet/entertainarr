@@ -33,6 +33,42 @@ impl fmt::Display for Resolution {
     }
 }
 
+/// An audio format a Release title can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFormat {
+    Flac,
+    Mp3At320,
+}
+
+const MP3_320: [&str; 3] = ["320", "320k", "320kbps"];
+
+impl AudioFormat {
+    /// Accepts `flac` or `mp3-320`, ignoring case.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("flac") {
+            Some(Self::Flac)
+        } else if s.eq_ignore_ascii_case("mp3-320") {
+            Some(Self::Mp3At320)
+        } else {
+            None
+        }
+    }
+
+    /// `Flac` if a token is `flac`; else `Mp3At320` if a token is `mp3` and one is `320`,
+    /// `320k` or `320kbps`; ignoring case.
+    fn in_title(title: &str) -> Option<Self> {
+        let has = |word: &str| tokens(title).any(|t| t.eq_ignore_ascii_case(word));
+        if has("flac") {
+            Some(Self::Flac)
+        } else if has("mp3") && MP3_320.iter().any(|w| has(w)) {
+            Some(Self::Mp3At320)
+        } else {
+            None
+        }
+    }
+}
+
 fn tokens(title: &str) -> impl Iterator<Item = &str> {
     title
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -149,6 +185,35 @@ impl MovieName {
         let tokens = normalise(title);
         let n = self.name.len();
         tokens.get(..n) == Some(&self.name[..]) && tokens.get(n) == Some(&self.year)
+    }
+}
+
+/// An Album's Artist and title as releases spell them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumName {
+    artist: Vec<String>,
+    title: Vec<String>,
+}
+
+impl AlbumName {
+    /// `None` if the Artist name or the title has no matchable word, which would let any
+    /// release match.
+    #[must_use]
+    pub fn new(artist: &str, title: &str) -> Option<Self> {
+        let artist = normalise(artist);
+        let title = normalise(title);
+        if artist.is_empty() || title.is_empty() {
+            return None;
+        }
+        Some(Self { artist, title })
+    }
+
+    /// The release title starts with the Artist's name, immediately followed by the Album title.
+    fn matches(&self, release: &str) -> bool {
+        let t = normalise(release);
+        let a = self.artist.len();
+        t.get(..a) == Some(&self.artist[..])
+            && t.get(a..a + self.title.len()) == Some(&self.title[..])
     }
 }
 
@@ -302,6 +367,39 @@ impl ReleaseRules {
                 .reduce(|best, r| if r.seeders > best.seeders { r } else { best })
         };
         best_at(self.preferred).or_else(|| best_at(self.fallback))
+    }
+}
+
+/// Which Album Release to download: the preferred format, else the fallback one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlbumRules {
+    pub preferred: AudioFormat,
+    pub fallback: AudioFormat,
+}
+
+impl Default for AlbumRules {
+    fn default() -> Self {
+        Self {
+            preferred: AudioFormat::Flac,
+            fallback: AudioFormat::Mp3At320,
+        }
+    }
+}
+
+impl AlbumRules {
+    /// Picks the Album's Release with the most seeders in the preferred format, else in the
+    /// fallback one. Ties keep the first. Releases of other Albums, or of no known format,
+    /// never win.
+    #[must_use]
+    pub fn choose<'a>(self, album: &AlbumName, releases: &'a [Release]) -> Option<&'a Release> {
+        let best_in = |format: AudioFormat| {
+            releases
+                .iter()
+                .filter(|r| album.matches(&r.title))
+                .filter(|r| AudioFormat::in_title(&r.title) == Some(format))
+                .reduce(|best, r| if r.seeders > best.seeders { r } else { best })
+        };
+        best_in(self.preferred).or_else(|| best_in(self.fallback))
     }
 }
 
@@ -732,5 +830,162 @@ mod tests {
         assert_eq!(Some(rules.preferred), Resolution::parse("1080p"));
         assert_eq!(Some(rules.fallback), Resolution::parse("720p"));
         assert_eq!(rules.max_size, 2_147_483_648);
+    }
+
+    fn album(artist: &str, title: &str) -> AlbumName {
+        AlbumName::new(artist, title).expect("matchable")
+    }
+
+    fn pick_album(rules: AlbumRules, releases: &[Release]) -> Option<&str> {
+        rules
+            .choose(&album("Radiohead", "OK Computer"), releases)
+            .map(|r| r.title.as_str())
+    }
+
+    #[test]
+    fn default_album_rules_are_flac_then_mp3_320() {
+        assert_eq!(
+            AlbumRules::default(),
+            AlbumRules {
+                preferred: AudioFormat::Flac,
+                fallback: AudioFormat::Mp3At320,
+            }
+        );
+    }
+
+    #[test]
+    fn audio_format_parses_flac_and_mp3_320_ignoring_case() {
+        for (s, format) in [
+            ("flac", AudioFormat::Flac),
+            ("FLAC", AudioFormat::Flac),
+            ("mp3-320", AudioFormat::Mp3At320),
+            ("MP3-320", AudioFormat::Mp3At320),
+        ] {
+            assert_eq!(AudioFormat::parse(s), Some(format), "{s}");
+        }
+        for s in ["mp3", "320", "mp3_320", " flac", "", "lossless"] {
+            assert_eq!(AudioFormat::parse(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn audio_format_is_read_from_title_tokens() {
+        for (title, format) in [
+            ("A - B [FLAC]", Some(AudioFormat::Flac)),
+            ("A-B-WEB-FLAC-2020-GRP", Some(AudioFormat::Flac)),
+            ("A - B FLAC + MP3 320", Some(AudioFormat::Flac)),
+            ("A - B (2020) MP3 320", Some(AudioFormat::Mp3At320)),
+            ("A - B MP3@320kbps", Some(AudioFormat::Mp3At320)),
+            ("A - B 320K MP3", Some(AudioFormat::Mp3At320)),
+            ("A - B MP3 V0", None),
+            ("A - B 320", None),
+            ("A - B MP3", None),
+            ("A - Flacid", None),
+            ("A - B mp3320", None),
+        ] {
+            assert_eq!(AudioFormat::in_title(title), format, "{title}");
+        }
+    }
+
+    #[test]
+    fn album_release_starts_with_the_artist_then_the_title() {
+        let name = album("Radiohead", "OK Computer");
+        for title in [
+            "Radiohead - OK Computer (1997) [FLAC]",
+            "Radiohead-OK_Computer-CD-FLAC-1997-GRP",
+            "RADIOHEAD ok computer flac",
+        ] {
+            assert!(name.matches(title), "{title}");
+        }
+        for title in [
+            "OK Computer - Radiohead FLAC",
+            "Radiohead - Kid A FLAC",
+            "Radiohead Tribute - OK Computer FLAC",
+            "Not Radiohead - OK Computer FLAC",
+            "Radiohead - OK FLAC",
+        ] {
+            assert!(!name.matches(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn album_names_are_normalised_like_other_titles() {
+        assert!(
+            album("Simon & Garfunkel", "Bookends").matches("Simon.and.Garfunkel-Bookends-FLAC")
+        );
+        assert!(
+            album("Guns N' Roses", "Appetite for Destruction")
+                .matches("Guns N Roses - Appetite For Destruction MP3 320")
+        );
+    }
+
+    #[test]
+    fn album_name_needs_a_matchable_artist_and_title() {
+        assert_eq!(AlbumName::new("…", "X"), None);
+        assert_eq!(AlbumName::new("X", "…"), None);
+        assert!(AlbumName::new("X", "Y").is_some());
+    }
+
+    #[test]
+    fn preferred_format_beats_more_seeders_in_fallback() {
+        let rs = [
+            release("Radiohead - OK Computer MP3 320", 1, 500),
+            release("Radiohead - OK Computer FLAC", 1, 5),
+        ];
+        assert_eq!(
+            pick_album(AlbumRules::default(), &rs),
+            Some("Radiohead - OK Computer FLAC")
+        );
+    }
+
+    #[test]
+    fn fallback_format_is_used_only_without_a_preferred_release() {
+        let rs = [
+            release("Radiohead - OK Computer MP3 320", 1, 1),
+            release("Radiohead - OK Computer MP3 V0", 1, 900),
+        ];
+        assert_eq!(
+            pick_album(AlbumRules::default(), &rs),
+            Some("Radiohead - OK Computer MP3 320")
+        );
+        assert_eq!(pick_album(AlbumRules::default(), &[]), None);
+    }
+
+    #[test]
+    fn most_seeders_wins_and_ties_keep_the_first_album_release() {
+        let rs = [
+            release("Radiohead - OK Computer FLAC A", 1, 7),
+            release("Radiohead - OK Computer FLAC B", 1, 9),
+            release("Radiohead - OK Computer FLAC C", 1, 9),
+        ];
+        assert_eq!(
+            pick_album(AlbumRules::default(), &rs),
+            Some("Radiohead - OK Computer FLAC B")
+        );
+    }
+
+    #[test]
+    fn release_of_another_album_is_never_chosen() {
+        let rs = [
+            release("Radiohead - Kid A FLAC", 1, 99),
+            release("Portishead - OK Computer FLAC", 1, 99),
+        ];
+        assert_eq!(pick_album(AlbumRules::default(), &rs), None);
+    }
+
+    #[test]
+    fn album_rules_follow_the_configured_formats() {
+        let rules = AlbumRules {
+            preferred: AudioFormat::Mp3At320,
+            fallback: AudioFormat::Flac,
+        };
+        let rs = [
+            release("Radiohead - OK Computer FLAC", 1, 9),
+            release("Radiohead - OK Computer MP3 320", 1, 1),
+        ];
+        assert_eq!(
+            pick_album(rules, &rs),
+            Some("Radiohead - OK Computer MP3 320")
+        );
     }
 }
