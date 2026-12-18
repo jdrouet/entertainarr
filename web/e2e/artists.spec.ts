@@ -40,10 +40,12 @@ async function fakeArtists(
   o: {
     post?: (mbid: string) => Answer | Promise<Answer>
     list?: (n: number) => Answer | Promise<Answer>
+    albums?: (n: number) => Answer | Promise<Answer>
   } = {},
 ) {
   const queries: string[] = []
   const bodies: { mbid: string }[] = []
+  const albumPaths: string[] = []
   let lists = 0
   await page.route(
     (url) => url.pathname === '/api/artists',
@@ -67,11 +69,17 @@ async function fakeArtists(
         bodies.push({ mbid })
         return answer(route, (await o.post?.(mbid)) ?? 201)
       }
+      const path = new URL(request.url()).pathname
+      if (request.method() === 'GET' && path.endsWith('/albums') && o.albums) {
+        const n = albumPaths.length
+        albumPaths.push(path)
+        return answer(route, await o.albums(n))
+      }
       unexpected.push(`${request.method()} ${request.url()}`)
       return route.abort()
     },
   )
-  return { queries, bodies, lists: () => lists }
+  return { queries, bodies, albumPaths, lists: () => lists }
 }
 
 const results = (page: Page) => page.getByRole('listitem').filter({ has: page.getByRole('button') })
@@ -410,6 +418,7 @@ test('the Artists page fits the screen and keeps keyboard order', async ({ page 
 })
 
 const stubLine = 'Stub Artist · Group · GB · e2e band'
+const stubId = '5e2e0000-0000-4000-8000-000000000001'
 
 test('a User searches the stub and sees its Artist', async ({ page }, testInfo) => {
   await openArtists(page, testInfo)
@@ -418,20 +427,199 @@ test('a User searches the stub and sees its Artist', async ({ page }, testInfo) 
   await expect(results(page)).toHaveText([row(stubLine)])
 })
 
-test('a User subscribes to the stub Artist once', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop', 'Artist Subscriptions are household-wide')
+test('a User subscribes to the stub Artist and opens its Artist page', async ({
+  page,
+}, testInfo) => {
   await openArtists(page, testInfo)
   await search(page, 'stub')
   const button = subscribeButton(page, stubLine)
   const status = page.getByRole('status')
   const links = subscribed(page).getByRole('link')
   await button.click()
-  await expect(status).toHaveText('Subscribed to Stub Artist.', { timeout: 15_000 })
+  await expect(status).toHaveText(
+    /^(Subscribed to Stub Artist\.|Stub Artist is already subscribed\.)$/,
+    { timeout: 15_000 },
+  )
   await expect(links).toHaveText([stubLine])
-  await expect(links).toHaveAttribute('href', '/artists/5e2e0000-0000-4000-8000-000000000001')
+  await expect(links).toHaveAttribute('href', `/artists/${stubId}`)
   await expect(button).toBeFocused()
 
   await button.click()
   await expect(status).toHaveText('Stub Artist is already subscribed.', { timeout: 15_000 })
   await expect(links).toHaveCount(1)
+
+  await links.click()
+  await expect(page).toHaveURL(new RegExp(`/artists/${stubId}$`))
+  await expect(h1(page)).toHaveText('Stub Artist')
+  await expect(albumRows(page)).toHaveText([
+    'Stub Album · 2020 · Wanted',
+    'Undated Album · Unknown year · Wanted',
+  ])
+  await expect(page.getByText('Stub Live')).toHaveCount(0)
+})
+
+function album(n: number, title: string, year: number | null, in_library = false) {
+  const mbid = `00000000-0000-4000-8000-1${String(n).padStart(11, '0')}`
+  return { mbid, title, year, in_library }
+}
+
+async function openArtist(page: Page, id: string) {
+  await signInAsAdmin(page)
+  await page.goto(`/artists/${id}`)
+}
+
+const h1 = (page: Page) => page.getByRole('heading', { level: 1 })
+const albumRows = (page: Page) => page.getByRole('listitem')
+const back = (page: Page) => page.getByRole('link', { name: 'Back to Artists', exact: true })
+const notFound = (page: Page) =>
+  page.getByRole('heading', { name: 'This Artist is not in the Subscriptions.', exact: true })
+const loading = 'Loading Albums…'
+const noAlbums = 'No Albums yet.'
+
+test('the Artist page loads Albums and name in parallel, then lists Albums in API order', async ({
+  page,
+}) => {
+  const list = hold()
+  const albums = hold()
+  const fake = await fakeArtists(page, [], {
+    list: async () => {
+      list.hit()
+      await list.released
+      return [pr, ra]
+    },
+    albums: async () => {
+      albums.hit()
+      await albums.released
+      return [
+        album(1, 'Zebra Days', 2000),
+        album(2, 'Alpha Songs', 1997, true),
+        album(3, 'Middle Tapes', null),
+      ]
+    },
+  })
+  await openArtist(page, ra.mbid)
+  await expect(h1(page)).toHaveText('Albums')
+  await expect(page.getByText(loading)).toBeVisible()
+  await list.heldHit
+  await albums.heldHit
+
+  list.release()
+  await expect(h1(page)).toHaveText('Radiohead')
+  await expect(page.getByText(loading)).toBeVisible()
+
+  albums.release()
+  await expect(albumRows(page)).toHaveText([
+    'Zebra Days · 2000 · Wanted',
+    'Alpha Songs · 1997 · In Library',
+    'Middle Tapes · Unknown year · Wanted',
+  ])
+  await expect(page.getByText(loading)).toHaveCount(0)
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  expect(fake.albumPaths).toEqual([`/api/artist-subscriptions/${ra.mbid}/albums`])
+})
+
+for (const [name, answerWith] of [
+  ['no Albums', []],
+  ['a server error', 500],
+  ['a 400', 400],
+  ['a network error', 'abort'],
+] as const) {
+  test(`the Artist page shows its Albums state: ${name}`, async ({ page }) => {
+    await fakeArtists(page, [], { list: () => [ra], albums: () => answerWith })
+    await openArtist(page, ra.mbid)
+    if (name === 'no Albums') {
+      await expect(page.getByText(noAlbums)).toBeVisible()
+      await expect(page.getByRole('alert')).toHaveCount(0)
+    } else {
+      await expect(page.getByRole('alert')).toHaveText(failed)
+      await expect(page.getByText(noAlbums)).toHaveCount(0)
+    }
+    await expect(notFound(page)).toHaveCount(0)
+    await expect(page.getByText(loading)).toHaveCount(0)
+    await expect(albumRows(page)).toHaveCount(0)
+  })
+}
+
+test('the Artist page alerts on a malformed Album', async ({ page }) => {
+  const good = album(1, 'Good', 2000)
+  const bodies = [
+    [good, { ...good, mbid: 1 }],
+    [good, { ...good, title: 1 }],
+    [good, { ...good, year: '2000' }],
+    [good, { ...good, in_library: 'false' }],
+  ]
+  await fakeArtists(page, [], { list: () => [ra], albums: (n) => bodies[n] })
+  await signInAsAdmin(page)
+  for (const field of ['mbid', 'title', 'year', 'in_library']) {
+    await test.step(field, async () => {
+      await page.goto(`/artists/${ra.mbid}`)
+      await expect(page.getByRole('alert')).toHaveText(failed)
+      await expect(albumRows(page)).toHaveCount(0)
+    })
+  }
+})
+
+test('the Artist page keeps the heading Albums, with no alert, when the Artist list fails or lacks the Artist', async ({
+  page,
+}) => {
+  const variants: Answer[] = [500, 'abort', [pr], [{ ...ra, kind: 1 }]]
+  const fake = await fakeArtists(page, [], {
+    list: (n) => variants[n],
+    albums: () => [album(1, 'Kept', 2001)],
+  })
+  await signInAsAdmin(page)
+  for (const [i] of variants.entries()) {
+    await test.step(`list variant ${String(i)}`, async () => {
+      const before = fake.lists()
+      await page.goto(`/artists/${ra.mbid}`)
+      await expect.poll(() => fake.lists()).toBe(before + 1)
+      await expect(albumRows(page)).toHaveText(['Kept · 2001 · Wanted'])
+      await page.waitForTimeout(250)
+      await expect(h1(page)).toHaveText('Albums')
+      await expect(page.getByRole('alert')).toHaveCount(0)
+    })
+  }
+})
+
+test('the Artist page says so for an Artist not in the Subscriptions', async ({ page }) => {
+  await signInAsAdmin(page)
+  for (const path of ['/artists/00000000-0000-4000-8000-000000000099', '/artists/not-a-uuid']) {
+    await page.goto(path)
+    await expect(notFound(page)).toBeVisible()
+    await expect(back(page)).toHaveAttribute('href', '/artists')
+    await expect(h1(page)).toHaveCount(1)
+    await expect(albumRows(page)).toHaveCount(0)
+    await expect(page.getByText(loading)).toHaveCount(0)
+    await expect(page.getByRole('alert')).toHaveCount(0)
+  }
+})
+
+test('the Artist page URL-encodes the id in the Albums request', async ({ page }) => {
+  const fake = await fakeArtists(page, [], { list: () => [ra], albums: () => 404 })
+  await openArtist(page, 'a;b&c')
+  await expect(notFound(page)).toBeVisible()
+  expect(fake.albumPaths).toEqual(['/api/artist-subscriptions/a%3Bb%26c/albums'])
+})
+
+test('the Artist page fits the screen and Back to Artists is its only stop', async ({ page }) => {
+  const long = artist(1, 'p'.repeat(200))
+  await fakeArtists(page, [], {
+    list: () => [long],
+    albums: () => [album(1, 'q'.repeat(200), 2001)],
+  })
+  await openArtist(page, long.mbid)
+  await expect(h1(page)).toHaveText('p'.repeat(200))
+  await expect(albumRows(page)).toHaveCount(1)
+  expect(await overflow(page)).toBeLessThanOrEqual(0)
+  await expect(back(page)).toHaveAttribute('href', '/artists')
+  await expect(
+    page
+      .locator('main')
+      .locator('a, button, input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+  ).toHaveCount(1)
+
+  await blur(page)
+  await expect(back(page)).not.toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(back(page)).toBeFocused()
 })

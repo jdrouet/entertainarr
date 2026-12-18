@@ -93,6 +93,23 @@ export function isArtist(v: unknown): v is Artist {
   )
 }
 
+export type Album = { mbid: string; title: string; year: number | null; in_library: boolean }
+
+export function isAlbum(v: unknown): v is Album {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    'mbid' in v &&
+    typeof v.mbid === 'string' &&
+    'title' in v &&
+    typeof v.title === 'string' &&
+    'year' in v &&
+    (v.year === null || typeof v.year === 'number') &&
+    'in_library' in v &&
+    typeof v.in_library === 'boolean'
+  )
+}
+
 export type SubscribedPerson = { tmdb_id: number; name: string }
 
 export function isSubscribedPerson(v: unknown): v is SubscribedPerson {
