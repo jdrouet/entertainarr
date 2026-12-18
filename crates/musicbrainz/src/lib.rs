@@ -437,13 +437,14 @@ mod tests {
             client.throttle.ready().await;
             start.elapsed()
         };
-        let stamps = within(async { tokio::join!(stamp(), stamp(), stamp()) }).await;
+        let stamps = within(async { tokio::join!(stamp(), stamp(), stamp(), stamp()) }).await;
         assert_eq!(
             stamps,
             (
                 Duration::ZERO,
                 Duration::from_secs(1),
-                Duration::from_secs(2)
+                Duration::from_secs(2),
+                Duration::from_secs(3)
             )
         );
     }
