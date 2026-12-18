@@ -12,6 +12,8 @@ use entertainarr_core::{
 use reqwest::Response;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 const USER_AGENT: &str = concat!(
     "entertainarr/",
@@ -19,6 +21,8 @@ const USER_AGENT: &str = concat!(
     " ( https://github.com/jdrouet/entertainarr )"
 );
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// `MusicBrainz` allows one request per second (ADR-0005).
+const INTERVAL: Duration = Duration::from_secs(1);
 const LUCENE_SPECIAL: &str = r#"+-&|!(){}[]^"~*?:\/"#;
 const LUCENE_WORDS: [&str; 3] = ["AND", "OR", "NOT"];
 
@@ -27,31 +31,55 @@ const LUCENE_WORDS: [&str; 3] = ["AND", "OR", "NOT"];
 #[error(transparent)]
 pub struct Error(#[from] reqwest::Error);
 
-/// Reads Artist and Album data from `MusicBrainz`.
+/// Reads Artist and Album data from `MusicBrainz`. The one-request-per-second
+/// limit holds per instance, so build one per process.
 #[derive(Debug)]
 pub struct MusicBrainz {
     client: reqwest::Client,
     base_url: String,
+    throttle: Throttle,
+}
+
+/// Lets one request start per `interval`. Waiting callers go in arrival order.
+#[derive(Debug)]
+struct Throttle {
+    interval: Duration,
+    last_start: Mutex<Option<Instant>>,
+}
+
+impl Throttle {
+    async fn ready(&self) {
+        let mut last_start = self.last_start.lock().await;
+        if let Some(at) = *last_start {
+            tokio::time::sleep_until(at + self.interval).await;
+        }
+        *last_start = Some(Instant::now());
+    }
 }
 
 impl MusicBrainz {
     /// # Errors
     /// Returns an error if the HTTP client cannot be built.
     pub fn new(base_url: &str) -> Result<Self, Error> {
-        Self::with_timeout(base_url, TIMEOUT)
+        Self::with_limits(base_url, TIMEOUT, INTERVAL)
     }
 
-    fn with_timeout(base_url: &str, timeout: Duration) -> Result<Self, Error> {
+    fn with_limits(base_url: &str, timeout: Duration, interval: Duration) -> Result<Self, Error> {
         Ok(Self {
             client: reqwest::Client::builder()
                 .user_agent(USER_AGENT)
                 .timeout(timeout)
                 .build()?,
             base_url: base_url.trim_end_matches('/').to_owned(),
+            throttle: Throttle {
+                interval,
+                last_start: Mutex::new(None),
+            },
         })
     }
 
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Response, CoreError> {
+        self.throttle.ready().await;
         self.client
             .get(format!("{}{path}", self.base_url))
             .query(query)
@@ -229,7 +257,8 @@ mod tests {
 
     impl Stub {
         fn client(&self) -> MusicBrainz {
-            MusicBrainz::new(&format!("{}/", self.base_url)).expect("client")
+            MusicBrainz::with_limits(&format!("{}/", self.base_url), TIMEOUT, Duration::ZERO)
+                .expect("client")
         }
 
         async fn finish(self) -> Vec<Request> {
@@ -381,11 +410,54 @@ mod tests {
             tokio::time::sleep(STEP).await;
         });
         let client =
-            MusicBrainz::with_timeout(&base_url, Duration::from_millis(200)).expect("client");
+            MusicBrainz::with_limits(&base_url, Duration::from_millis(200), Duration::ZERO)
+                .expect("client");
         assert!(matches!(
             within(client.search_artists("x")).await,
             Err(CoreError::Metadata)
         ));
         hold.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_start_one_second_apart() {
+        let client = MusicBrainz::new("http://127.0.0.1:9").expect("client");
+        let start = Instant::now();
+        for seconds in 0..3 {
+            client.throttle.ready().await;
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_callers_start_in_turn() {
+        let client = MusicBrainz::new("http://127.0.0.1:9").expect("client");
+        let start = Instant::now();
+        let stamp = || async {
+            client.throttle.ready().await;
+            start.elapsed()
+        };
+        let stamps = within(async { tokio::join!(stamp(), stamp(), stamp(), stamp()) }).await;
+        assert_eq!(
+            stamps,
+            (
+                Duration::ZERO,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(3)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn every_request_waits_its_turn() {
+        let stub = stub(vec![(200, VALID_BODY), (200, VALID_BODY)]).await;
+        let client = MusicBrainz::with_limits(&stub.base_url, TIMEOUT, Duration::from_millis(200))
+            .expect("client");
+        let start = Instant::now();
+        within(client.search_artists("x")).await.expect("first");
+        within(client.search_artists("x")).await.expect("second");
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(stub.finish().await.len(), 2);
     }
 }
