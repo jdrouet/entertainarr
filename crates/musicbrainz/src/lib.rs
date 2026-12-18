@@ -13,7 +13,11 @@ use reqwest::Response;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-const USER_AGENT: &str = concat!("entertainarr/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!(
+    "entertainarr/",
+    env!("CARGO_PKG_VERSION"),
+    " ( https://github.com/jdrouet/entertainarr )"
+);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const LUCENE_SPECIAL: &str = r#"+-&|!(){}[]^"~*?:\/"#;
 const LUCENE_WORDS: [&str; 3] = ["AND", "OR", "NOT"];
@@ -302,7 +306,10 @@ mod tests {
         );
         assert_eq!(
             requests[0].user_agent,
-            Some(format!("entertainarr/{}", env!("CARGO_PKG_VERSION")))
+            Some(format!(
+                "entertainarr/{} ( https://github.com/jdrouet/entertainarr )",
+                env!("CARGO_PKG_VERSION")
+            ))
         );
     }
 
