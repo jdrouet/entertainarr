@@ -30,7 +30,7 @@ pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
 };
-pub use music::{ArtistSummary, MusicBrainzId, MusicMetadata};
+pub use music::{Album, Artist, ArtistSummary, MusicBrainzId, MusicMetadata};
 pub use releases::{
     AddError, DownloadLink, EpisodeQuery, Indexer, InfoHash, MovieName, MovieQuery, Release,
     ReleaseRules, Resolution, ShowName, Torrent, TorrentClient, TorrentSource,

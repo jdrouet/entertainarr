@@ -7,9 +7,9 @@
 use std::time::Duration;
 
 use entertainarr_core::{
-    ArtistSummary, CountryCode, Error as CoreError, MusicBrainzId, MusicMetadata,
+    Album, Artist, ArtistSummary, CountryCode, Error as CoreError, MusicBrainzId, MusicMetadata,
 };
-use reqwest::Response;
+use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Mutex;
@@ -138,6 +138,22 @@ fn artist_summary(raw: RawArtist) -> Option<ArtistSummary> {
     })
 }
 
+/// Only a release group of primary type Album with no secondary type is an Album.
+fn album(raw: RawReleaseGroup) -> Option<Album> {
+    if raw.primary_type.as_deref() != Some("Album") || !raw.secondary_types.is_empty() {
+        return None;
+    }
+    Some(Album {
+        id: MusicBrainzId::parse(&raw.id)?,
+        title: raw.title,
+        year: raw
+            .first_release_date
+            .as_deref()
+            .and_then(|date| date.get(..4))
+            .and_then(|year| year.parse().ok()),
+    })
+}
+
 impl MusicMetadata for MusicBrainz {
     async fn search_artists(&self, query: &str) -> Result<Vec<ArtistSummary>, CoreError> {
         let q = escape(query);
@@ -149,11 +165,61 @@ impl MusicMetadata for MusicBrainz {
             .filter_map(artist_summary)
             .collect())
     }
+
+    async fn artist(&self, id: &MusicBrainzId) -> Result<Option<Artist>, CoreError> {
+        let response = self
+            .get(&format!("/ws/2/artist/{}", id.as_str()), &[])
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let summary = artist_summary(decode(response).await?).ok_or(CoreError::Metadata)?;
+        let mut albums = Vec::new();
+        let mut offset = 0_usize;
+        loop {
+            let offset_text = offset.to_string();
+            let query = [
+                ("artist", id.as_str()),
+                ("type", "album"),
+                ("limit", "100"),
+                ("offset", offset_text.as_str()),
+            ];
+            let response = self.get("/ws/2/release-group", &query).await?;
+            let page: ReleaseGroupPage = decode(response).await?;
+            if page.release_groups.is_empty() {
+                break;
+            }
+            offset += page.release_groups.len();
+            albums.extend(page.release_groups.into_iter().filter_map(album));
+            if offset >= page.release_group_count {
+                break;
+            }
+        }
+        Ok(Some(Artist { summary, albums }))
+    }
 }
 
 #[derive(Deserialize)]
 struct ArtistSearchPage {
     artists: Vec<RawArtist>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct ReleaseGroupPage {
+    release_group_count: usize,
+    release_groups: Vec<RawReleaseGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct RawReleaseGroup {
+    id: String,
+    title: String,
+    primary_type: Option<String>,
+    #[serde(default)]
+    secondary_types: Vec<String>,
+    first_release_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +248,44 @@ mod tests {
     const STEP: Duration = Duration::from_secs(5);
     const VALID_BODY: &str =
         r#"{"artists":[{"id":"0383dadf-2a4e-4d10-a46a-e9e041da8eb3","name":"Queen"}]}"#;
+
+    const RADIOHEAD: &str = "a74b1b7f-71a5-4011-9441-d0b5e4122711";
+    const ARTIST_BODY: &str = r#"{"id":"a74b1b7f-71a5-4011-9441-d0b5e4122711","name":"Radiohead","type":"Group","country":"GB","disambiguation":"UK rock band"}"#;
+    const NO_ALBUMS: &str = r#"{"release-group-count":0,"release-groups":[]}"#;
+    const PABLO_HONEY: &str = "b84ee12a-09ef-421b-82de-0441a926375b";
+    const KID_A: &str = "0a1b2c3d-1111-4111-8111-111111111111";
+    const AMNESIAC: &str = "9f8e7d6c-2222-4222-8222-222222222222";
+    const HAIL: &str = "1c2d3e4f-3333-4333-8333-333333333333";
+    const IN_RAINBOWS: &str = "e5f6a7b8-4444-4444-8444-444444444444";
+    const THE_BENDS: &str = "3d4e5f6a-5555-4555-8555-555555555555";
+    const P_ONE: &str = r#"{"release-group-count":1,"release-groups":[
+        {"id":"b84ee12a-09ef-421b-82de-0441a926375b","title":"Pablo Honey",
+            "primary-type":"Album","secondary-types":[],"first-release-date":"1993-02-22"}]}"#;
+    const P_ONE_OF_TWO: &str = r#"{"release-group-count":2,"release-groups":[
+        {"id":"b84ee12a-09ef-421b-82de-0441a926375b","title":"Pablo Honey",
+            "primary-type":"Album","secondary-types":[],"first-release-date":"1993-02-22"}]}"#;
+    const PAGE_ONE: &str = r#"{"release-group-count":10,"release-groups":[
+        {"id":"b84ee12a-09ef-421b-82de-0441a926375b","title":"Pablo Honey",
+            "primary-type":"Album","secondary-types":[],"first-release-date":"1993-02-22"},
+        {"id":"c1111111-1111-4111-8111-111111111111","title":"My Iron Lung",
+            "primary-type":"EP","secondary-types":[],"first-release-date":"1994"},
+        {"id":"c2222222-2222-4222-8222-222222222222","title":"I Might Be Wrong",
+            "primary-type":"Album","secondary-types":["Live"],"first-release-date":"2001"}]}"#;
+    const PAGE_TWO: &str = r#"{"release-group-count":10,"release-groups":[
+        {"id":"0a1b2c3d-1111-4111-8111-111111111111","title":"Kid A",
+            "primary-type":"Album","first-release-date":"2000-10-02"},
+        {"id":"not-a-uuid","title":"Broken",
+            "primary-type":"Album","secondary-types":[],"first-release-date":"2001"},
+        {"id":"c3333333-3333-4333-8333-333333333333","title":"Untyped",
+            "primary-type":null,"secondary-types":[],"first-release-date":"2002"},
+        {"id":"9f8e7d6c-2222-4222-8222-222222222222","title":"Amnesiac",
+            "primary-type":"Album","secondary-types":[],"first-release-date":""},
+        {"id":"1c2d3e4f-3333-4333-8333-333333333333","title":"Hail to the Thief",
+            "primary-type":"Album","secondary-types":[],"first-release-date":"200"},
+        {"id":"e5f6a7b8-4444-4444-8444-444444444444","title":"In Rainbows",
+            "primary-type":"Album","secondary-types":[],"first-release-date":"20x7-10-10"},
+        {"id":"3d4e5f6a-5555-4555-8555-555555555555","title":"The Bends",
+            "primary-type":"Album","secondary-types":[]}]}"#;
 
     type Route = (u16, &'static str);
 
@@ -274,6 +378,36 @@ mod tests {
 
     fn id(text: &str) -> MusicBrainzId {
         MusicBrainzId::parse(text).expect("id")
+    }
+
+    fn radiohead() -> ArtistSummary {
+        ArtistSummary {
+            id: id(RADIOHEAD),
+            name: "Radiohead".to_owned(),
+            kind: Some("Group".to_owned()),
+            country: CountryCode::parse("GB"),
+            disambiguation: Some("UK rock band".to_owned()),
+        }
+    }
+
+    fn expected_album(album_id: &str, title: &str, year: Option<u16>) -> Album {
+        Album {
+            id: id(album_id),
+            title: title.to_owned(),
+            year,
+        }
+    }
+
+    fn release_groups_query(offset: &str) -> Vec<(String, String)> {
+        [
+            ("artist", RADIOHEAD),
+            ("type", "album"),
+            ("limit", "100"),
+            ("offset", offset),
+            ("fmt", "json"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .to_vec()
     }
 
     #[tokio::test]
@@ -451,13 +585,156 @@ mod tests {
 
     #[tokio::test]
     async fn every_request_waits_its_turn() {
-        let stub = stub(vec![(200, VALID_BODY), (200, VALID_BODY)]).await;
+        let stub = stub(vec![
+            (200, VALID_BODY),
+            (200, ARTIST_BODY),
+            (200, NO_ALBUMS),
+        ])
+        .await;
         let client = MusicBrainz::with_limits(&stub.base_url, TIMEOUT, Duration::from_millis(200))
             .expect("client");
         let start = Instant::now();
-        within(client.search_artists("x")).await.expect("first");
-        within(client.search_artists("x")).await.expect("second");
-        assert!(start.elapsed() >= Duration::from_millis(200));
-        assert_eq!(stub.finish().await.len(), 2);
+        within(client.search_artists("x")).await.expect("search");
+        within(client.artist(&id(RADIOHEAD))).await.expect("artist");
+        assert!(start.elapsed() >= Duration::from_millis(400));
+        assert_eq!(stub.finish().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn artist_albums_span_pages_without_other_types_or_secondary_types() {
+        let stub = stub(vec![(200, ARTIST_BODY), (200, PAGE_ONE), (200, PAGE_TWO)]).await;
+        let artist = within(stub.client().artist(&id(RADIOHEAD)))
+            .await
+            .expect("artist");
+        assert_eq!(
+            artist,
+            Some(Artist {
+                summary: radiohead(),
+                albums: vec![
+                    expected_album(PABLO_HONEY, "Pablo Honey", Some(1993)),
+                    expected_album(KID_A, "Kid A", Some(2000)),
+                    expected_album(AMNESIAC, "Amnesiac", None),
+                    expected_album(HAIL, "Hail to the Thief", None),
+                    expected_album(IN_RAINBOWS, "In Rainbows", None),
+                    expected_album(THE_BENDS, "The Bends", None),
+                ],
+            })
+        );
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 3);
+        let lookup = &requests[0].target;
+        assert_eq!(
+            lookup.split('?').next(),
+            Some(format!("/ws/2/artist/{RADIOHEAD}").as_str())
+        );
+        assert_eq!(query_pairs(lookup), [("fmt".to_owned(), "json".to_owned())]);
+        for (request, offset) in [(&requests[1], "0"), (&requests[2], "3")] {
+            assert_eq!(
+                request.target.split('?').next(),
+                Some("/ws/2/release-group")
+            );
+            assert_eq!(query_pairs(&request.target), release_groups_query(offset));
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_artist_is_none() {
+        let stub = stub(vec![(404, r#"{"error":"Not Found"}"#)]).await;
+        let artist = within(stub.client().artist(&id(RADIOHEAD)))
+            .await
+            .expect("artist");
+        assert_eq!(artist, None);
+        assert_eq!(stub.finish().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_page_ends_the_album_listing() {
+        let stub = stub(vec![
+            (200, ARTIST_BODY),
+            (
+                200,
+                r#"{"release-group-count":5,"release-groups":[
+                    {"id":"b84ee12a-09ef-421b-82de-0441a926375b","title":"Pablo Honey",
+                        "primary-type":"Album","secondary-types":[],"first-release-date":"1993-02-22"}]}"#,
+            ),
+            (200, r#"{"release-group-count":5,"release-groups":[]}"#),
+        ])
+        .await;
+        let artist = within(stub.client().artist(&id(RADIOHEAD)))
+            .await
+            .expect("artist")
+            .expect("found");
+        assert_eq!(
+            artist.albums,
+            [expected_album(PABLO_HONEY, "Pablo Honey", Some(1993))]
+        );
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(query_pairs(&requests[2].target), release_groups_query("1"));
+    }
+
+    #[tokio::test]
+    async fn merged_artist_keeps_the_current_id_and_pages_by_the_requested_one() {
+        const OLD: &str = "11111111-2222-4333-8444-555555555555";
+        let stub = stub(vec![(200, ARTIST_BODY), (200, NO_ALBUMS)]).await;
+        let artist = within(stub.client().artist(&id(OLD)))
+            .await
+            .expect("artist");
+        assert_eq!(
+            artist,
+            Some(Artist {
+                summary: radiohead(),
+                albums: vec![],
+            })
+        );
+        let requests = stub.finish().await;
+        assert_eq!(
+            requests[0].target.split('?').next(),
+            Some(format!("/ws/2/artist/{OLD}").as_str())
+        );
+        assert!(query_pairs(&requests[1].target).contains(&("artist".to_owned(), OLD.to_owned())));
+    }
+
+    #[tokio::test]
+    async fn artist_failures_are_metadata_errors() {
+        let rows: [(&str, Vec<Route>); 10] = [
+            ("lookup 500", vec![(500, ARTIST_BODY)]),
+            ("lookup not JSON", vec![(200, "not json")]),
+            (
+                "lookup with a bad id",
+                vec![(200, r#"{"id":"not-a-uuid","name":"X"}"#)],
+            ),
+            ("page unreachable", vec![(200, ARTIST_BODY)]),
+            ("page 500", vec![(200, ARTIST_BODY), (500, P_ONE)]),
+            ("page 404", vec![(200, ARTIST_BODY), (404, P_ONE)]),
+            ("page not JSON", vec![(200, ARTIST_BODY), (200, "not json")]),
+            (
+                "page without release-groups",
+                vec![(200, ARTIST_BODY), (200, r#"{"release-group-count":0}"#)],
+            ),
+            (
+                "page without release-group-count",
+                vec![(200, ARTIST_BODY), (200, r#"{"release-groups":[]}"#)],
+            ),
+            (
+                "second page not JSON",
+                vec![(200, ARTIST_BODY), (200, P_ONE_OF_TWO), (200, "not json")],
+            ),
+        ];
+        for (name, routes) in rows {
+            let stub = stub(routes).await;
+            let result = within(stub.client().artist(&id(RADIOHEAD))).await;
+            assert!(matches!(result, Err(CoreError::Metadata)), "{name}");
+            stub.finish().await;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        drop(listener);
+        let client = MusicBrainz::with_limits(&base_url, TIMEOUT, Duration::ZERO).expect("client");
+        assert!(matches!(
+            within(client.artist(&id(RADIOHEAD))).await,
+            Err(CoreError::Metadata)
+        ));
     }
 }
