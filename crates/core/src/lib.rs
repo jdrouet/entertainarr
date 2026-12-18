@@ -32,9 +32,9 @@ pub use movies::{
 };
 pub use music::{Album, Artist, ArtistStore, ArtistSummary, Artists, MusicBrainzId, MusicMetadata};
 pub use releases::{
-    AddError, AlbumName, AlbumRules, AudioFormat, DownloadLink, EpisodeQuery, Indexer, InfoHash,
-    MovieName, MovieQuery, Release, ReleaseRules, Resolution, ShowName, Torrent, TorrentClient,
-    TorrentSource,
+    AddError, AlbumName, AlbumQuery, AlbumRules, AudioFormat, DownloadLink, EpisodeQuery, Indexer,
+    InfoHash, MovieName, MovieQuery, Release, ReleaseRules, Resolution, ShowName, Torrent,
+    TorrentClient, TorrentSource,
 };
 pub use schedule::{Job, Schedule, ScheduleStore};
 pub use shows::{

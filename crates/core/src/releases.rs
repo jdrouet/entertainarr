@@ -5,6 +5,7 @@ use std::fmt;
 use crate::Error;
 use crate::imports::DownloadedFile;
 use crate::movies::Movie;
+use crate::music::MusicBrainzId;
 use crate::shows::{EpisodeNumber, SeasonNumber, ShowSummary, TmdbId};
 
 /// A video resolution such as 1080p, stored as its height.
@@ -308,6 +309,14 @@ pub struct MovieQuery<'a> {
     pub year: u16,
 }
 
+/// The Album to look for; the indexer adapter builds its own query string from it.
+#[derive(Debug, Clone, Copy)]
+pub struct AlbumQuery<'a> {
+    pub album: &'a MusicBrainzId,
+    pub artist: &'a str,
+    pub title: &'a str,
+}
+
 /// Which Release to download: sizes up to `max_size` bytes, preferred resolution, then fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseRules {
@@ -427,6 +436,12 @@ pub trait Indexer: Send + Sync + 'static {
     fn search_movie(
         &self,
         query: &MovieQuery<'_>,
+    ) -> impl Future<Output = Result<Vec<Release>, Error>> + Send;
+    /// # Errors
+    /// Returns [`Error::Indexer`] if the indexer cannot be searched.
+    fn search_album(
+        &self,
+        query: &AlbumQuery<'_>,
     ) -> impl Future<Output = Result<Vec<Release>, Error>> + Send;
     /// # Errors
     /// Returns [`Error::Indexer`] if the torrent cannot be fetched or its hash read.
