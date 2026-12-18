@@ -10,8 +10,8 @@ use std::fmt;
 use std::time::Duration;
 
 use entertainarr_core::{
-    DownloadLink, EpisodeQuery, Error as CoreError, Indexer, InfoHash, MovieQuery, Release,
-    Torrent, TorrentSource,
+    AlbumQuery, DownloadLink, EpisodeQuery, Error as CoreError, Indexer, InfoHash, MovieQuery,
+    Release, Torrent, TorrentSource,
 };
 use reqwest::Url;
 use reqwest::header::{HeaderValue, LOCATION};
@@ -20,6 +20,7 @@ use serde::Deserialize;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const TV_CATEGORY: &str = "5000";
 const MOVIE_CATEGORY: &str = "2000";
+const AUDIO_CATEGORY: &str = "3000";
 const MAX_REDIRECTS: usize = 5;
 const MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -206,6 +207,11 @@ impl Indexer for Prowlarr {
         Ok(found)
     }
 
+    async fn search_album(&self, query: &AlbumQuery<'_>) -> Result<Vec<Release>, CoreError> {
+        let text = format!("{} {}", query.artist, query.title);
+        self.query(&text, "search", AUDIO_CATEGORY).await
+    }
+
     async fn torrent(&self, link: &DownloadLink) -> Result<Torrent, CoreError> {
         if link.as_str().starts_with("magnet:") {
             magnet_torrent(link)
@@ -250,7 +256,7 @@ mod tests {
     use std::future::Future;
     use std::sync::{Arc, Mutex};
 
-    use entertainarr_core::{EpisodeNumber, SeasonNumber, TmdbId};
+    use entertainarr_core::{EpisodeNumber, MusicBrainzId, SeasonNumber, TmdbId};
     use reqwest::Url;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -514,6 +520,50 @@ mod tests {
         let result = search_movie(&stub.prowlarr()).await;
         assert!(matches!(result, Err(CoreError::Indexer)));
         stub.finish().await;
+    }
+
+    async fn search_album(prowlarr: &Prowlarr) -> Result<Vec<Release>, CoreError> {
+        let id = MusicBrainzId::parse("00000000-0000-4000-8000-000000000001").expect("id");
+        let query = AlbumQuery {
+            album: &id,
+            artist: "Stub Artist",
+            title: "Stub Album",
+        };
+        within(prowlarr.search_album(&query)).await
+    }
+
+    #[tokio::test]
+    async fn album_search_asks_once_by_artist_and_title_in_the_audio_category() {
+        let two = r#"[
+            {"title":"first","size":1,"seeders":3,"protocol":"torrent","downloadUrl":"http://p/a"},
+            {"title":"second","size":2,"seeders":4,"protocol":"torrent","downloadUrl":"http://p/b"}
+        ]"#;
+        let stub = stub(vec![(200, two)]).await;
+        let found = search_album(&stub.prowlarr()).await.expect("search");
+        assert_eq!(titles(&found), ["first", "second"]);
+        let heads = stub.finish().await;
+        assert_eq!(heads.len(), 1);
+        let url = url(&heads[0]);
+        assert_eq!(url.path(), "/api/v1/search");
+        assert_eq!(param(&url, "query"), "Stub Artist Stub Album");
+        assert_eq!(param(&url, "type"), "search");
+        assert_eq!(param(&url, "categories"), "3000");
+        assert!(has_key(&heads[0]), "{}", heads[0]);
+    }
+
+    #[tokio::test]
+    async fn failed_album_search_is_indexer_error() {
+        for (status, body) in [(500, "[]"), (200, "not json")] {
+            let stub = stub(vec![(status, body)]).await;
+            let result = search_album(&stub.prowlarr()).await;
+            assert!(matches!(result, Err(CoreError::Indexer)), "{status} {body}");
+            stub.finish().await;
+        }
+        let prowlarr = Prowlarr::new(&closed_url().await, KEY).expect("client");
+        assert!(matches!(
+            search_album(&prowlarr).await,
+            Err(CoreError::Indexer)
+        ));
     }
 
     #[tokio::test]

@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
-    AddError, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer,
-    InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery, Principal, Release, ScheduleStore,
-    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, TmdbId, Torrent, TorrentClient,
-    TorrentSource, User, UserId, Username, WatchedStore,
+    AddError, AlbumQuery, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery,
+    Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery, MusicBrainzId,
+    Principal, Release, ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary,
+    TmdbId, Torrent, TorrentClient, TorrentSource, User, UserId, Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -23,6 +23,7 @@ type Searches = Arc<Mutex<BTreeMap<(u32, SeasonNumber, EpisodeNumber), LastSearc
 type Results = Arc<Mutex<BTreeMap<(u16, u16), Vec<Release>>>>;
 type Files = Arc<Mutex<Vec<(InfoHash, Vec<DownloadedFile>)>>>;
 type MovieQueries = Arc<Mutex<Vec<(TmdbId, String, u16)>>>;
+type AlbumQueries = Arc<Mutex<Vec<(MusicBrainzId, String, String)>>>;
 type Queries = Arc<Mutex<Vec<(TmdbId, String, SeasonNumber, EpisodeNumber)>>>;
 /// Names the store writes and client calls in the order they happen.
 pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
@@ -267,6 +268,8 @@ pub(crate) struct FakeIndexer {
     pub(crate) queries: Queries,
     pub(crate) movie_results: Arc<Mutex<Vec<Release>>>,
     pub(crate) movie_queries: MovieQueries,
+    pub(crate) album_results: Arc<Mutex<Vec<Release>>>,
+    pub(crate) album_queries: AlbumQueries,
     pub(crate) fetched: Arc<Mutex<Vec<String>>>,
     pub(crate) fail_search: bool,
     pub(crate) fail_torrent: bool,
@@ -299,6 +302,17 @@ impl Indexer for FakeIndexer {
             return Err(Error::Indexer);
         }
         Ok(self.movie_results.lock().expect("lock").clone())
+    }
+    async fn search_album(&self, query: &AlbumQuery<'_>) -> Result<Vec<Release>, Error> {
+        self.album_queries.lock().expect("lock").push((
+            query.album.clone(),
+            query.artist.to_owned(),
+            query.title.to_owned(),
+        ));
+        if self.fail_search {
+            return Err(Error::Indexer);
+        }
+        Ok(self.album_results.lock().expect("lock").clone())
     }
     async fn torrent(&self, link: &DownloadLink) -> Result<Torrent, Error> {
         self.fetched

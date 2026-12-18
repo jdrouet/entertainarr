@@ -7,10 +7,11 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    AirDate, Album, Artist, ArtistStore, ArtistSummary, CountryCode, Episode, EpisodeNumber,
-    Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore, MovieSummary, MusicBrainzId,
-    PasswordHash, PersonStore, ScheduleStore, SearchOutcome, SeasonNumber, Session, SessionStore,
-    Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username, WatchedStore,
+    AirDate, Album, AlbumStore, Artist, ArtistStore, ArtistSummary, CountryCode, Episode,
+    EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore, MovieSummary,
+    MusicBrainzId, PasswordHash, PersonStore, ScheduleStore, SearchOutcome, SeasonNumber, Session,
+    SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username,
+    WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -934,6 +935,34 @@ impl ArtistStore for Sqlite {
             })
             .collect::<Result<_, CoreError>>()
             .map(Some)
+    }
+}
+
+impl AlbumStore for Sqlite {
+    async fn wanted_albums(&self) -> Result<Vec<(Album, String)>, CoreError> {
+        let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
+            "SELECT al.mbid, al.title, al.year, ar.name FROM albums al \
+             JOIN artists ar ON ar.mbid = (SELECT a.mbid FROM artist_albums aa \
+                 JOIN artists a ON a.mbid = aa.artist_id \
+                 WHERE aa.album_id = al.mbid ORDER BY a.name, a.mbid LIMIT 1) \
+             WHERE al.in_library = 0 \
+             ORDER BY ar.name, ar.mbid, al.year IS NULL, al.year, al.title, al.mbid",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        rows.into_iter()
+            .map(|(id, title, year, artist)| {
+                Ok((
+                    Album {
+                        id: music_id(&id)?,
+                        title,
+                        year: year.map(narrow).transpose()?,
+                    },
+                    artist,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -4168,6 +4197,117 @@ mod tests {
 
         assert_eq!(store.albums(&mbid(1)).await.expect("unstored"), None);
         assert_eq!(store.albums(&mbid(3)).await.expect("empty"), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_shared_wanted_album_is_listed_once_under_its_first_artist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let ten = album(10, "Ten", Some(2000));
+        let thirty_one = album(31, "ThirtyOne", Some(2000));
+        for stored in [
+            artist(2, "Alpha", vec![ten.clone()]),
+            artist(1, "Beta", vec![ten.clone()]),
+            artist(
+                4,
+                "Same",
+                vec![album(30, "Thirty", Some(1990)), thirty_one.clone()],
+            ),
+            artist(
+                3,
+                "Same",
+                vec![thirty_one.clone(), album(32, "ThirtyTwo", Some(2010))],
+            ),
+        ] {
+            assert!(store.insert_artist(&stored).await.expect("insert"));
+        }
+
+        let listed = store.wanted_albums().await.expect("wanted");
+
+        assert_eq!(
+            listed,
+            [
+                (ten, "Alpha".to_owned()),
+                (thirty_one, "Same".to_owned()),
+                (album(32, "ThirtyTwo", Some(2010)), "Same".to_owned()),
+                (album(30, "Thirty", Some(1990)), "Same".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wanted_albums_are_ordered_by_artist_then_year_then_title() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        let zed = artist(1, "Zed", vec![album(20, "Early", Some(1980))]);
+        let abe = artist(
+            2,
+            "Abe",
+            vec![
+                album(15, "A", Some(2001)),
+                album(12, "Z", None),
+                album(11, "A", Some(2001)),
+                album(13, "C", Some(1999)),
+                album(14, "B", Some(2001)),
+                album(16, "In", Some(1995)),
+                album(17, "Undated", None),
+            ],
+        );
+        assert!(store.insert_artist(&zed).await.expect("zed"));
+        assert!(store.insert_artist(&abe).await.expect("abe"));
+        raw_exec(
+            &path,
+            &format!(
+                "UPDATE albums SET in_library = 1 WHERE mbid = '{}'; \
+                 INSERT INTO albums (mbid, title, year) VALUES ('{}', 'Loose', 1970)",
+                sid(16),
+                sid(18)
+            ),
+        )
+        .await;
+
+        let listed = store.wanted_albums().await.expect("wanted");
+
+        let by_abe = [
+            album(13, "C", Some(1999)),
+            album(11, "A", Some(2001)),
+            album(15, "A", Some(2001)),
+            album(14, "B", Some(2001)),
+            album(17, "Undated", None),
+            album(12, "Z", None),
+        ]
+        .map(|a| (a, "Abe".to_owned()));
+        let mut expected = by_abe.to_vec();
+        expected.push((album(20, "Early", Some(1980)), "Zed".to_owned()));
+        assert_eq!(listed, expected);
+    }
+
+    #[tokio::test]
+    async fn reading_an_unreadable_wanted_album_is_a_store_error() {
+        let bad_album = format!(
+            "INSERT INTO albums (mbid, title) VALUES ('not-an-id', 'X'); \
+             INSERT INTO artist_albums VALUES ('{}', 'not-an-id')",
+            sid(1)
+        );
+        for (case, sql) in [
+            ("album id", bad_album.as_str()),
+            ("year", "UPDATE albums SET year = 70000"),
+            (
+                "albums table",
+                "DROP TABLE artist_albums; DROP TABLE albums",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = open_in(&dir).await;
+            let stored = artist(1, "One", vec![album(10, "Ten", Some(1993))]);
+            assert!(store.insert_artist(&stored).await.expect("insert"));
+            raw_exec(&dir.path().join("db.sqlite"), sql).await;
+
+            let read = store.wanted_albums().await;
+
+            assert!(matches!(read, Err(CoreError::Store)), "{case}");
+        }
     }
 
     #[tokio::test]

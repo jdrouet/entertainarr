@@ -989,8 +989,8 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
-        AddError, Admin, Album, Artist, CountryCode, DownloadLink, DownloadedFile, Episode,
-        EpisodeQuery, InfoHash, LastSearch, Movie, MovieDownloads, MovieQuery, MovieStore,
+        AddError, Admin, Album, AlbumQuery, Artist, CountryCode, DownloadLink, DownloadedFile,
+        Episode, EpisodeQuery, InfoHash, LastSearch, Movie, MovieDownloads, MovieQuery, MovieStore,
         MovieSummary, PasswordHash, Person, PersonSummary, Release, ReleaseRules, SearchOutcome,
         SeasonNumber, Session, Show, Torrent, User, UserId, Username, hash_password,
     };
@@ -1572,6 +1572,9 @@ mod tests {
         }
         async fn search_movie(&self, _: &MovieQuery<'_>) -> Result<Vec<Release>, Error> {
             self.movie_searches.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+        async fn search_album(&self, _: &AlbumQuery<'_>) -> Result<Vec<Release>, Error> {
             std::future::pending().await
         }
         async fn torrent(&self, _: &DownloadLink) -> Result<Torrent, Error> {

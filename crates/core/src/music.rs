@@ -121,6 +121,17 @@ pub trait ArtistStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Vec<(Album, bool)>>, Error>> + Send;
 }
 
+/// Port to the download state of Albums.
+pub trait AlbumStore: Send + Sync + 'static {
+    /// The Albums not in the Library that a stored Artist covers, each with its first
+    /// covering Artist's name, by name then id. Ordered by that Artist's name and id, then
+    /// year with unknown years last, then title, then id.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable row.
+    fn wanted_albums(&self) -> impl Future<Output = Result<Vec<(Album, String)>, Error>> + Send;
+}
+
 /// Search for Artists, subscribe to them and list their Albums.
 #[derive(Debug)]
 pub struct Artists<M, S> {
