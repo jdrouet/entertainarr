@@ -1,4 +1,4 @@
-//! Watched marks: which Episodes a User has seen, and the one to watch next.
+//! Watched marks: which Episodes and Movies a User has seen, and the one to watch next.
 
 use std::sync::Arc;
 
@@ -41,6 +41,32 @@ pub trait WatchedStore: Send + Sync + 'static {
         user: UserId,
         show: TmdbId,
         episodes: &[Key],
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// The User's Movie marks, in no set order. Marks on Movies no longer stored may appear.
+    ///
+    /// # Errors
+    /// Returns [`Error::Store`] if the store cannot be read or holds an unreadable row.
+    fn watched_movies(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Vec<TmdbId>, Error>> + Send;
+    /// Marks the Movie for the User; an existing mark stays as it was.
+    ///
+    /// # Errors
+    /// Returns [`Error::Store`] if the store cannot be written.
+    fn mark_movie_watched(
+        &self,
+        user: UserId,
+        movie: TmdbId,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Removes the User's mark on this Movie only; a missing mark is ignored.
+    ///
+    /// # Errors
+    /// Returns [`Error::Store`] if the store cannot be written.
+    fn unmark_movie_watched(
+        &self,
+        user: UserId,
+        movie: TmdbId,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 

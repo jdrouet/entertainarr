@@ -1068,6 +1068,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeWatched {
         marks: Marks,
+        movie_marks: Arc<Mutex<BTreeSet<(i64, u32)>>>,
     }
 
     #[expect(
@@ -1109,6 +1110,28 @@ mod tests {
             for (season, number) in episodes {
                 marks.remove(&(user.get(), show.get(), *season, *number));
             }
+            Ok(())
+        }
+        async fn watched_movies(&self, user: UserId) -> Result<Vec<TmdbId>, Error> {
+            let marks = self.movie_marks.lock().expect("lock");
+            Ok(marks
+                .iter()
+                .filter(|(u, _)| *u == user.get())
+                .filter_map(|(_, movie)| TmdbId::new(*movie))
+                .collect())
+        }
+        async fn mark_movie_watched(&self, user: UserId, movie: TmdbId) -> Result<(), Error> {
+            self.movie_marks
+                .lock()
+                .expect("lock")
+                .insert((user.get(), movie.get()));
+            Ok(())
+        }
+        async fn unmark_movie_watched(&self, user: UserId, movie: TmdbId) -> Result<(), Error> {
+            self.movie_marks
+                .lock()
+                .expect("lock")
+                .remove(&(user.get(), movie.get()));
             Ok(())
         }
     }
