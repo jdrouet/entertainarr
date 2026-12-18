@@ -2,8 +2,8 @@
 
 use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::{
-    AlbumName, AlbumQuery, AlbumRules, CountryCode, Error, Indexer, InfoHash, LastSearch,
-    TorrentClient,
+    AirDate, AlbumName, AlbumQuery, AlbumRules, CountryCode, Error, Indexer, InfoHash, LastSearch,
+    Pause, SearchOutcome, TorrentClient,
 };
 
 const ID_LEN: usize = 36;
@@ -232,14 +232,26 @@ impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
         }
     }
 
-    /// Searches each Wanted Album and sends its best Release. An indexer failure is recorded as
-    /// `Failed` for that Album.
+    /// Searches each Wanted Album with a known year not after this year and no sent Release
+    /// (`NotFound` and `Failed` retried), awaiting `pause` after each search. An indexer
+    /// failure is recorded as `Failed` for that Album.
     ///
     /// # Errors
-    /// A store error.
-    pub async fn search_wanted(&self) -> Result<(), Error> {
+    /// A store error, or `Clock` if the clock is out of range.
+    pub async fn search_wanted<P: Pause>(&self, pause: &P) -> Result<(), Error> {
+        let this_year = AirDate::from_unix_secs((self.now)())
+            .ok_or(Error::Clock)?
+            .year();
+        let searches = self.store.album_searches().await?;
         for (album, artist) in self.store.wanted_albums().await? {
+            let sent = searches.iter().any(|(id, last)| {
+                *id == album.id && matches!(last.outcome, SearchOutcome::Sent(_))
+            });
+            if sent || album.year.is_none_or(|year| year > this_year) {
+                continue;
+            }
             self.send(&album, &artist).await?;
+            pause.pause().await;
         }
         Ok(())
     }
@@ -360,8 +372,9 @@ mod tests {
 
     use super::*;
     use crate::block_on;
+    use crate::downloads::NoPause;
     use crate::fakes::{FakeAlbumStore, FakeClient, FakeIndexer, hash};
-    use crate::{AddError, AudioFormat, DownloadLink, Release, SearchOutcome};
+    use crate::{AddError, AudioFormat, DownloadLink, Release};
 
     fn mbid(n: u32) -> MusicBrainzId {
         MusicBrainzId::parse(&format!("00000000-0000-4000-8000-{n:012}")).expect("id")
@@ -920,6 +933,10 @@ mod tests {
         NOW
     }
 
+    fn broken_clock() -> i64 {
+        i64::MAX
+    }
+
     struct AlbumRig {
         store: FakeAlbumStore,
         indexer: FakeIndexer,
@@ -932,19 +949,15 @@ mod tests {
         store: FakeAlbumStore,
         indexer: FakeIndexer,
         rules: AlbumRules,
+        now: fn() -> i64,
     ) -> AlbumRig {
         *store.albums.lock().expect("lock") = albums
             .into_iter()
             .map(|(album, artist)| (album, artist.to_owned()))
             .collect();
         let client = FakeClient::default();
-        let downloads = AlbumDownloads::new(
-            store.clone(),
-            indexer.clone(),
-            client.clone(),
-            rules,
-            june_2024,
-        );
+        let downloads =
+            AlbumDownloads::new(store.clone(), indexer.clone(), client.clone(), rules, now);
         AlbumRig {
             store,
             indexer,
@@ -956,11 +969,11 @@ mod tests {
     fn rig(albums: Vec<(Album, &str)>) -> AlbumRig {
         let store = FakeAlbumStore::default();
         let rules = AlbumRules::default();
-        album_rig(albums, store, FakeIndexer::default(), rules)
+        album_rig(albums, store, FakeIndexer::default(), rules, june_2024)
     }
 
     fn pass(rig: &AlbumRig) -> Result<(), Error> {
-        block_on(rig.downloads.search_wanted())
+        block_on(rig.downloads.search_wanted(&NoPause))
     }
 
     fn offer(title: &str, link: u32, seeders: u32) -> Release {
@@ -1003,6 +1016,19 @@ mod tests {
         queries.iter().map(|q| q.0.clone()).collect()
     }
 
+    struct CountingPause {
+        indexer: FakeIndexer,
+        seen: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Pause for CountingPause {
+        fn pause(&self) -> impl Future<Output = ()> + Send {
+            let count = self.indexer.album_queries.lock().expect("lock").len();
+            self.seen.lock().expect("lock").push(count);
+            std::future::ready(())
+        }
+    }
+
     #[test]
     fn wanted_album_pass_sends_the_best_release() {
         let mp3_first = AlbumRules {
@@ -1012,7 +1038,7 @@ mod tests {
         for (rules, expected) in [(AlbumRules::default(), hash(3)), (mp3_first, hash(1))] {
             let albums = vec![(album(10, "OK Computer", Some(1997)), "Radiohead")];
             let store = FakeAlbumStore::default();
-            let rig = album_rig(albums, store, FakeIndexer::default(), rules);
+            let rig = album_rig(albums, store, FakeIndexer::default(), rules, june_2024);
             offers(
                 &rig,
                 vec![
@@ -1080,13 +1106,7 @@ mod tests {
             ..FakeIndexer::default()
         };
         let store = FakeAlbumStore::default();
-        let rig = album_rig(albums, store, indexer, AlbumRules::default());
-        rig.store
-            .albums
-            .lock()
-            .expect("lock")
-            .push((album(12, "Album 12", Some(2001)), "Radiohead".to_owned()));
-        rig.store.library.lock().expect("lock").push(mbid(12));
+        let rig = album_rig(albums, store, indexer, AlbumRules::default(), june_2024);
         pass(&rig).expect("pass");
         assert_eq!(queried(&rig), [mbid(10), mbid(11)]);
         assert_eq!(last(&rig, 10), Some(at_now(SearchOutcome::Failed)));
@@ -1105,33 +1125,91 @@ mod tests {
     }
 
     #[test]
-    fn album_pass_stops_at_a_store_failure() {
+    fn pass_searches_only_wanted_unsent_albums_of_a_known_past_year() {
+        let albums = vec![
+            (album(10, "Album 10", Some(2024)), "Radiohead"),
+            (album(11, "Album 11", Some(1997)), "Radiohead"),
+            (album(12, "Album 12", None), "Radiohead"),
+            (album(13, "Album 13", Some(2025)), "Radiohead"),
+            (album(14, "Album 14", Some(1997)), "Radiohead"),
+            (album(15, "Album 15", Some(1997)), "Radiohead"),
+            (album(16, "Album 16", Some(1997)), "Radiohead"),
+            (album(17, "Album 17", Some(1997)), "Radiohead"),
+        ];
+        let rig = rig(albums);
+        rig.store.library.lock().expect("lock").push(mbid(14));
+        let sent = LastSearch {
+            at: 5,
+            outcome: SearchOutcome::Sent(hash(9)),
+            import_error: None,
+        };
+        let retried = |outcome| LastSearch {
+            at: 1,
+            outcome,
+            import_error: None,
+        };
+        *rig.store.searches.lock().expect("lock") = vec![
+            (mbid(16), retried(SearchOutcome::NotFound)),
+            (mbid(11), sent.clone()),
+            (mbid(17), retried(SearchOutcome::Failed)),
+        ];
+        let pause = CountingPause {
+            indexer: rig.indexer.clone(),
+            seen: Arc::default(),
+        };
+        block_on(rig.downloads.search_wanted(&pause)).expect("pass");
+        assert_eq!(queried(&rig), [mbid(10), mbid(15), mbid(16), mbid(17)]);
+        assert_eq!(*pause.seen.lock().expect("lock"), [1, 2, 3, 4]);
+        assert_eq!(last(&rig, 11), Some(sent));
+    }
+
+    #[test]
+    fn album_pass_stops_at_a_store_or_clock_failure() {
+        let broken = |store| (store, june_2024 as fn() -> i64);
         let cases = [
             (
                 "wanted",
-                FakeAlbumStore {
+                broken(FakeAlbumStore {
                     fail_wanted: true,
                     ..FakeAlbumStore::default()
-                },
+                }),
+                (|e| matches!(e, Error::Store)) as fn(&Error) -> bool,
+                vec![],
+            ),
+            (
+                "searches",
+                broken(FakeAlbumStore {
+                    fail_searches: true,
+                    ..FakeAlbumStore::default()
+                }),
+                |e| matches!(e, Error::Store),
                 vec![],
             ),
             (
                 "writes",
-                FakeAlbumStore {
+                broken(FakeAlbumStore {
                     fail_writes: true,
                     ..FakeAlbumStore::default()
-                },
+                }),
+                |e| matches!(e, Error::Store),
                 vec![mbid(10)],
             ),
+            (
+                "clock",
+                (FakeAlbumStore::default(), broken_clock as fn() -> i64),
+                |e| matches!(e, Error::Clock),
+                vec![],
+            ),
         ];
-        for (case, store, queries) in cases {
+        for (case, (store, now), is_expected, queries) in cases {
             let albums = vec![
                 (album(10, "OK Computer", Some(1997)), "Radiohead"),
                 (album(11, "Kid A", Some(2000)), "Radiohead"),
             ];
-            let rig = album_rig(albums, store, FakeIndexer::default(), AlbumRules::default());
+            let rules = AlbumRules::default();
+            let rig = album_rig(albums, store, FakeIndexer::default(), rules, now);
             let failure = pass(&rig).expect_err(case);
-            assert_eq!(format!("{failure:?}"), "Store", "{case}");
+            assert!(is_expected(&failure), "{case}: {failure:?}");
             assert_eq!(queried(&rig), queries, "{case}");
         }
     }
