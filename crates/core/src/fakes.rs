@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
-    AddError, AlbumQuery, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery,
-    Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery, MusicBrainzId,
-    Principal, Release, ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary,
-    TmdbId, Torrent, TorrentClient, TorrentSource, User, UserId, Username, WatchedStore,
+    AddError, Album, AlbumQuery, AlbumStore, DownloadLink, DownloadedFile, Episode, EpisodeNumber,
+    EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery,
+    MusicBrainzId, Principal, Release, ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore,
+    ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource, User, UserId, Username,
+    WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -255,6 +256,120 @@ impl ShowStore for FakeStore {
             && last.outcome == SearchOutcome::Sent(hash.clone())
         {
             last.import_error = Some(error.to_owned());
+        }
+        Ok(())
+    }
+}
+
+type AlbumRows = Arc<Mutex<Vec<(Album, String)>>>;
+type AlbumSearches = Arc<Mutex<Vec<(MusicBrainzId, LastSearch)>>>;
+
+fn is_sent(searches: &[(MusicBrainzId, LastSearch)], id: &MusicBrainzId) -> bool {
+    searches
+        .iter()
+        .any(|(s, last)| s == id && matches!(last.outcome, SearchOutcome::Sent(_)))
+}
+
+fn put_search(
+    searches: &mut Vec<(MusicBrainzId, LastSearch)>,
+    id: &MusicBrainzId,
+    search: LastSearch,
+) {
+    match searches.iter_mut().find(|(s, _)| s == id) {
+        Some((_, last)) => *last = search,
+        None => searches.push((id.clone(), search)),
+    }
+}
+
+/// Copies the return-value rules of the store adapter. `albums` holds every known Album with its
+/// Artist's name, in the order a test inserts them.
+#[derive(Clone, Default)]
+pub(crate) struct FakeAlbumStore {
+    pub(crate) albums: AlbumRows,
+    pub(crate) library: Arc<Mutex<Vec<MusicBrainzId>>>,
+    pub(crate) searches: AlbumSearches,
+    pub(crate) fail_wanted: bool,
+    pub(crate) fail_writes: bool,
+}
+
+impl FakeAlbumStore {
+    fn knows(&self, id: &MusicBrainzId) -> bool {
+        let albums = self.albums.lock().expect("lock");
+        albums.iter().any(|(album, _)| album.id == *id)
+    }
+}
+
+impl AlbumStore for FakeAlbumStore {
+    async fn wanted_albums(&self) -> Result<Vec<(Album, String)>, Error> {
+        if self.fail_wanted {
+            return Err(Error::Store);
+        }
+        let library = self.library.lock().expect("lock");
+        let albums = self.albums.lock().expect("lock");
+        Ok(albums
+            .iter()
+            .filter(|(album, _)| !library.contains(&album.id))
+            .cloned()
+            .collect())
+    }
+    async fn album_searches(&self) -> Result<Vec<(MusicBrainzId, LastSearch)>, Error> {
+        Ok(self.searches.lock().expect("lock").clone())
+    }
+    async fn record_album_search(
+        &self,
+        id: &MusicBrainzId,
+        search: &LastSearch,
+    ) -> Result<(), Error> {
+        if self.fail_writes || matches!(search.outcome, SearchOutcome::Sent(_)) {
+            return Err(Error::Store);
+        }
+        let known = self.knows(id);
+        let mut searches = self.searches.lock().expect("lock");
+        if known && !is_sent(&searches, id) {
+            put_search(&mut searches, id, search.clone());
+        }
+        Ok(())
+    }
+    async fn claim_album_download(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> Result<bool, Error> {
+        if self.fail_writes {
+            return Err(Error::Store);
+        }
+        let known = self.knows(id);
+        let mut searches = self.searches.lock().expect("lock");
+        if !known || is_sent(&searches, id) {
+            return Ok(false);
+        }
+        let claim = LastSearch {
+            at,
+            outcome: SearchOutcome::Sent(hash.clone()),
+            import_error: None,
+        };
+        put_search(&mut searches, id, claim);
+        Ok(true)
+    }
+    async fn release_album_download(
+        &self,
+        id: &MusicBrainzId,
+        hash: &InfoHash,
+        at: i64,
+    ) -> Result<(), Error> {
+        let in_library = self.library.lock().expect("lock").contains(id);
+        let mut searches = self.searches.lock().expect("lock");
+        if !in_library
+            && let Some((_, last)) = searches
+                .iter_mut()
+                .find(|(s, last)| s == id && last.outcome == SearchOutcome::Sent(hash.clone()))
+        {
+            *last = LastSearch {
+                at,
+                outcome: SearchOutcome::Failed,
+                import_error: None,
+            };
         }
         Ok(())
     }

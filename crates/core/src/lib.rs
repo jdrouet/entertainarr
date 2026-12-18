@@ -31,7 +31,8 @@ pub use movies::{
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
 };
 pub use music::{
-    Album, AlbumStore, Artist, ArtistStore, ArtistSummary, Artists, MusicBrainzId, MusicMetadata,
+    Album, AlbumDownloads, AlbumStore, Artist, ArtistStore, ArtistSummary, Artists, MusicBrainzId,
+    MusicMetadata,
 };
 pub use releases::{
     AddError, AlbumName, AlbumQuery, AlbumRules, AudioFormat, DownloadLink, EpisodeQuery, Indexer,
