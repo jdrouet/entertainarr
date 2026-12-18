@@ -1,8 +1,10 @@
 <script lang="ts">
   import { tick } from 'svelte'
-  import { SvelteSet } from 'svelte/reactivity'
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { call, isMovie, isMovieRow, movieLabel, note, type Movie, type MovieRow } from './api'
   import { isPerson, isSubscribedPerson, type Person, type SubscribedPerson } from './api'
+
+  const { watching }: { watching: boolean } = $props()
 
   const failed = 'Something went wrong. Try again.'
   const tmdbDown = 'TMDB is not responding. Try again later.'
@@ -18,6 +20,9 @@
   let actionError = $state('')
   let status = $state('')
   let subscribing = $state(false)
+  let watchError = $state('')
+  let moviesHeading: HTMLHeadingElement | undefined
+  const saving = new SvelteMap<number, boolean>()
   const broken = new SvelteSet<number>()
   let searches = 0
   let loads = 0
@@ -170,7 +175,9 @@
       const body: unknown = res.ok ? await res.json() : null
       if (n !== loads) return
       if (Array.isArray(body) && body.every(isMovieRow)) {
-        subs = body
+        subs = body.map((m) =>
+          saving.has(m.tmdb_id) ? { ...m, watched: saving.get(m.tmdb_id) === true } : m,
+        )
         listError = ''
         refreshFailed = false
       } else if (res.status !== 401) fail()
@@ -179,6 +186,51 @@
       fail()
     }
     if (active) timer = setTimeout(() => void load(), 5000)
+  }
+
+  function setWatched(m: MovieRow, watched: boolean) {
+    subs = (subs ?? []).map((x) => (x.tmdb_id === m.tmdb_id ? { ...x, watched } : x))
+  }
+
+  async function toggle(m: MovieRow, event: Event) {
+    if (saving.has(m.tmdb_id)) {
+      event.preventDefault()
+      return
+    }
+    const value = !m.watched
+    const name = movieLabel(m)
+    watchError = ''
+    setWatched(m, value)
+    saving.set(m.tmdb_id, value)
+    try {
+      const res = await call(
+        value ? 'PUT' : 'DELETE',
+        `/api/movie-subscriptions/${String(m.tmdb_id)}/watched`,
+      )
+      if (res.status === 204) {
+        await load()
+        saving.delete(m.tmdb_id)
+        return
+      }
+      if (res.status === 404) {
+        saving.delete(m.tmdb_id)
+        watchError = `${name} is no longer in the Subscriptions.`
+        await load()
+        await tick()
+        moviesHeading?.focus()
+        return
+      }
+      if (res.status === 401) {
+        saving.delete(m.tmdb_id)
+        return
+      }
+    } catch {
+      // Handled like any other failure below.
+    }
+    setWatched(m, !value)
+    watchError = `Could not save Watched for ${name}. Try again.`
+    saving.delete(m.tmdb_id)
+    void load()
   }
 
   async function subscribe(movie: Movie, button: HTMLButtonElement) {
@@ -306,11 +358,14 @@
     {/each}
   </ul>
 {/if}
-<h2 id="subscribed-movies">Subscribed Movies</h2>
+<h2 id="subscribed-movies" tabindex="-1" bind:this={moviesHeading}>Subscribed Movies</h2>
 {#if listError || actionError || refreshFailed}
   <p role="alert">
     {listError || actionError || 'Could not refresh the Movies. Retrying.'}
   </p>
+{/if}
+{#if watchError}
+  <p role="alert">{watchError}</p>
 {/if}
 {#if subs === null}
   {#if !listError}<p>Loading Movies…</p>{/if}
@@ -320,6 +375,16 @@
   <ul aria-labelledby="subscribed-movies">
     {#each subs as m (m.tmdb_id)}
       <li>
+        {#if watching && m.released}<label class="target">
+            <input
+              type="checkbox"
+              checked={m.watched}
+              aria-label="Watched {movieLabel(m)}"
+              aria-disabled={saving.has(m.tmdb_id) ? 'true' : undefined}
+              onclick={(event) => void toggle(m, event)}
+            /> Watched
+          </label>
+        {/if}
         {@render poster(m)}
         {movieLabel(m)} · {m.in_library
           ? 'In Library'
@@ -335,6 +400,12 @@
   li,
   p {
     overflow-wrap: anywhere;
+  }
+
+  .target {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
   }
 
   button,

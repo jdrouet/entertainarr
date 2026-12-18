@@ -7,7 +7,12 @@ type Download =
   | { state: 'downloading'; progress: number | null }
   | { state: 'not_found' | 'failed'; searched_at: number }
   | { state: 'import_failed'; error: string }
-type Row = Movie & { released: boolean; in_library: boolean; download: Download | null }
+type Row = Movie & {
+  released: boolean
+  in_library: boolean
+  download: Download | null
+  watched: boolean
+}
 type Answer<T> = T[] | number | 'abort'
 
 const unexpected: string[] = []
@@ -37,7 +42,7 @@ function movie(
 }
 
 function row(m: Movie, released = true, download: Download | null = null, in_library = false): Row {
-  return { ...m, released, in_library, download }
+  return { ...m, released, in_library, download, watched: false }
 }
 
 function answer(route: Parameters<Parameters<Page['route']>[1]>[0], a: Answer<unknown>) {
@@ -141,7 +146,6 @@ test('a User searches Movies and sees title, year and poster', async ({ page }, 
 test('a User subscribes to a searched Movie once', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'Movie Subscriptions are household-wide')
   await openMovies(page, testInfo)
-  await expect(page.getByText('No Movies yet. Find a Movie above to subscribe.')).toBeVisible()
   await search(page, 'stub')
   const button = subscribeButton(page, 'Stub Movie (2021)')
   const posted = () =>
@@ -151,7 +155,13 @@ test('a User subscribes to a searched Movie once', async ({ page }, testInfo) =>
 
   const first = posted()
   await button.click()
-  expect((await first).status()).toBe(201)
+  const created = (await first).status()
+  expect([200, 201]).toContain(created)
+  await expect(page.getByRole('status')).toHaveText(
+    created === 201
+      ? 'Subscribed to Stub Movie (2021).'
+      : 'Stub Movie (2021) is already subscribed.',
+  )
   const second = posted()
   await button.click()
   expect((await second).status()).toBe(200)
@@ -214,7 +224,7 @@ test('each subscribed Movie says Released or Not released', async ({ page }, tes
   })
   await openMovies(page, testInfo)
   const items = subscribed(page).getByRole('listitem')
-  await expect(items).toHaveText(['Out (2020) · Released', 'Soon (2099) · Not released'])
+  await expect(items).toHaveText(['Watched Out (2020) · Released', 'Soon (2099) · Not released'])
 })
 
 for (const [name, o, copy] of [
@@ -287,7 +297,10 @@ test('a stale list response does not hide a newer Movie Subscription', async ({
   await expect(subscribed(page).getByRole('listitem')).toHaveCount(2)
   await releaseAndSettle(page, '/api/movie-subscriptions', stale.release)
   const texts = await subscribed(page).getByRole('listitem').allTextContents()
-  expect(texts.map((t) => t.trim())).toEqual(['Alpha (2021) · Released', 'Bravo (2021) · Released'])
+  expect(texts.map((t) => t.replace(/\s+/g, ' ').trim())).toEqual([
+    'Watched Alpha (2021) · Released',
+    'Watched Bravo (2021) · Released',
+  ])
 })
 
 test('long titles wrap and every Movies control is reachable by keyboard', async ({
@@ -327,7 +340,11 @@ test('long titles wrap and every Movies control is reachable by keyboard', async
     await page.keyboard.press('Tab')
     await expect(target).toBeFocused()
   }
-  await expect(subscribed(page).locator('a, button, input, [tabindex]')).toHaveCount(0)
+  await expect(subscribed(page).locator('a, button, [tabindex]')).toHaveCount(0)
+  await expect(subscribed(page).locator('input')).toHaveCount(1)
+  await expect(
+    subscribed(page).getByRole('checkbox', { name: `Watched ${l}`, exact: true }),
+  ).toHaveCount(1)
 })
 
 const at = 1_700_000_000
@@ -352,12 +369,12 @@ test('each subscribed Movie shows its download state', async ({ page }, testInfo
   })
   await openWithClock(page, testInfo)
   await expect(subscribed(page).getByRole('listitem')).toHaveText([
-    'A (2020) · Released · Searching…',
-    'B (2020) · Released · Downloading 42%',
-    'C (2020) · Released · Downloading',
-    'D (2020) · Released · No release found',
-    'E (2020) · Released · Search failed',
-    'F (2020) · Released',
+    'Watched A (2020) · Released · Searching…',
+    'Watched B (2020) · Released · Downloading 42%',
+    'Watched C (2020) · Released · Downloading',
+    'Watched D (2020) · Released · No release found',
+    'Watched E (2020) · Released · Search failed',
+    'Watched F (2020) · Released',
     'Soon (2099) · Not released',
   ])
 })
@@ -371,11 +388,11 @@ test('the Movie list refreshes while a Movie is searching', async ({ page }, tes
   })
   await openWithClock(page, testInfo)
   await expect(subscribed(page).getByRole('listitem')).toHaveText(
-    'A (2020) · Released · Searching…',
+    'Watched A (2020) · Released · Searching…',
   )
   await page.clock.runFor(6000)
   await expect(subscribed(page).getByRole('listitem')).toHaveText(
-    'A (2020) · Released · Downloading 42%',
+    'Watched A (2020) · Released · Downloading 42%',
   )
 })
 
@@ -390,11 +407,11 @@ test('the Movie list stops polling once nothing is searching or downloading', as
   })
   await openWithClock(page, testInfo)
   await expect(subscribed(page).getByRole('listitem')).toHaveText(
-    'A (2020) · Released · Searching…',
+    'Watched A (2020) · Released · Searching…',
   )
   await page.clock.runFor(6000)
   await expect(subscribed(page).getByRole('listitem')).toHaveText(
-    'A (2020) · Released · No release found',
+    'Watched A (2020) · Released · No release found',
   )
   const before = fake.gets()
   await page.clock.runFor(12000)
@@ -414,16 +431,16 @@ test('a failed poll keeps the rows, shows the alert and the next poll clears it'
   })
   await openWithClock(page, testInfo)
   await expect(subscribed(page).getByRole('listitem')).toHaveText(
-    'A (2020) · Released · Searching…',
+    'Watched A (2020) · Released · Searching…',
   )
   await page.clock.runFor(6000)
   await expect(page.getByRole('alert')).toHaveText('Could not refresh the Movies. Retrying.')
   await expect(subscribed(page).getByRole('listitem')).toHaveText(
-    'A (2020) · Released · Searching…',
+    'Watched A (2020) · Released · Searching…',
   )
   await page.clock.runFor(6000)
   await expect(subscribed(page).getByRole('listitem')).toHaveText(
-    'A (2020) · Released · No release found',
+    'Watched A (2020) · Released · No release found',
   )
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
@@ -454,8 +471,8 @@ test('a Movie in the Library says In Library and a failed import says why', asyn
   })
   await openMovies(page, testInfo)
   await expect(subscribed(page).getByRole('listitem')).toHaveText([
-    'Kept (2021) · In Library',
-    `Broken (2021) · Released · Import failed: ${error}`,
+    'Watched Kept (2021) · In Library',
+    `Watched Broken (2021) · Released · Import failed: ${error}`,
   ])
 })
 

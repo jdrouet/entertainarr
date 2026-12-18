@@ -93,7 +93,7 @@
   {:else if me !== null && shows}
     <Shows />
   {:else if me !== null && movies}
-    <Movies />
+    <Movies watching={!me.admin} />
   {:else if me !== null && showId !== null}
     <Episodes id={showId} watching={!me.admin} />
   {:else if me !== null}

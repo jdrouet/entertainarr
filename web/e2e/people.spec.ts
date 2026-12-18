@@ -123,6 +123,7 @@ function movieRow(id: number, title: string) {
     poster_url: null,
     released: true,
     in_library: false,
+    watched: false,
     download: null,
   }
 }
@@ -209,6 +210,7 @@ test('a User subscribes to a Person once and the list reloads', async ({ page },
               poster_url: null,
               released: true,
               in_library: false,
+              watched: false,
               download: null,
             },
           ]
