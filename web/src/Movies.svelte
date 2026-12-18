@@ -21,12 +21,16 @@
   let status = $state('')
   let subscribing = $state(false)
   let watchError = $state('')
+  let unwatchedOnly = $state(false)
   let moviesHeading: HTMLHeadingElement | undefined
   const saving = new SvelteMap<number, boolean>()
   const broken = new SvelteSet<number>()
   let searches = 0
   let loads = 0
   let timer: ReturnType<typeof setTimeout> | undefined
+  const shown = $derived(
+    unwatchedOnly ? (subs ?? []).filter((m) => !m.watched || saving.has(m.tmdb_id)) : (subs ?? []),
+  )
   const active = $derived(
     (subs ?? []).some(
       (m) =>
@@ -199,6 +203,7 @@
     }
     const value = !m.watched
     const name = movieLabel(m)
+    status = ''
     watchError = ''
     setWatched(m, value)
     saving.set(m.tmdb_id, value)
@@ -208,8 +213,17 @@
         `/api/movie-subscriptions/${String(m.tmdb_id)}/watched`,
       )
       if (res.status === 204) {
+        const leaves = unwatchedOnly && value
+        if (leaves) status = `Marked ${name} as Watched.`
         await load()
         saving.delete(m.tmdb_id)
+        if (leaves) {
+          await tick()
+          // Only recover focus the removed checkbox dropped; keep a User's own move.
+          if (!document.activeElement || document.activeElement === document.body) {
+            moviesHeading?.focus()
+          }
+        }
         return
       }
       if (res.status === 404) {
@@ -372,28 +386,37 @@
 {:else if subs.length === 0}
   <p>No Movies yet. Find a Movie above to subscribe.</p>
 {:else}
-  <ul aria-labelledby="subscribed-movies">
-    {#each subs as m (m.tmdb_id)}
-      <li>
-        {#if watching && m.released}<label class="target">
-            <input
-              type="checkbox"
-              checked={m.watched}
-              aria-label="Watched {movieLabel(m)}"
-              aria-disabled={saving.has(m.tmdb_id) ? 'true' : undefined}
-              onclick={(event) => void toggle(m, event)}
-            /> Watched
-          </label>
-        {/if}
-        {@render poster(m)}
-        {movieLabel(m)} · {m.in_library
-          ? 'In Library'
-          : m.released
-            ? 'Released'
-            : 'Not released'}{m.released && m.download ? ` · ${note(m.download)}` : ''}
-      </li>
-    {/each}
-  </ul>
+  {#if watching}
+    <label class="target">
+      <input type="checkbox" bind:checked={unwatchedOnly} /> Unwatched only
+    </label>
+  {/if}
+  {#if shown.length === 0}
+    <p>Every Movie is Watched. Clear Unwatched only to see them.</p>
+  {:else}
+    <ul aria-labelledby="subscribed-movies">
+      {#each shown as m (m.tmdb_id)}
+        <li>
+          {#if watching && m.released}<label class="target">
+              <input
+                type="checkbox"
+                checked={m.watched}
+                aria-label="Watched {movieLabel(m)}"
+                aria-disabled={saving.has(m.tmdb_id) ? 'true' : undefined}
+                onclick={(event) => void toggle(m, event)}
+              /> Watched
+            </label>
+          {/if}
+          {@render poster(m)}
+          {movieLabel(m)} · {m.in_library
+            ? 'In Library'
+            : m.released
+              ? 'Released'
+              : 'Not released'}{m.released && m.download ? ` · ${note(m.download)}` : ''}
+        </li>
+      {/each}
+    </ul>
+  {/if}
 {/if}
 
 <style>

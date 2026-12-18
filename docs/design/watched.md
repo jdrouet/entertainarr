@@ -139,9 +139,9 @@ ul
   li  <poster> Dune: Part Three (2026) · Not released          (no checkbox)
 ```
 
-- Row markup: `<label><input type="checkbox" checked={m.watched} aria-label="Watched {movieLabel(m)}"> Watched</label>` first in the `li`, before the poster. The name uses `movieLabel` (title and year), as the Subscribe buttons do, so remakes with the same title stay distinct.
-- Filter: a plain `<label><input type="checkbox"> Unwatched only</label>` between the alerts and the `ul`. Default unchecked. It is component state only: it does not persist and resets when the User leaves the page. When checked, the list shows only rows with `watched === false`. That includes not-released Movies, because they are not watched.
-- Style: add `label { display: inline-flex; align-items: center; min-height: 24px; }`. The existing `input { min-height: 24px }` and `li, p { overflow-wrap: anywhere }` stay.
+- Row markup: `<label class="target"><input type="checkbox" checked={m.watched} aria-label="Watched {movieLabel(m)}"> Watched</label>` first in the `li`, before the poster. The name uses `movieLabel` (title and year), as the Subscribe buttons do, so remakes with the same title stay distinct.
+- Filter: a `<label class="target"><input type="checkbox"> Unwatched only</label>` between the alerts and the `ul`. Default unchecked. It is component state only: it does not persist and resets when the User leaves the page. When checked, the list shows only rows with `watched === false`. That includes not-released Movies, because they are not watched.
+- Style: add `.target { display: inline-flex; align-items: center; min-height: 24px; }`. The existing `input { min-height: 24px }` and `li, p { overflow-wrap: anywhere }` stay.
 
 ### States and copy
 
@@ -149,7 +149,7 @@ ul
 |---|---|---|
 | Checkbox | pending | Shows the new value at once. It has `aria-disabled="true"`, keeps focus, and ignores clicks until the request ends. A poll during the request keeps the local value (the `saving` overlay from Episodes). |
 | Checkbox | 204 | Re-fetch the list. The row is keyed by `tmdb_id`, so focus stays on the checkbox. No status message. |
-| Checkbox | 204, filter on, marked Watched | The row leaves the list after the re-fetch. Move focus to the `Subscribed Movies` h2. Status `Marked <label> as Watched.` |
+| Checkbox | 204, filter on, marked Watched | The row leaves the list after the re-fetch. If focus was on the removed checkbox, move it to the `Subscribed Movies` h2; if the User moved focus during the re-fetch, leave it there. Status `Marked <label> as Watched.` |
 | Checkbox | 409, network, other non-2xx | Returns to the previous value, then re-fetch. Alert `Could not save Watched for <label>. Try again.` After the re-fetch, a Movie that is no longer released has no checkbox. |
 | Checkbox | 404 | Alert `<label> is no longer in the Subscriptions.` Re-fetch. The row leaves the list. Move focus to the `Subscribed Movies` h2. |
 | Checkbox | 401 | `location.assign('/sign-in')` |

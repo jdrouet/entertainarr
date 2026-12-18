@@ -91,6 +91,7 @@ async function open(page: Page, testInfo: Parameters<typeof signInAsNewUser>[1],
 
 const box = (page: Page, label: string) =>
   page.getByRole('checkbox', { name: `Watched ${label}`, exact: true })
+const filter = (page: Page) => page.getByRole('checkbox', { name: 'Unwatched only', exact: true })
 const list = (page: Page) => page.getByRole('list', { name: 'Subscribed Movies', exact: true })
 const heading = (page: Page) =>
   page.getByRole('heading', { name: 'Subscribed Movies', exact: true, level: 2 })
@@ -283,4 +284,156 @@ test('long Movie titles fit and the Watched checkbox is a 24 px target', async (
 test('a Movie row with a malformed watched is a list error', async ({ page }, testInfo) => {
   await open(page, testInfo, [[{ ...alien, watched: 'yes' }]])
   await expect(page.getByRole('alert')).toHaveText('Something went wrong. Try again.')
+})
+
+test('the filter shows for a User and not for the Admin', async ({ page }, testInfo) => {
+  await open(page, testInfo, [[alien]])
+  await expect(filter(page)).toBeVisible()
+
+  await page.context().clearCookies()
+  await signInAsAdmin(page)
+  await page.goto('/movies')
+  await expect(list(page).getByRole('listitem')).toHaveCount(1)
+  await expect(filter(page)).toHaveCount(0)
+})
+
+test('Unwatched only hides watched Movies and says when none are left', async ({
+  page,
+}, testInfo) => {
+  await open(page, testInfo, [
+    [watched(alien), dune, future],
+    [watched(alien), watched(kept)],
+  ])
+  const items = list(page).getByRole('listitem')
+  await expect(items).toHaveCount(3)
+
+  await filter(page).check()
+  await expect(items).toHaveCount(2)
+  await expect(items.filter({ hasText: 'Alien' })).toHaveCount(0)
+  await expect(items.filter({ hasText: 'Dune' })).toHaveCount(1)
+  await expect(items.filter({ hasText: 'Future' })).toHaveCount(1)
+
+  await filter(page).uncheck()
+  await expect(items).toHaveCount(3)
+
+  await page.goto('/movies')
+  await filter(page).check()
+  await expect(
+    page.getByText('Every Movie is Watched. Clear Unwatched only to see them.'),
+  ).toBeVisible()
+  await expect(filter(page)).toBeVisible()
+})
+
+test('marking a Movie with Unwatched only on keeps it until the reload, then focuses the list heading', async ({
+  page,
+}, testInfo) => {
+  const put = heldWrite()
+  const refetch = held([watched(alien), dune])
+  await open(page, testInfo, [[alien, dune], refetch.answer])
+  await fakeWrites(page, put.answer)
+  await filter(page).check()
+  const b = box(page, alienLabel)
+  const aliens = list(page).getByRole('listitem').filter({ hasText: 'Alien' })
+  await b.focus()
+  await page.keyboard.press('Space')
+  await put.heldHit
+  await expect(aliens).toHaveCount(1)
+  await expect(b).toBeFocused()
+  await expect(b).toBeChecked()
+  await expect(b).toHaveAttribute('aria-disabled', 'true')
+
+  put.release()
+  await refetch.heldHit
+  await expect(aliens).toHaveCount(1)
+  await releaseAndSettle(page, listPath, refetch.release)
+  await expect(aliens).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText('Marked Alien (2021) as Watched.')
+  await expect(heading(page)).toBeFocused()
+})
+
+test('marking a Movie with Unwatched only on leaves focus where the User moved it during the reload', async ({
+  page,
+}, testInfo) => {
+  const put = heldWrite()
+  const refetch = held([watched(alien), dune])
+  await open(page, testInfo, [[alien, dune], refetch.answer])
+  await fakeWrites(page, put.answer)
+  await filter(page).check()
+  const b = box(page, alienLabel)
+  const aliens = list(page).getByRole('listitem').filter({ hasText: 'Alien' })
+  await b.focus()
+  await page.keyboard.press('Space')
+  await put.heldHit
+  put.release()
+  await refetch.heldHit
+  await filter(page).focus()
+  await expect(filter(page)).toBeFocused()
+  await releaseAndSettle(page, listPath, refetch.release)
+  await expect(aliens).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText('Marked Alien (2021) as Watched.')
+  await expect(filter(page)).toBeFocused()
+  await expect(heading(page)).not.toBeFocused()
+})
+
+test('a failed save with Unwatched only on keeps the row and its focus', async ({
+  page,
+}, testInfo) => {
+  await open(page, testInfo, [[alien, dune]])
+  await fakeWrites(page, 409)
+  await filter(page).check()
+  const b = box(page, alienLabel)
+  await b.focus()
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('alert')).toHaveText(
+    'Could not save Watched for Alien (2021). Try again.',
+  )
+  await expect(b).toBeVisible()
+  await expect(b).not.toBeChecked()
+  await expect(b).toBeFocused()
+})
+
+test('the filter is not shown while the list is empty or failed to load', async ({
+  page,
+}, testInfo) => {
+  await open(page, testInfo, [[]])
+  await expect(page.getByText('No Movies yet. Find a Movie above to subscribe.')).toBeVisible()
+  await expect(filter(page)).toHaveCount(0)
+
+  const failing = await page.context().newPage()
+  await failing.route(
+    (url) => url.pathname === listPath,
+    (route) => route.fulfill({ status: 500 }),
+  )
+  await failing.goto('/movies')
+  await expect(failing.getByRole('alert')).toHaveText('Something went wrong. Try again.')
+  await expect(filter(failing)).toHaveCount(0)
+})
+
+test('starting a save clears the previous status', async ({ page }, testInfo) => {
+  await open(page, testInfo, [
+    [alien, dune],
+    [watched(alien), dune],
+  ])
+  const calls = await fakeWrites(page, 204)
+  await filter(page).check()
+  await box(page, alienLabel).click()
+  await expect(page.getByRole('status')).toHaveText('Marked Alien (2021) as Watched.')
+
+  await filter(page).uncheck()
+  await box(page, 'Dune (2021)').check()
+  await expect.poll(() => calls.length).toBe(2)
+  await expect(page.getByRole('status')).toHaveText('')
+})
+
+test('the Unwatched only filter is a 24 px target and comes first in tab order', async ({
+  page,
+}, testInfo) => {
+  await open(page, testInfo, [[alien, dune]])
+  const target = await page.locator('label', { has: filter(page) }).boundingBox()
+  expect(target?.height).toBeGreaterThanOrEqual(24)
+  expect(target?.width).toBeGreaterThanOrEqual(24)
+
+  await filter(page).focus()
+  await page.keyboard.press('Tab')
+  await expect(box(page, alienLabel)).toBeFocused()
 })
