@@ -15,8 +15,8 @@ use crate::{
     AddError, Album, AlbumQuery, AlbumStore, DownloadLink, DownloadedFile, Episode, EpisodeNumber,
     EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery,
     MusicBrainzId, Principal, Release, ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore,
-    ShowSummary, TmdbId, Torrent, TorrentClient, TorrentSource, User, UserId, Username,
-    WatchedStore,
+    ShowSummary, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, User, UserId,
+    Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -590,6 +590,20 @@ impl Library for FakeLibrary {
             source.to_path_buf(),
         );
         Ok(())
+    }
+}
+
+/// Answers each seeded path's tags. Any other path fails as an unreadable file does in the
+/// real reader: a Library error whose message names no path.
+#[derive(Clone, Default)]
+pub(crate) struct FakeTagReader {
+    pub(crate) tags: Arc<Mutex<BTreeMap<PathBuf, TrackTags>>>,
+}
+
+impl TagReader for FakeTagReader {
+    async fn tags(&self, file: &Path) -> Result<TrackTags, Error> {
+        let seeded = self.tags.lock().expect("lock").get(file).cloned();
+        seeded.ok_or_else(|| Error::Library("cannot open the file".to_owned()))
     }
 }
 

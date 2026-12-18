@@ -1,9 +1,11 @@
 //! Artists and their Albums, from `MusicBrainz`.
 
 use crate::downloads::{DownloadKey, record_failure, send_release};
+use crate::imports::{ImportError, completed, library_message};
 use crate::{
     AirDate, AlbumName, AlbumQuery, AlbumRules, CountryCode, Error, Indexer, InfoHash, LastSearch,
-    Pause, SearchOutcome, TorrentClient,
+    Library, LibraryPath, Pause, SearchOutcome, TagReader, TorrentClient, album_tracks,
+    track_stems,
 };
 
 const ID_LEN: usize = 36;
@@ -319,6 +321,108 @@ impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
     }
 }
 
+/// Copies the tracks of each completed Album download into the Library.
+#[derive(Debug)]
+pub struct AlbumImports<S, C, L, T> {
+    store: S,
+    client: C,
+    library: L,
+    tags: T,
+}
+
+impl<S: AlbumStore, C: TorrentClient, L: Library, T: TagReader> AlbumImports<S, C, L, T> {
+    #[must_use]
+    pub fn new(store: S, client: C, library: L, tags: T) -> Self {
+        Self {
+            store,
+            client,
+            library,
+            tags,
+        }
+    }
+
+    /// One pass over the Wanted Albums with a sent download. An import that fails keeps the
+    /// Album Wanted and claimed with its error, and the next pass copies every file again.
+    ///
+    /// # Errors
+    /// Returns an error if the store or the torrent client's progress call fails.
+    pub async fn run(&self) -> Result<(), Error> {
+        let searches = self.store.album_searches().await?;
+        let candidates: Vec<_> = self
+            .store
+            .wanted_albums()
+            .await?
+            .into_iter()
+            .filter_map(|(album, artist)| {
+                let hash = searches.iter().find_map(|(id, last)| match &last.outcome {
+                    SearchOutcome::Sent(hash) if *id == album.id => Some(hash.clone()),
+                    _ => None,
+                })?;
+                Some((album, artist, hash))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let hashes: Vec<_> = candidates.iter().map(|(_, _, hash)| hash.clone()).collect();
+        let progress = self.client.progress(&hashes).await?;
+        for (album, artist, hash) in &candidates {
+            if !completed(&progress, hash) {
+                continue;
+            }
+            let (store, id) = (&self.store, &album.id);
+            match self.import(album, artist, hash).await {
+                Ok(()) => {
+                    store.mark_album_imported(id, hash, false).await?;
+                }
+                Err(error) => {
+                    let text = error.stored();
+                    store.record_album_import_failure(id, hash, &text).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn import(
+        &self,
+        album: &Album,
+        artist: &str,
+        hash: &InfoHash,
+    ) -> Result<(), ImportError> {
+        let files = self
+            .client
+            .files(hash)
+            .await
+            .map_err(|_| ImportError::Files)?;
+        let tracks = album_tracks(&files);
+        if tracks.is_empty() {
+            return Err(ImportError::NoAudio);
+        }
+        let mut tagged = Vec::with_capacity(tracks.len());
+        for (file, _) in &tracks {
+            let tags = self
+                .tags
+                .tags(&file.path)
+                .await
+                .map_err(|error| ImportError::Tags(library_message(error)))?;
+            tagged.push((*file, tags));
+        }
+        let named = tracks
+            .iter()
+            .zip(track_stems(&tagged))
+            .map(|((file, ext), stem)| (*file, stem, *ext));
+        for (file, stem, ext) in named {
+            let destination = LibraryPath::album_file(artist, album, &stem, ext);
+            self.library
+                .copy(&file.path, &destination)
+                .await
+                .map_err(|error| ImportError::Copy(library_message(error)))?;
+        }
+        Ok(())
+    }
+}
+
 /// Search for Artists, subscribe to them and list their Albums.
 #[derive(Debug)]
 pub struct Artists<M, S> {
@@ -400,13 +504,15 @@ impl<M: MusicMetadata, S: ArtistStore> Artists<M, S> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::block_on;
     use crate::downloads::NoPause;
-    use crate::fakes::{FakeAlbumStore, FakeClient, FakeIndexer, hash};
-    use crate::{AddError, AudioFormat, DownloadLink, Release};
+    use crate::fakes::{FakeAlbumStore, FakeClient, FakeIndexer, FakeLibrary, FakeTagReader, hash};
+    use crate::imports::IMPORT_ERROR_MAX_CHARS;
+    use crate::{AddError, AudioFormat, DownloadLink, DownloadedFile, Release, TrackTags};
 
     fn mbid(n: u32) -> MusicBrainzId {
         MusicBrainzId::parse(&format!("00000000-0000-4000-8000-{n:012}")).expect("id")
@@ -1246,6 +1352,256 @@ mod tests {
             let failure = pass(&rig).expect_err(case);
             assert!(is_expected(&failure), "{case}: {failure:?}");
             assert_eq!(queried(&rig), queries, "{case}");
+        }
+    }
+
+    struct ImportRig {
+        store: FakeAlbumStore,
+        client: FakeClient,
+        library: FakeLibrary,
+        tags: FakeTagReader,
+    }
+
+    fn import_rig(albums: Vec<(Album, &str)>) -> ImportRig {
+        let store = FakeAlbumStore::default();
+        *store.albums.lock().expect("lock") = albums
+            .into_iter()
+            .map(|(album, artist)| (album, artist.to_owned()))
+            .collect();
+        ImportRig {
+            store,
+            client: FakeClient::default(),
+            library: FakeLibrary::default(),
+            tags: FakeTagReader::default(),
+        }
+    }
+
+    fn sent(rig: &ImportRig, album: u32, h: u32) {
+        let (id, hash) = (mbid(album), hash(h));
+        assert!(block_on(rig.store.claim_album_download(&id, &hash, NOW)).expect("claim"));
+    }
+
+    fn downloaded(rig: &ImportRig, h: u32, percent: u8, names: &[&str]) {
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| DownloadedFile {
+                name: PathBuf::from(name),
+                path: Path::new("/downloads").join(name),
+                size: 1,
+            })
+            .collect();
+        let mut tags = rig.tags.tags.lock().expect("lock");
+        for file in &files {
+            tags.insert(file.path.clone(), TrackTags::default());
+        }
+        rig.client
+            .listed
+            .lock()
+            .expect("lock")
+            .push((hash(h), percent));
+        rig.client
+            .files
+            .lock()
+            .expect("lock")
+            .push((hash(h), files));
+    }
+
+    fn tag(rig: &ImportRig, name: &str, title: &str, track: u32) {
+        let tags = TrackTags {
+            title: Some(title.to_owned()),
+            track: Some(track),
+            disc: None,
+        };
+        let path = Path::new("/downloads").join(name);
+        rig.tags.tags.lock().expect("lock").insert(path, tags);
+    }
+
+    fn import_pass(rig: &ImportRig) -> Result<(), Error> {
+        let imports = AlbumImports::new(
+            rig.store.clone(),
+            rig.client.clone(),
+            rig.library.clone(),
+            rig.tags.clone(),
+        );
+        block_on(imports.run())
+    }
+
+    fn album_copies(rig: &ImportRig) -> Vec<String> {
+        let copies = rig.library.copies.lock().expect("lock");
+        copies
+            .iter()
+            .map(|(to, from)| format!("{} <- {}", to.join("/"), from.display()))
+            .collect()
+    }
+
+    fn import_error(rig: &ImportRig, album: u32) -> Option<String> {
+        let searches = rig.store.searches.lock().expect("lock");
+        let id = mbid(album);
+        let (_, last) = searches.iter().find(|(s, _)| *s == id)?;
+        last.import_error.clone()
+    }
+
+    fn imported(rig: &ImportRig) -> Vec<MusicBrainzId> {
+        rig.store.library.lock().expect("lock").clone()
+    }
+
+    fn client_calls(rig: &ImportRig) -> Vec<&'static str> {
+        rig.client.calls.lock().expect("lock").clone()
+    }
+
+    type Prepare = fn(&ImportRig);
+    type Fail = fn(&mut ImportRig);
+
+    fn two_albums() -> ImportRig {
+        import_rig(vec![
+            (album(1, "OK Computer", Some(1997)), "Radiohead"),
+            (album(2, "Dummy", Some(1994)), "Portishead"),
+        ])
+    }
+
+    #[test]
+    fn completed_albums_are_copied_under_their_tag_names_and_marked() {
+        let rig = two_albums();
+        sent(&rig, 1, 1);
+        sent(&rig, 2, 2);
+        downloaded(&rig, 1, 100, &["OKC/a.flac", "OKC/b.flac", "OKC/c.mp3"]);
+        downloaded(&rig, 2, 100, &["D/x.flac"]);
+        tag(&rig, "OKC/a.flac", "Paranoid Android", 2);
+        tag(&rig, "OKC/b.flac", "Airbag", 1);
+        tag(&rig, "D/x.flac", "Wandering Star", 2);
+        import_pass(&rig).expect("pass");
+        assert_eq!(
+            album_copies(&rig),
+            [
+                "Portishead/Dummy (1994)/02 - Wandering Star.flac <- /downloads/D/x.flac",
+                "Radiohead/OK Computer (1997)/01 - Airbag.flac <- /downloads/OKC/b.flac",
+                "Radiohead/OK Computer (1997)/02 - Paranoid Android.flac <- /downloads/OKC/a.flac",
+            ]
+        );
+        assert_eq!(imported(&rig), [mbid(1), mbid(2)]);
+        assert_eq!((import_error(&rig, 1), import_error(&rig, 2)), (None, None));
+        assert_eq!(client_calls(&rig), ["progress", "files", "files"]);
+    }
+
+    #[test]
+    fn failed_album_import_stores_its_error_and_copies_nothing() {
+        let rows: [(&[&str], &str); 3] = [
+            (
+                &["x/cover.jpg", "x/notes.txt"],
+                "the download has no audio file",
+            ),
+            (
+                &["x/1.flac"],
+                "the torrent client did not list the download's files",
+            ),
+            (
+                &["x/1.flac", "x/2.flac"],
+                "could not read the track tags: cannot open the file",
+            ),
+        ];
+        for (names, error) in rows {
+            let rig = import_rig(vec![(album(1, "OK Computer", None), "Radiohead")]);
+            sent(&rig, 1, 1);
+            downloaded(&rig, 1, 100, names);
+            *rig.client.files_down.lock().expect("lock") = error.contains("did not list");
+            if error.contains("track tags") {
+                let unreadable = Path::new("/downloads/x/2.flac");
+                rig.tags.tags.lock().expect("lock").remove(unreadable);
+            }
+            import_pass(&rig).expect("pass");
+            assert_eq!(import_error(&rig, 1).as_deref(), Some(error), "{error}");
+            assert!(album_copies(&rig).is_empty(), "{error}");
+            assert_eq!(imported(&rig), [], "{error}");
+        }
+    }
+
+    #[test]
+    fn failed_album_copy_is_capped_stored_and_retried() {
+        let mut rig = import_rig(vec![(album(1, "OK Computer", None), "Radiohead")]);
+        sent(&rig, 1, 1);
+        downloaded(&rig, 1, 100, &["a.flac"]);
+        rig.library.fail = Some("é".repeat(300));
+        import_pass(&rig).expect("first pass");
+        let error = import_error(&rig, 1).expect("an error");
+        assert_eq!(error.chars().count(), IMPORT_ERROR_MAX_CHARS);
+        assert!(error.starts_with("could not copy into the Library: é"));
+        assert_eq!(imported(&rig), []);
+        rig.library.fail = None;
+        import_pass(&rig).expect("second pass");
+        assert_eq!(imported(&rig), [mbid(1)]);
+        assert_eq!(import_error(&rig, 1), None);
+        let copied = "Radiohead/OK Computer/01 - a.flac <- /downloads/a.flac";
+        assert_eq!(album_copies(&rig), [copied]);
+    }
+
+    #[test]
+    fn album_without_a_finished_sent_download_is_not_imported() {
+        let rows: [(&str, Prepare); 4] = [
+            ("unfinished", |rig| sent(rig, 1, 1)),
+            ("not found", |rig| {
+                let search = at_now(SearchOutcome::NotFound);
+                block_on(rig.store.record_album_search(&mbid(1), &search)).expect("record");
+            }),
+            ("never searched", |_| {}),
+            ("in the library", |rig| {
+                sent(rig, 1, 1);
+                rig.store.library.lock().expect("lock").push(mbid(1));
+            }),
+        ];
+        for (row, prepare) in rows {
+            let rig = import_rig(vec![(album(1, "OK Computer", None), "Radiohead")]);
+            prepare(&rig);
+            let before = imported(&rig);
+            let unfinished = row == "unfinished";
+            downloaded(&rig, 1, if unfinished { 99 } else { 100 }, &["a.flac"]);
+            import_pass(&rig).expect("pass");
+            let calls: &[&str] = if unfinished { &["progress"] } else { &[] };
+            assert_eq!(client_calls(&rig), calls, "{row}");
+            assert!(album_copies(&rig).is_empty(), "{row}");
+            assert_eq!(imported(&rig), before, "{row}");
+        }
+    }
+
+    #[test]
+    fn album_import_failures_end_the_pass() {
+        let rows: [(&str, Fail); 5] = [
+            ("progress", |rig| {
+                *rig.client.progress_down.lock().expect("lock") = true;
+            }),
+            ("wanted_albums", |rig| rig.store.fail_wanted = true),
+            ("album_searches", |rig| rig.store.fail_searches = true),
+            ("mark_album_imported", |rig| rig.store.fail_writes = true),
+            ("record_album_import_failure", |rig| {
+                rig.store.fail_writes = true;
+            }),
+        ];
+        for (row, fail) in rows {
+            let mut rig = two_albums();
+            sent(&rig, 1, 1);
+            sent(&rig, 2, 2);
+            let first = if row == "record_album_import_failure" {
+                "a.txt"
+            } else {
+                "a.flac"
+            };
+            downloaded(&rig, 1, 100, &[first]);
+            downloaded(&rig, 2, 100, &["b.flac"]);
+            fail(&mut rig);
+            let failure = import_pass(&rig).expect_err(row);
+            let kind = (row == "progress", &failure);
+            let expected = matches!(kind, (true, Error::TorrentClient) | (false, Error::Store));
+            assert!(expected, "{row}: {failure:?}");
+            let calls = match row {
+                "progress" => vec!["progress"],
+                "wanted_albums" | "album_searches" => vec![],
+                _ => vec!["progress", "files"],
+            };
+            assert_eq!(client_calls(&rig), calls, "{row}");
+            assert!(
+                album_copies(&rig)
+                    .iter()
+                    .all(|copy| !copy.starts_with("Portishead"))
+            );
         }
     }
 }
