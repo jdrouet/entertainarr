@@ -848,6 +848,26 @@ impl ArtistStore for Sqlite {
         tx.commit().await.map_err(store_err)?;
         Ok(true)
     }
+
+    async fn cover_albums(&self, id: &MusicBrainzId, albums: &[Album]) -> Result<bool, CoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        let stored: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artists WHERE mbid = ?1)")
+                .bind(id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(store_err)?;
+        if !stored {
+            return Ok(false);
+        }
+        cover_artist(&mut tx, id, albums).await?;
+        tx.commit().await.map_err(store_err)?;
+        Ok(true)
+    }
 }
 
 async fn cover_artist(
@@ -3754,6 +3774,14 @@ mod tests {
             artist_rows(&path).await,
             [named(1, "First"), named(2, "Other")]
         );
+        assert_eq!(
+            album_rows(&path).await,
+            [
+                arow(10, "Ten", Some(1993), 0),
+                arow(13, "Thirteen", None, 0)
+            ]
+        );
+        assert_eq!(artist_album_links(&path).await, [link(1, 10), link(2, 13)]);
     }
 
     #[tokio::test]
@@ -3812,23 +3840,91 @@ mod tests {
             [arow(10, "Last", Some(1991), 0), arow(11, "Eleven", None, 0)]
         );
         assert_eq!(artist_album_links(&path).await, [link(1, 10), link(1, 11)]);
+
+        let twice = [album(12, "A", None), album(12, "B", None)];
+        assert!(store.cover_albums(&mbid(1), &twice).await.expect("cover"));
+        assert_eq!(
+            album_rows(&path).await,
+            [
+                arow(10, "Last", Some(1991), 0),
+                arow(11, "Eleven", None, 0),
+                arow(12, "B", None, 0),
+            ]
+        );
+        assert_eq!(
+            artist_album_links(&path).await,
+            [link(1, 10), link(1, 11), link(1, 12)]
+        );
+    }
+
+    #[tokio::test]
+    async fn covering_albums_adds_new_ones_and_follows_title_and_year() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        let stored = artist(
+            1,
+            "One",
+            vec![album(10, "Ten", Some(1993)), album(11, "Eleven", None)],
+        );
+        assert!(store.insert_artist(&stored).await.expect("insert"));
+        raw_exec(
+            &path,
+            &format!(
+                "UPDATE albums SET in_library = 1 WHERE mbid = '{}'",
+                sid(10)
+            ),
+        )
+        .await;
+
+        let covered = [
+            album(10, "Ten (Remaster)", Some(1994)),
+            album(12, "Twelve", None),
+        ];
+        assert!(store.cover_albums(&mbid(1), &covered).await.expect("cover"));
+
+        assert_eq!(
+            album_rows(&path).await,
+            [
+                arow(10, "Ten (Remaster)", Some(1994), 1),
+                arow(11, "Eleven", None, 0),
+                arow(12, "Twelve", None, 0),
+            ]
+        );
+        assert_eq!(
+            artist_album_links(&path).await,
+            [link(1, 10), link(1, 11), link(1, 12)]
+        );
+    }
+
+    #[tokio::test]
+    async fn covering_albums_for_an_unstored_artist_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        let other = artist(2, "Two", vec![album(20, "Twenty", None)]);
+        assert!(store.insert_artist(&other).await.expect("insert"));
+
+        let covered = store
+            .cover_albums(&mbid(1), &[album(10, "Ten", None)])
+            .await
+            .expect("cover");
+
+        assert!(!covered);
+        assert_eq!(album_rows(&path).await, [arow(20, "Twenty", None, 0)]);
+        assert_eq!(artist_album_links(&path).await, [link(2, 20)]);
     }
 
     #[tokio::test]
     async fn a_failed_artist_write_stores_nothing() {
-        for (table, column, id, shared) in [
-            ("artists", "mbid", 1, false),
-            ("albums", "mbid", 11, false),
-            ("albums", "mbid", 11, true),
-            ("artist_albums", "album_id", 11, false),
+        for (table, column, id) in [
+            ("artists", "mbid", 1),
+            ("albums", "mbid", 11),
+            ("artist_albums", "album_id", 11),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let store = open_in(&dir).await;
             let path = dir.path().join("db.sqlite");
-            let other = artist(2, "Two", vec![album(11, "Eleven", None)]);
-            if shared {
-                assert!(store.insert_artist(&other).await.expect("other"));
-            }
             raw_exec(
                 &path,
                 &format!(
@@ -3850,19 +3946,53 @@ mod tests {
 
             let result = store.insert_artist(&all).await;
 
-            let (artists, albums, links) = if shared {
-                (
-                    vec![(sid(2), "Two".to_owned(), None, None, None)],
-                    vec![arow(11, "Eleven", None, 0)],
-                    vec![link(2, 11)],
-                )
-            } else {
-                (vec![], vec![], vec![])
-            };
-            assert!(matches!(result, Err(CoreError::Store)), "{table} {shared}");
-            assert_eq!(artist_rows(&path).await, artists, "{table} {shared}");
-            assert_eq!(album_rows(&path).await, albums, "{table} {shared}");
-            assert_eq!(artist_album_links(&path).await, links, "{table} {shared}");
+            assert!(matches!(result, Err(CoreError::Store)), "{table}");
+            assert_eq!(artist_rows(&path).await, [], "{table}");
+            assert_eq!(album_rows(&path).await, [], "{table}");
+            assert_eq!(artist_album_links(&path).await, [], "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_artist_cover_stores_nothing() {
+        for (table, column, failing) in [
+            ("albums", "mbid", 12),
+            ("albums", "mbid", 10),
+            ("artist_albums", "album_id", 12),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = open_in(&dir).await;
+            let path = dir.path().join("db.sqlite");
+            let stored = artist(1, "One", vec![album(10, "Ten", Some(1993))]);
+            assert!(store.insert_artist(&stored).await.expect("insert"));
+            raw_exec(
+                &path,
+                &format!(
+                    "CREATE TRIGGER fail BEFORE INSERT ON {table} WHEN NEW.{column} = '{}' \
+                     BEGIN SELECT RAISE(ABORT, 'no'); END",
+                    sid(failing)
+                ),
+            )
+            .await;
+            let covered = [
+                album(10, "Renamed", Some(2000)),
+                album(11, "Eleven", None),
+                album(12, "Twelve", None),
+            ];
+
+            let result = store.cover_albums(&mbid(1), &covered).await;
+
+            assert!(matches!(result, Err(CoreError::Store)), "{table} {failing}");
+            assert_eq!(
+                album_rows(&path).await,
+                [arow(10, "Ten", Some(1993), 0)],
+                "{table} {failing}"
+            );
+            assert_eq!(
+                artist_album_links(&path).await,
+                [link(1, 10)],
+                "{table} {failing}"
+            );
         }
     }
 
