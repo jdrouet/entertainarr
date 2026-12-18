@@ -45,14 +45,19 @@ impl Library for DiskLibrary {
     }
 }
 
-fn copy_blocking(root: &Path, source: &Path, destination: &LibraryPath) -> Result<(), String> {
+fn regular_file(path: &Path) -> Result<(), String> {
     // `symlink_metadata`: a symlink is refused, not followed.
-    if !fs::symlink_metadata(source)
+    if !fs::symlink_metadata(path)
         .map_err(|e| os_text(&e))?
         .is_file()
     {
         return Err(NOT_A_FILE.to_owned());
     }
+    Ok(())
+}
+
+fn copy_blocking(root: &Path, source: &Path, destination: &LibraryPath) -> Result<(), String> {
+    regular_file(source)?;
     if !root.is_dir() {
         return Err(MISSING_ROOT.to_owned());
     }
@@ -107,9 +112,12 @@ impl TagReader for DiskTags {
 
 /// Only a failure to open the file is an error; a `lofty` failure reads as no tags.
 fn tags_blocking(file: &Path) -> Result<TrackTags, String> {
+    regular_file(file)?;
     let opened = File::open(file).map_err(|e| os_text(&e))?;
-    let probe =
-        Probe::new(BufReader::new(opened)).options(ParseOptions::new().read_properties(false));
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false);
+    let probe = Probe::new(BufReader::new(opened)).options(options);
     let Ok(guessed) = probe.guess_file_type() else {
         return Ok(TrackTags::default());
     };
@@ -364,6 +372,7 @@ mod tests {
         frame
     }
 
+    // The fixtures carry no real audio, so they read only with property reading off.
     fn mp3_with(frames: &[(&str, &str)]) -> Vec<u8> {
         let mut body = Vec::new();
         for (id, text) in frames {
@@ -460,13 +469,29 @@ mod tests {
             .tags(&dir.path().join("gone.flac"))
             .await
             .expect_err("missing");
-        assert!(matches!(err, Error::Library(_)));
-        let message = err.to_string();
-        assert_eq!(
-            message,
-            "Library write failed: No such file or directory (os error 2)"
-        );
+        let Error::Library(message) = err else {
+            unreachable!("expected a Library error");
+        };
+        assert_eq!(message, "No such file or directory (os error 2)");
         assert!(!message.contains(dir.path().to_str().expect("utf8")));
         assert!(!message.contains("gone"));
+    }
+
+    #[tokio::test]
+    async fn tags_of_something_other_than_a_regular_file_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = dir.path().join("a directory");
+        fs::create_dir(&directory).expect("directory");
+        let target = dir.path().join("target.flac");
+        fs::write(&target, flac_with(&["TITLE=Airbag"])).expect("target");
+        let link = dir.path().join("a link");
+        symlink(&target, &link).expect("symlink");
+        for (row, file) in [("directory", directory), ("symlink", link)] {
+            let err = DiskTags.tags(&file).await.expect_err(row);
+            let Error::Library(message) = err else {
+                unreachable!("{row}: expected a Library error");
+            };
+            assert_eq!(message, NOT_A_FILE, "{row}");
+        }
     }
 }
