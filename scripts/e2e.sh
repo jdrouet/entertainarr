@@ -485,6 +485,21 @@ expect_status 201 "$s" "subscribe to a second Person"
 sleep 1
 seen=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "person: final adds request"
 [ "$seen" = "$credit_adds" ] || fail "person: Movie 10 was added again: $seen, want $credit_adds"
+# Removing Person 21 keeps Movies 10 and 11, which are directly subscribed.
+s=$(req GET /api/person-subscriptions -H "cookie: $bob_cookie") || fail "person list request"
+expect_status 200 "$s" "person list"
+[ "$(cat "$dir/b")" = '[{"tmdb_id":22,"name":"Stub Actor"},{"tmdb_id":21,"name":"Stub Director"}]' ] || fail "person list: unexpected body: $(cat "$dir/b")"
+s=$(req DELETE /api/person-subscriptions/21 -H "cookie: $bob_cookie" -H "$json") || fail "person removal request"
+expect_status 204 "$s" "person removal"
+s=$(req GET /api/movie-subscriptions -H "cookie: $carol_cookie") || fail "movie list after the Person removal request"
+expect_status 200 "$s" "movie list after the Person removal"
+for id in 10 11; do
+  [ "$(grep -oF "\"tmdb_id\":$id," "$dir/b" | wc -l)" = 1 ] || fail "Movie $id is not listed once after the Person removal: $(cat "$dir/b")"
+done
+[ "$(curl -s --max-time 5 "http://$dstub/stub/adds")" = "$seen" ] || fail "the Person removal changed the adds"
+s=$(req GET /api/person-subscriptions -H "cookie: $bob_cookie") || fail "person list after removal request"
+expect_status 200 "$s" "person list after removal"
+[ "$(cat "$dir/b")" = '[{"tmdb_id":22,"name":"Stub Actor"}]' ] || fail "person list after removal: unexpected body: $(cat "$dir/b")"
 stop
 
 # The refresh schedule runs on its own stubs and database. A first start waits a full day and an
@@ -595,6 +610,26 @@ done
 sleep 1
 [ "$(person_requests)" = "$((people_seen + 1))" ] || fail "the overdue refresh did not read Person 22 exactly once"
 [ "$(search_requests)" = "$searches" ] || fail "the movie refresh pass searched"
+# Removing the only Person covering unreleased Movie 12 drops it, keeps the direct Movie 13 and starts no download.
+adds=$(curl -s --max-time 5 "http://$xstub/stub/adds") || fail "adds request before the Person removal"
+s=$(req GET /api/person-subscriptions -H "cookie: $cookie") || fail "person list request"
+expect_status 200 "$s" "person list"
+[ "$(cat "$dir/b")" = '[{"tmdb_id":22,"name":"Stub Actor"}]' ] || fail "person list: unexpected body: $(cat "$dir/b")"
+s=$(req DELETE /api/person-subscriptions/22 -H "cookie: $cookie" -H "$json") || fail "person removal request"
+expect_status 204 "$s" "person removal"
+s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "movie list after the Person removal request"
+expect_status 200 "$s" "movie list after the Person removal"
+if grep -qF '"tmdb_id":12,' "$dir/b"; then fail "Movie 12 is listed after its only Person was removed: $(cat "$dir/b")"; fi
+[ "$(grep -oF '"tmdb_id":13,' "$dir/b" | wc -l)" = 1 ] || fail "Movie 13 is not listed once after the Person removal: $(cat "$dir/b")"
+for id in 22 0; do
+  s=$(req DELETE "/api/person-subscriptions/$id" -H "cookie: $cookie" -H "$json") || fail "second person removal request"
+  expect_status 404 "$s" "person removal of $id"
+  [ "$(cat "$dir/b")" = '{"error":"unknown Person"}' ] || fail "person removal of $id: unexpected body: $(cat "$dir/b")"
+done
+s=$(req GET /api/person-subscriptions -H "cookie: $cookie") || fail "person list after removal request"
+expect_status 200 "$s" "person list after removal"
+[ "$(cat "$dir/b")" = '[]' ] || fail "person list after removal: unexpected body: $(cat "$dir/b")"
+[ "$(curl -s --max-time 5 "http://$xstub/stub/adds")" = "$adds" ] || fail "the Person removal changed the adds"
 stop
 
 # A search 61 s old is overdue under a 60 s interval, so it runs once at start, without pausing, and skips the Sent S01E01. The refresh

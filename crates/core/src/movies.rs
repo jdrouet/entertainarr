@@ -318,7 +318,7 @@ impl<M: Metadata, S: MovieStore + PersonStore, I: Indexer, C: TorrentClient, P: 
 
     /// Subscribes to a Person: stores the Movies of their Credits the source knows, without a
     /// direct Subscription. The task searches each Released stored Movie in ascending id order,
-    /// awaiting the pause after each search that ran.
+    /// awaiting the pause after each search that ran. A Movie no longer stored is skipped.
     ///
     /// # Errors
     /// `UnknownPerson` if the source has no such Person, a metadata error on the Person or any
@@ -354,13 +354,39 @@ impl<M: Metadata, S: MovieStore + PersonStore, I: Indexer, C: TorrentClient, P: 
         let stored: Vec<TmdbId> = movies.iter().map(|m| m.summary.id).collect();
         Ok(Subscribed::Created(Some(async move {
             for movie in stored {
-                if let Some(search) = downloads.search(movie).await? {
+                let search = match downloads.search(movie).await {
+                    Ok(search) => search,
+                    Err(Error::UnknownMovie) => continue,
+                    Err(error) => return Err(error),
+                };
+                if let Some(search) = search {
                     search.await?;
                     pause.pause().await;
                 }
             }
             Ok(())
         })))
+    }
+
+    /// Each subscribed Person's id and name, ordered by name, then id.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn subscribed_people(&self) -> Result<Vec<(TmdbId, String)>, Error> {
+        self.store.subscribed_people().await
+    }
+
+    /// Unsubscribes from a Person, deleting it and the Movies no other Subscription covers, unless
+    /// In Library or with a sent download (ADR-0011). No file is deleted.
+    ///
+    /// # Errors
+    /// `UnknownPerson` if not subscribed, or a store error.
+    pub async fn unsubscribe_person(&self, id: TmdbId) -> Result<(), Error> {
+        if self.store.delete_person(id).await? {
+            Ok(())
+        } else {
+            Err(Error::UnknownPerson)
+        }
     }
 
     /// Adds the Movies of each subscribed Person's new Credits, without starting a search; the
@@ -1945,6 +1971,88 @@ mod tests {
         assert!(matches!(result, Err(Error::Store)));
         assert!(rig.store.rows.lock().expect("lock").is_empty());
         assert!(rig.store.people.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn unsubscribing_a_person_removes_only_that_person() {
+        let metadata = credits_metadata();
+        let rig = person_rig();
+        let movies = movies_on(&metadata, &rig);
+        block_on(movies.subscribe_person(tmdb(21))).expect("subscribe");
+        block_on(movies.subscribe_person(tmdb(22))).expect("subscribe");
+        assert!(block_on(movies.unsubscribe_person(tmdb(21))).is_ok());
+        let left: Vec<_> = rig
+            .store
+            .people
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(left, [tmdb(22)]);
+        assert!(matches!(
+            block_on(movies.unsubscribe_person(tmdb(21))),
+            Err(Error::UnknownPerson)
+        ));
+    }
+
+    #[test]
+    fn a_failed_person_removal_is_a_store_error() {
+        let store = FakeMovieStore {
+            fail_writes: true,
+            ..Default::default()
+        };
+        let rig = rig_with(Vec::new(), store, fixed);
+        let result = block_on(movies_on(&credits_metadata(), &rig).unsubscribe_person(tmdb(21)));
+        assert!(matches!(result, Err(Error::Store)));
+    }
+
+    #[test]
+    fn subscribed_people_come_from_the_store() {
+        let cases = [
+            (
+                "listed",
+                false,
+                Some(vec![(1, "Ann"), (2, "Ann"), (3, "Bob")]),
+            ),
+            ("failing store", true, None),
+        ];
+        for (case, fail_list, expected) in cases {
+            let store = FakeMovieStore {
+                fail_list,
+                ..Default::default()
+            };
+            for (id, name) in [(3, "Bob"), (2, "Ann"), (1, "Ann")] {
+                block_on(store.insert_person(tmdb(id), name, None, &[])).expect("insert");
+            }
+            let rig = rig_with(Vec::new(), store, fixed);
+            let result = block_on(movies_on(&credits_metadata(), &rig).subscribed_people());
+            match expected {
+                Some(list) => {
+                    let want: Vec<_> = list.iter().map(|&(i, n)| (tmdb(i), n.to_owned())).collect();
+                    assert_eq!(result.expect("list"), want, "{case}");
+                }
+                None => assert!(matches!(result, Err(Error::Store)), "{case}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_person_task_skips_a_movie_no_longer_stored() {
+        let rig = rig_with(vec![stub(15)], FakeMovieStore::default(), fixed);
+        one_offer(&rig);
+        let movies = Movies::new(
+            credits_metadata(),
+            FakeMovieStore::default(),
+            Arc::clone(&rig.downloads),
+            NoPause,
+        );
+        let Ok(Subscribed::Created(Some(task))) = block_on(movies.subscribe_person(tmdb(21)))
+        else {
+            unreachable!("subscribing started a task");
+        };
+        assert!(block_on(task).is_ok());
+        assert_eq!(queried(&rig), [tmdb(15)]);
     }
 
     fn refresh_rig(people: &[(u32, &[u32])], rows: Vec<Movie>, store: FakeMovieStore) -> Rig {
