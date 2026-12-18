@@ -900,6 +900,39 @@ impl WatchedStore for Sqlite {
         }
         tx.commit().await.map_err(store_err)
     }
+
+    async fn watched_movies(&self, user: UserId) -> Result<Vec<TmdbId>, CoreError> {
+        let rows: Vec<(i64,)> =
+            sqlx::query_as("SELECT movie_id FROM movie_watched WHERE user_id = ?1")
+                .bind(user.get())
+                .fetch_all(&self.pool)
+                .await
+                .map_err(store_err)?;
+        rows.into_iter().map(|(id,)| tmdb_id(id)).collect()
+    }
+
+    async fn mark_movie_watched(&self, user: UserId, movie: TmdbId) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO movie_watched (user_id, movie_id) VALUES (?1, ?2) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(user.get())
+        .bind(i64::from(movie.get()))
+        .execute(&self.pool)
+        .await
+        .map_err(store_err)
+        .map(|_| ())
+    }
+
+    async fn unmark_movie_watched(&self, user: UserId, movie: TmdbId) -> Result<(), CoreError> {
+        sqlx::query("DELETE FROM movie_watched WHERE user_id = ?1 AND movie_id = ?2")
+            .bind(user.get())
+            .bind(i64::from(movie.get()))
+            .execute(&self.pool)
+            .await
+            .map_err(store_err)
+            .map(|_| ())
+    }
 }
 
 impl ScheduleStore for Sqlite {
@@ -1030,8 +1063,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 11);
-        assert_eq!(succeeded, 11);
+        assert_eq!(applied, 12);
+        assert_eq!(succeeded, 12);
     }
 
     #[tokio::test]
@@ -3379,5 +3412,137 @@ mod tests {
             .await
             .expect("insert");
         assert!(!again);
+    }
+
+    async fn movie_marks(store: &Sqlite, user: UserId) -> Vec<u32> {
+        let mut ids: Vec<u32> = store
+            .watched_movies(user)
+            .await
+            .expect("watched movies")
+            .into_iter()
+            .map(TmdbId::get)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    async fn watch_movie(store: &Sqlite, user: UserId, id: u32) {
+        store
+            .mark_movie_watched(user, tmdb(id))
+            .await
+            .expect("mark movie");
+    }
+
+    #[tokio::test]
+    async fn movie_watched_marks_are_per_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        watch_movie(&store, alice, 11).await;
+        watch_movie(&store, alice, 12).await;
+        watch_movie(&store, bob, 11).await;
+        mark(&store, alice, 11, &[key(1, 1)]).await;
+        mark(&store, alice, 13, &[key(1, 1)]).await;
+        assert_eq!(movie_marks(&store, alice).await, [11, 12]);
+        assert_eq!(movie_marks(&store, bob).await, [11]);
+    }
+
+    #[tokio::test]
+    async fn marking_a_movie_twice_keeps_one_mark() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        watch_movie(&store, alice, 11).await;
+        watch_movie(&store, alice, 11).await;
+        let path = dir.path().join("db.sqlite");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM movie_watched").await, 1);
+    }
+
+    #[tokio::test]
+    async fn unmarking_a_movie_removes_only_that_mark() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        watch_movie(&store, alice, 11).await;
+        watch_movie(&store, alice, 12).await;
+        watch_movie(&store, bob, 11).await;
+        for _ in 0..2 {
+            store
+                .unmark_movie_watched(alice, tmdb(11))
+                .await
+                .expect("unmark movie");
+            assert_eq!(movie_marks(&store, alice).await, [12]);
+            assert_eq!(movie_marks(&store, bob).await, [11]);
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_user_removes_their_movie_marks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        watch_movie(&store, alice, 11).await;
+        watch_movie(&store, bob, 11).await;
+        assert!(store.delete_user(alice).await.expect("delete"));
+        let path = dir.path().join("db.sqlite");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM movie_watched").await, 1);
+        assert_eq!(movie_marks(&store, bob).await, [11]);
+    }
+
+    #[tokio::test]
+    async fn removing_a_movie_keeps_its_watched_marks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        subscribe_person(&store, 1, &[movie(11, "M", [None; 3])]).await;
+        watch_movie(&store, alice, 11).await;
+        assert!(store.delete_person(tmdb(1)).await.expect("delete person"));
+        assert_eq!(movie_ids(&store).await, Vec::<u32>::new());
+        assert_eq!(movie_marks(&store, alice).await, [11]);
+    }
+
+    #[tokio::test]
+    async fn a_movie_mark_needs_an_existing_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let result = store.mark_movie_watched(UserId::new(99), tmdb(11)).await;
+        assert!(matches!(result, Err(CoreError::Store)));
+        let path = dir.path().join("db.sqlite");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM movie_watched").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_movie_mark_is_a_store_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        let sql = format!(
+            "INSERT INTO movie_watched VALUES ({}, 0), ({}, 4294967307)",
+            alice.get(),
+            bob.get()
+        );
+        raw_exec(&dir.path().join("db.sqlite"), &sql).await;
+        for (case, user) in [("zero", alice), ("beyond u32", bob)] {
+            let read = store.watched_movies(user).await;
+            assert!(matches!(read, Err(CoreError::Store)), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn movie_mark_writes_and_reads_fail_without_their_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        raw_exec(&dir.path().join("db.sqlite"), "DROP TABLE movie_watched").await;
+        let read = store.watched_movies(alice).await.map(|_| ());
+        let marked = store.mark_movie_watched(alice, tmdb(11)).await;
+        let unmark = store.unmark_movie_watched(alice, tmdb(11)).await;
+        for (case, result) in [("read", read), ("mark", marked), ("unmark", unmark)] {
+            assert!(matches!(result, Err(CoreError::Store)), "{case}");
+        }
     }
 }

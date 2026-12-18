@@ -415,10 +415,12 @@ impl Library for FakeLibrary {
 type Marks = Arc<Mutex<BTreeSet<(i64, u32, SeasonNumber, EpisodeNumber)>>>;
 
 /// Marks per User and Show. `watched` answers in reverse (season, number) order and counts
-/// `reads`, so a caller cannot rely on the store's order.
+/// `reads`, and `watched_movies` answers in descending id order, so a caller cannot rely on the
+/// store's order.
 #[derive(Clone, Default)]
 pub(crate) struct FakeWatched {
     pub(crate) marks: Marks,
+    pub(crate) movie_marks: Arc<Mutex<BTreeSet<(i64, u32)>>>,
     pub(crate) reads: Arc<AtomicUsize>,
     pub(crate) fail: bool,
 }
@@ -469,6 +471,39 @@ impl WatchedStore for FakeWatched {
         for (season, number) in episodes {
             marks.remove(&(user.get(), show.get(), *season, *number));
         }
+        Ok(())
+    }
+    async fn watched_movies(&self, user: UserId) -> Result<Vec<TmdbId>, Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(Error::Store);
+        }
+        let marks = self.movie_marks.lock().expect("lock");
+        Ok(marks
+            .iter()
+            .rev()
+            .filter(|(u, _)| *u == user.get())
+            .filter_map(|(_, movie)| TmdbId::new(*movie))
+            .collect())
+    }
+    async fn mark_movie_watched(&self, user: UserId, movie: TmdbId) -> Result<(), Error> {
+        if self.fail {
+            return Err(Error::Store);
+        }
+        self.movie_marks
+            .lock()
+            .expect("lock")
+            .insert((user.get(), movie.get()));
+        Ok(())
+    }
+    async fn unmark_movie_watched(&self, user: UserId, movie: TmdbId) -> Result<(), Error> {
+        if self.fail {
+            return Err(Error::Store);
+        }
+        self.movie_marks
+            .lock()
+            .expect("lock")
+            .remove(&(user.get(), movie.get()));
         Ok(())
     }
 }
