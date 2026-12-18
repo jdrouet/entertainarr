@@ -346,6 +346,49 @@ impl<M: Metadata, S: MovieStore + PersonStore, I: Indexer, C: TorrentClient, P: 
             Ok(())
         })))
     }
+
+    /// Adds the Movies of each subscribed Person's new Credits, without starting a search; the
+    /// periodic search picks up the Released ones. A Person or Credit the source fails on or no
+    /// longer has is skipped.
+    ///
+    /// # Errors
+    /// A store error at once, else the first metadata error after every Person was tried.
+    pub async fn refresh_people(&self) -> Result<(), Error> {
+        let mut failure = None;
+        for (id, covered) in self.store.people().await? {
+            let person = match self.metadata.person(id).await {
+                Ok(Some(person)) => person,
+                Ok(None) => continue,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            let credits: BTreeSet<TmdbId> = person.movies.iter().copied().collect();
+            let mut found = Vec::new();
+            for credit in credits.iter().filter(|c| !covered.contains(c)) {
+                match self.metadata.movie(*credit).await {
+                    Ok(Some(movie)) => found.push(movie),
+                    Ok(None) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            if !found.is_empty() {
+                self.store.cover_movies(id, &found).await?;
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Runs the Movie refresh then the People refresh, the second even if the first failed, and
+    /// returns their errors in that order.
+    pub async fn refresh_all(&self) -> Vec<Error> {
+        let mut errors: Vec<_> = self.refresh().await.err().into_iter().collect();
+        errors.extend(self.refresh_people().await.err());
+        errors
+    }
 }
 
 /// Runs the Episode pass then the Movie pass, the second even if the first failed, and returns
@@ -778,6 +821,9 @@ mod tests {
             Ok(self.people.clone())
         }
         async fn person(&self, id: TmdbId) -> Result<Option<Person>, Error> {
+            if self.failing.contains(&id) {
+                return Err(Error::Metadata);
+            }
             Ok(self.persons.iter().find(|p| p.id == id).cloned())
         }
     }
@@ -1860,6 +1906,192 @@ mod tests {
         assert!(matches!(result, Err(Error::Store)));
         assert!(rig.store.rows.lock().expect("lock").is_empty());
         assert!(rig.store.people.lock().expect("lock").is_empty());
+    }
+
+    fn refresh_rig(people: &[(u32, &[u32])], rows: Vec<Movie>, store: FakeMovieStore) -> Rig {
+        store
+            .people
+            .lock()
+            .expect("lock")
+            .extend(people.iter().map(|&(id, covered)| person(id, covered)));
+        rig_with(rows, store, fixed)
+    }
+
+    fn refresh_metadata(first: Movie) -> FakeMovieMetadata {
+        FakeMovieMetadata {
+            movies: vec![first, stub(12), unreleased(15)],
+            persons: vec![person(22, &[15, 13, 12, 11, 12])],
+            ..Default::default()
+        }
+    }
+
+    fn covers(rig: &Rig, id: u32) -> Vec<TmdbId> {
+        let people = rig.store.people.lock().expect("lock");
+        people
+            .iter()
+            .find(|p| p.id == tmdb(id))
+            .map_or_else(Vec::new, |p| p.movies.clone())
+    }
+
+    fn ids(ids: &[u32]) -> Vec<TmdbId> {
+        ids.iter().map(|&id| tmdb(id)).collect()
+    }
+
+    #[test]
+    fn refresh_adds_the_new_credits_of_a_subscribed_person() {
+        let metadata = refresh_metadata(stub(11));
+        let rig = refresh_rig(
+            &[(21, &[]), (22, &[11])],
+            vec![stub(11)],
+            FakeMovieStore::default(),
+        );
+        assert!(block_on(movies_on(&metadata, &rig).refresh_people()).is_ok());
+        assert_eq!(
+            *rig.store.rows.lock().expect("lock"),
+            [stub(11), stub(12), unreleased(15)]
+        );
+        assert_eq!(covers(&rig, 22), ids(&[11, 12, 15]));
+        assert_eq!(covers(&rig, 21), ids(&[]));
+        assert_eq!(*metadata.asked.lock().expect("lock"), ids(&[12, 13, 15]));
+    }
+
+    #[test]
+    fn refresh_starts_no_search_and_the_periodic_search_picks_up_a_released_new_movie() {
+        let metadata = refresh_metadata(unreleased(11));
+        let rig = refresh_rig(
+            &[(21, &[]), (22, &[11])],
+            vec![unreleased(11)],
+            FakeMovieStore::default(),
+        );
+        one_offer(&rig);
+        assert!(block_on(movies_on(&metadata, &rig).refresh_people()).is_ok());
+        assert_eq!(queried(&rig), ids(&[]));
+        assert_eq!(added(&rig), Vec::new());
+        pass(&rig, &pause(&rig)).expect("pass");
+        assert_eq!(queried(&rig), ids(&[12]));
+    }
+
+    #[test]
+    fn a_person_tmdb_fails_on_is_skipped_and_the_others_still_refreshed() {
+        let metadata = FakeMovieMetadata {
+            failing: vec![tmdb(20)],
+            ..refresh_metadata(stub(11))
+        };
+        let rig = refresh_rig(
+            &[(20, &[]), (21, &[]), (22, &[11])],
+            vec![stub(11)],
+            FakeMovieStore::default(),
+        );
+        let result = block_on(movies_on(&metadata, &rig).refresh_people());
+        assert!(matches!(result, Err(Error::Metadata)));
+        assert_eq!(covers(&rig, 22), ids(&[11, 12, 15]));
+        assert_eq!(
+            *rig.store.rows.lock().expect("lock"),
+            [stub(11), stub(12), unreleased(15)]
+        );
+    }
+
+    #[test]
+    fn a_credit_tmdb_fails_on_is_skipped_and_the_others_stored() {
+        let metadata = FakeMovieMetadata {
+            failing: vec![tmdb(14)],
+            persons: vec![person(22, &[15, 14, 13, 12, 11, 12])],
+            ..refresh_metadata(stub(11))
+        };
+        let rig = refresh_rig(&[(22, &[11])], vec![stub(11)], FakeMovieStore::default());
+        let result = block_on(movies_on(&metadata, &rig).refresh_people());
+        assert!(matches!(result, Err(Error::Metadata)));
+        assert_eq!(
+            *rig.store.rows.lock().expect("lock"),
+            [stub(11), stub(12), unreleased(15)]
+        );
+        assert_eq!(covers(&rig, 22), ids(&[11, 12, 15]));
+        assert_eq!(
+            *metadata.asked.lock().expect("lock"),
+            ids(&[12, 13, 14, 15])
+        );
+    }
+
+    #[test]
+    fn a_person_with_nothing_new_writes_nothing() {
+        let metadata = FakeMovieMetadata {
+            persons: vec![person(22, &[11, 12, 15]), person(23, &[11, 13])],
+            ..refresh_metadata(stub(11))
+        };
+        let store = FakeMovieStore {
+            fail_writes: true,
+            ..Default::default()
+        };
+        let rig = refresh_rig(&[(22, &[11, 12, 15]), (23, &[11])], Vec::new(), store);
+        assert!(block_on(movies_on(&metadata, &rig).refresh_people()).is_ok());
+        assert_eq!(*metadata.asked.lock().expect("lock"), ids(&[13]));
+    }
+
+    #[test]
+    fn a_store_failure_stops_the_people_pass() {
+        let metadata = FakeMovieMetadata {
+            persons: vec![person(22, &[15, 13, 12, 11, 12]), person(23, &[10])],
+            ..refresh_metadata(stub(11))
+        };
+        let listing = FakeMovieStore {
+            fail_list: true,
+            ..Default::default()
+        };
+        let rig = refresh_rig(&[(22, &[11])], vec![stub(11)], listing);
+        let result = block_on(movies_on(&metadata, &rig).refresh_people());
+        assert!(matches!(result, Err(Error::Store)));
+        assert!(metadata.asked.lock().expect("lock").is_empty());
+
+        let writing = FakeMovieStore {
+            fail_writes: true,
+            ..Default::default()
+        };
+        let rig = refresh_rig(&[(22, &[11]), (23, &[])], vec![stub(11)], writing);
+        let result = block_on(movies_on(&metadata, &rig).refresh_people());
+        assert!(matches!(result, Err(Error::Store)));
+        assert_eq!(*metadata.asked.lock().expect("lock"), ids(&[12, 13, 15]));
+    }
+
+    #[test]
+    fn the_daily_refresh_updates_stored_movies_before_adding_new_credits() {
+        let metadata = refresh_metadata(stub(11));
+        let rig = refresh_rig(&[(22, &[11])], vec![stub(11)], FakeMovieStore::default());
+        let errors = block_on(movies_on(&metadata, &rig).refresh_all());
+        assert!(errors.is_empty());
+        assert_eq!(*rig.store.updated.lock().expect("lock"), ids(&[11]));
+        assert_eq!(
+            *metadata.asked.lock().expect("lock"),
+            ids(&[11, 12, 13, 15])
+        );
+        assert_eq!(covers(&rig, 22), ids(&[11, 12, 15]));
+    }
+
+    #[test]
+    fn the_people_refresh_runs_after_a_failed_movie_refresh() {
+        let metadata = refresh_metadata(stub(11));
+        let store = FakeMovieStore {
+            fail_update: true,
+            ..Default::default()
+        };
+        let rig = refresh_rig(&[(22, &[11])], vec![stub(11)], store);
+        let errors = block_on(movies_on(&metadata, &rig).refresh_all());
+        assert!(matches!(errors.as_slice(), [Error::Store]));
+        assert_eq!(covers(&rig, 22), ids(&[11, 12, 15]));
+    }
+
+    #[test]
+    fn the_daily_refresh_returns_both_passes_errors_in_order() {
+        let metadata = FakeMovieMetadata {
+            failing: vec![tmdb(13)],
+            ..refresh_metadata(stub(11))
+        };
+        let store = FakeMovieStore {
+            fail_update: true,
+            ..Default::default()
+        };
+        let rig = refresh_rig(&[(22, &[11])], vec![stub(11)], store);
+        let errors = block_on(movies_on(&metadata, &rig).refresh_all());
+        assert!(matches!(errors.as_slice(), [Error::Store, Error::Metadata]));
     }
 
     #[test]

@@ -490,6 +490,7 @@ stop
 # The refresh schedule runs on its own stubs and database. A first start waits a full day and an
 # overdue refresh runs at once, so the TMDB stub's request log shows when each pass happened.
 cp -r scripts/tmdb-fixtures "$dir/tmdb-schedule"
+sed -i 's|"cast":\[[^]]*\]|"cast":[]|' "$dir/tmdb-schedule/3_person_22.json"
 python3 scripts/tmdb-stub.py "$dir/tmdb-schedule" 2>"$dir/tmdb-schedule.log" >"$dir/tmdb-schedule.out" &
 tpid=$!
 tstub=$(listen_addr "$dir/tmdb-schedule.out" "$tpid" "schedule TMDB stub")
@@ -506,6 +507,7 @@ config="$dir/schedule.toml"
 show_requests() { grep -cF '"GET /3/tv/7 HTTP' "$dir/tmdb-schedule.log" || true; }
 search_requests() { grep -cF 'GET /api/v1/search' "$dir/schedule-download.log" || true; }
 movie_requests() { grep -cF '"GET /3/movie/13?' "$dir/tmdb-schedule.log" || true; }
+person_requests() { grep -cF '"GET /3/person/22?' "$dir/tmdb-schedule.log" || true; }
 # Fails unless the schedule run's list says Movie 13 is "$2" (true or false).
 expect_movie_13() {
   s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$1: movie list request"
@@ -525,6 +527,11 @@ searches=$(search_requests)
 s=$(req POST /api/movie-subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":13}') || fail "schedule movie subscribe request"
 expect_status 201 "$s" "schedule movie subscribe"
 expect_movie_13 "schedule movie subscribe" false
+s=$(req POST /api/person-subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":22}') || fail "schedule person subscribe request"
+expect_status 201 "$s" "schedule person subscribe"
+s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "schedule movie list request"
+expect_status 200 "$s" "schedule movie list"
+if grep -qF '"tmdb_id":12,' "$dir/b"; then fail "Movie 12 is listed before the refresh: $(cat "$dir/b")"; fi
 sleep 1
 [ "$(search_requests)" = "$searches" ] || fail "subscribing to an unreleased Movie searched"
 stop
@@ -533,10 +540,12 @@ stop
 baseline=$(show_requests)
 searches=$(search_requests)
 movies_seen=$(movie_requests)
+people_seen=$(person_requests)
 start
 sleep 1
 [ "$(show_requests)" = "$baseline" ] || fail "a restart refreshed before the day was up"
 [ "$(movie_requests)" = "$movies_seen" ] || fail "a restart refreshed the Movies before the day was up"
+[ "$(person_requests)" = "$people_seen" ] || fail "a restart refreshed the People before the day was up"
 expect_movie_13 "restart before the day was up" false
 [ "$(search_requests)" = "$searches" ] || fail "a restart searched before the interval was up"
 stop
@@ -547,8 +556,10 @@ python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("
 sed -i 's|"release_dates":\[{"type":3|"release_dates":[{"type":4,"release_date":"2020-01-01T00:00:00.000Z"},{"type":3|' "$dir/tmdb-schedule/3_movie_13.json"
 sed -i 's|"name":"Future","air_date":"2099-01-01"|"name":"Future","air_date":"2020-05-08"|' "$dir/tmdb-schedule/3_tv_7_season_1.json"
 sed -i 's|"episodes":\[|"episodes":[{"season_number":2,"episode_number":2,"name":"Second","air_date":"2021-05-08"},|' "$dir/tmdb-schedule/3_tv_7_season_2.json"
+sed -i 's|"cast":\[\]|"cast":[{"id":12,"character":"Lead"}]|' "$dir/tmdb-schedule/3_person_22.json"
 baseline=$(show_requests)
 searches=$(search_requests)
+people_seen=$(person_requests)
 start
 future='"title":"Future","air_date":"2020-05-08"'
 second='"season":2,"number":2,"title":"Second"'
@@ -572,6 +583,17 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [ -n "$released" ] || fail "movie refresh did not run: $(cat "$dir/b")"
+# The overdue refresh adds a Person's new Credit, an unreleased Movie, without starting a search.
+covered=
+for _ in $(seq 50); do
+  s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "person refresh: list request"
+  expect_status 200 "$s" "person refresh: list"
+  if grep -qF '"tmdb_id":12,"title":"Stub Sequel","year":2098,"poster_url":null,"released":false,"in_library":false,"download":null}' "$dir/b"; then covered=1; break; fi
+  sleep 0.1
+done
+[ -n "$covered" ] || fail "the refresh did not add the Person's new Credit: $(cat "$dir/b")"
+sleep 1
+[ "$(person_requests)" = "$((people_seen + 1))" ] || fail "the overdue refresh did not read Person 22 exactly once"
 [ "$(search_requests)" = "$searches" ] || fail "the movie refresh pass searched"
 stop
 

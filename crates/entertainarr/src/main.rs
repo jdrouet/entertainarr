@@ -146,7 +146,7 @@ fn spawn_schedules(
             let movies = Arc::clone(movies);
             move || {
                 let movies = Arc::clone(&movies);
-                async move { movies.refresh().await.err().into_iter().collect() }
+                async move { movies.refresh_all().await }
             }
         },
     ));
