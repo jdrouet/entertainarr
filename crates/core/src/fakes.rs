@@ -765,6 +765,8 @@ pub(crate) struct FakeMetadata {
     /// TVDB id to TMDB id, for `show_by_tvdb`.
     pub(crate) tvdb: BTreeMap<u32, u32>,
     pub(crate) finds: Arc<Mutex<Vec<TvdbId>>>,
+    /// TVDB ids whose find fails.
+    pub(crate) fail_finds: Vec<u32>,
 }
 
 impl Metadata for FakeMetadata {
@@ -800,20 +802,27 @@ impl Metadata for FakeMetadata {
 impl TvdbLookup for FakeMetadata {
     async fn show_by_tvdb(&self, id: TvdbId) -> Result<Option<TmdbId>, Error> {
         self.finds.lock().expect("lock").push(id);
+        if self.fail_finds.contains(&id.get()) {
+            return Err(Error::Metadata);
+        }
         Ok(self.tvdb.get(&id.get()).copied().and_then(TmdbId::new))
     }
 }
 
-/// sonarr port fake: canned series and a call count.
+/// sonarr port fake: canned series, a call count and a failure switch.
 #[derive(Clone, Default)]
 pub(crate) struct FakeSonarr {
     pub(crate) shows: Vec<SonarrShow>,
     pub(crate) calls: Arc<AtomicUsize>,
+    pub(crate) fail: bool,
 }
 
 impl SonarrSource for FakeSonarr {
     async fn shows(&self, _url: &str, _api_key: &str) -> Result<Vec<SonarrShow>, Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(Error::Sonarr);
+        }
         Ok(self.shows.clone())
     }
 }
@@ -829,10 +838,11 @@ type Migrated = Arc<
 >;
 
 /// Answers as the real store does: records each Show's id, Episode numbers and the files of
-/// its Episodes, ignoring other files.
+/// its Episodes, ignoring other files; `fail_id` fails that Show with nothing recorded.
 #[derive(Clone, Default)]
 pub(crate) struct FakeMigrationStore {
     pub(crate) migrated: Migrated,
+    pub(crate) fail_id: Option<u32>,
 }
 
 impl SonarrMigrationStore for FakeMigrationStore {
@@ -841,6 +851,9 @@ impl SonarrMigrationStore for FakeMigrationStore {
         show: &Show,
         files: &[(SeasonNumber, EpisodeNumber, String)],
     ) -> Result<(), Error> {
+        if self.fail_id == Some(show.summary.id.get()) {
+            return Err(Error::Store);
+        }
         let numbers: Vec<_> = show.episodes.iter().map(|e| (e.season, e.number)).collect();
         let files = files
             .iter()
