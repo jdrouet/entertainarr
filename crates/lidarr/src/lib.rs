@@ -6,10 +6,13 @@
 
 use std::time::Duration;
 
-use entertainarr_core::{Error as CoreError, LidarrArtist, LidarrSource, MusicBrainzId};
+use entertainarr_core::{
+    Error as CoreError, LidarrAlbum, LidarrArtist, LidarrSource, MusicBrainzId,
+};
 use reqwest::header::HeaderValue;
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -39,6 +42,26 @@ impl Lidarr {
                 .build()?,
         })
     }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        base: &str,
+        key: &HeaderValue,
+        path: &str,
+    ) -> Result<T, CoreError> {
+        let response = self
+            .client
+            .get(format!("{base}{path}"))
+            .header("x-api-key", key.clone())
+            .send()
+            .await
+            .map_err(|_| CoreError::Lidarr)?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(CoreError::LidarrRefused),
+            status if !status.is_success() => Err(CoreError::Lidarr),
+            _ => response.json().await.map_err(|_| CoreError::Lidarr),
+        }
+    }
 }
 
 impl LidarrSource for Lidarr {
@@ -53,31 +76,41 @@ impl LidarrSource for Lidarr {
         let mut key = HeaderValue::from_str(api_key).map_err(|_| CoreError::InvalidLidarr)?;
         key.set_sensitive(true);
         let base = parsed.as_str().trim_end_matches('/');
-        let response = self
-            .client
-            .get(format!("{base}/api/v1/artist"))
-            .header("x-api-key", key)
-            .send()
-            .await
-            .map_err(|_| CoreError::Lidarr)?;
-        let artists: Vec<ArtistResource> = match response.status() {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(CoreError::LidarrRefused);
-            }
-            status if !status.is_success() => return Err(CoreError::Lidarr),
-            _ => response.json().await.map_err(|_| CoreError::Lidarr)?,
-        };
-        Ok(artists
-            .into_iter()
-            .map(|artist| LidarrArtist {
+        let artists: Vec<ArtistResource> = self.get(base, &key, "/api/v1/artist").await?;
+        let albums: Vec<AlbumResource> = self.get(base, &key, "/api/v1/album").await?;
+        let mut found = Vec::with_capacity(artists.len());
+        for artist in artists {
+            let path = format!("/api/v1/trackfile?artistId={}", artist.id);
+            let files: Vec<TrackFileResource> = self.get(base, &key, &path).await?;
+            let albums = albums
+                .iter()
+                .filter(|album| album.artist_id == artist.id)
+                .filter_map(|album| {
+                    let files: Vec<_> = files
+                        .iter()
+                        .filter(|file| file.album_id == album.id)
+                        .map(|file| file.path.clone())
+                        .collect();
+                    (!files.is_empty()).then(|| LidarrAlbum {
+                        title: album.title.clone().unwrap_or_default(),
+                        id: album
+                            .foreign_album_id
+                            .as_deref()
+                            .and_then(MusicBrainzId::parse),
+                        files,
+                    })
+                })
+                .collect();
+            found.push(LidarrArtist {
                 name: artist.artist_name.unwrap_or_default(),
                 id: artist
                     .foreign_artist_id
                     .as_deref()
                     .and_then(MusicBrainzId::parse),
-                albums: Vec::new(),
-            })
-            .collect())
+                albums,
+            });
+        }
+        Ok(found)
     }
 }
 
@@ -85,8 +118,25 @@ impl LidarrSource for Lidarr {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArtistResource {
+    id: i64,
     artist_name: Option<String>,
     foreign_artist_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumResource {
+    id: i64,
+    artist_id: i64,
+    title: Option<String>,
+    foreign_album_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackFileResource {
+    album_id: i64,
+    path: Option<String>,
 }
 
 #[cfg(test)]
@@ -103,6 +153,19 @@ mod tests {
 
     const KEY: &str = "test-key-not-a-real-one";
     const STEP: Duration = Duration::from_secs(5);
+    // Every artist's albums: 80 is Eight's, 71 has no file.
+    const ALBUMS: &str = r#"[
+        {"id":80,"artistId":8,"title":"One"},
+        {"id":72,"artistId":7,"title":"Two"},
+        {"id":70,"artistId":7,"title":"One","foreignAlbumId":"D74B1B7F-71A5-4011-9441-D0B5E4122711"},
+        {"id":71,"artistId":7,"title":"Three"}
+    ]"#;
+    const SEVEN_FILES: &str = r#"[
+        {"albumId":70,"path":"/music/Seven/One/CD2/01.flac"},
+        {"albumId":72,"path":"/music/Seven/Two/01.flac"},
+        {"albumId":80,"path":"/music/Seven/Gone/01.flac"},
+        {"albumId":70,"path":"/music/Seven/One/CD1/01.flac"}
+    ]"#;
     const ARTISTS: &str = r#"[
         {"id":1,"artistName":"Zulu","foreignArtistId":"a74b1b7f-71a5-4011-9441-d0b5e4122711"},
         {"id":2,"artistName":"Mike","foreignArtistId":"B74B1B7F-71A5-4011-9441-D0B5E4122711"},
@@ -220,6 +283,14 @@ mod tests {
         }
     }
 
+    fn album(title: &str, id: Option<&str>, files: &[Option<&str>]) -> LidarrAlbum {
+        LidarrAlbum {
+            title: title.to_owned(),
+            id: id.map(|id| MusicBrainzId::parse(id).expect("id")),
+            files: files.iter().map(|file| file.map(str::to_owned)).collect(),
+        }
+    }
+
     fn assert_clean(name: &str, result: &Result<Vec<LidarrArtist>, CoreError>, host_port: &str) {
         let error = result.as_ref().expect_err(name);
         let text = format!("{error} {error:?}");
@@ -229,7 +300,9 @@ mod tests {
 
     #[tokio::test]
     async fn artists_carry_their_name_and_musicbrainz_id() {
-        let stub = stub(vec![reply(200, ARTISTS)]).await;
+        let mut replies = vec![reply(200, ARTISTS), reply(200, "[]")];
+        replies.extend((0..5).map(|_| reply(200, "[]")));
+        let stub = stub(replies).await;
         let found = artists(&stub.base_url, KEY).await.expect("artists");
         let expected = [
             artist("Zulu", Some("a74b1b7f-71a5-4011-9441-d0b5e4122711")),
@@ -241,12 +314,96 @@ mod tests {
         assert_eq!(found, expected);
         let heads = stub.finish().await;
         let targets: Vec<_> = heads.iter().map(|head| target(head)).collect();
-        assert_eq!(targets, ["/api/v1/artist"]);
+        let files = (1..=5).map(|id| format!("/api/v1/trackfile?artistId={id}"));
+        let expected: Vec<_> = ["/api/v1/artist", "/api/v1/album"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(files)
+            .collect();
+        assert_eq!(targets, expected);
+    }
+
+    #[tokio::test]
+    async fn artists_carry_their_albums_with_track_files() {
+        let stub = stub(vec![
+            reply(
+                200,
+                r#"[{"id":7,"artistName":"Seven"},{"id":8,"artistName":"Eight"}]"#,
+            ),
+            reply(200, ALBUMS),
+            reply(200, SEVEN_FILES),
+            reply(200, r#"[{"albumId":80,"path":"/music/Eight/One/01.flac"}]"#),
+        ])
+        .await;
+        let found = artists(&stub.base_url, KEY).await.expect("artists");
+        let expected = [
+            LidarrArtist {
+                albums: vec![
+                    album("Two", None, &[Some("/music/Seven/Two/01.flac")]),
+                    album(
+                        "One",
+                        Some("d74b1b7f-71a5-4011-9441-d0b5e4122711"),
+                        &[
+                            Some("/music/Seven/One/CD2/01.flac"),
+                            Some("/music/Seven/One/CD1/01.flac"),
+                        ],
+                    ),
+                ],
+                ..artist("Seven", None)
+            },
+            LidarrArtist {
+                albums: vec![album("One", None, &[Some("/music/Eight/One/01.flac")])],
+                ..artist("Eight", None)
+            },
+        ];
+        assert_eq!(found, expected);
+        let heads = stub.finish().await;
+        let targets: Vec<_> = heads.iter().map(|head| target(head)).collect();
+        assert_eq!(
+            targets,
+            [
+                "/api/v1/artist",
+                "/api/v1/album",
+                "/api/v1/trackfile?artistId=7",
+                "/api/v1/trackfile?artistId=8",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_album_fields_read_as_empty() {
+        let stub = stub(vec![
+            reply(200, r#"[{"id":1}]"#),
+            reply(
+                200,
+                r#"[{"id":10,"artistId":1},{"id":11,"artistId":1,"foreignAlbumId":"x"}]"#,
+            ),
+            reply(
+                200,
+                r#"[{"albumId":10},{"albumId":11,"path":"/music/a.flac"}]"#,
+            ),
+        ])
+        .await;
+        let found = artists(&stub.base_url, KEY).await.expect("artists");
+        let expected = LidarrArtist {
+            albums: vec![
+                album("", None, &[None]),
+                album("", None, &[Some("/music/a.flac")]),
+            ],
+            ..artist("", None)
+        };
+        assert_eq!(found, [expected]);
+        stub.finish().await;
     }
 
     #[tokio::test]
     async fn api_key_goes_in_the_header_only() {
-        let stub = stub(vec![reply(200, "[]")]).await;
+        let stub = stub(vec![
+            reply(200, r#"[{"id":3}]"#),
+            reply(200, "[]"),
+            reply(200, "[]"),
+        ])
+        .await;
         let url = format!("{}/lidarr/", stub.base_url);
         artists(&url, KEY).await.expect("artists");
         let heads = stub.finish().await;
@@ -257,20 +414,51 @@ mod tests {
             assert!(!lowered.contains("apikey"), "{head}");
         }
         let targets: Vec<_> = heads.iter().map(|head| target(head)).collect();
-        assert_eq!(targets, ["/lidarr/api/v1/artist"]);
+        assert_eq!(
+            targets,
+            [
+                "/lidarr/api/v1/artist",
+                "/lidarr/api/v1/album",
+                "/lidarr/api/v1/trackfile?artistId=3",
+            ]
+        );
     }
 
     #[tokio::test]
     async fn failures_name_no_secret() {
-        let rows: [(&str, Vec<Reply>, bool); 6] = [
+        let rows: [(&str, Vec<Reply>, bool); 10] = [
             ("401", vec![reply(401, "[]")], true),
             ("403", vec![reply(403, "[]")], true),
             ("500", vec![reply(500, "[]")], false),
-            ("404", vec![reply(404, "[]")], false),
+            ("album 404", vec![reply(200, "[]"), reply(404, "[]")], false),
             ("not json", vec![reply(200, "not json")], false),
             (
                 "object",
                 vec![reply(200, r#"{"id":1,"artistName":"Zulu"}"#)],
+                false,
+            ),
+            ("album 401", vec![reply(200, "[]"), reply(401, "[]")], true),
+            (
+                "album object",
+                vec![reply(200, "[]"), reply(200, r#"{"id":1}"#)],
+                false,
+            ),
+            (
+                "files 401",
+                vec![
+                    reply(200, r#"[{"id":1}]"#),
+                    reply(200, "[]"),
+                    reply(401, "[]"),
+                ],
+                true,
+            ),
+            (
+                "files object",
+                vec![
+                    reply(200, r#"[{"id":1}]"#),
+                    reply(200, "[]"),
+                    reply(200, "{}"),
+                ],
                 false,
             ),
         ];
@@ -287,6 +475,18 @@ mod tests {
             assert!(as_expected, "{name}: {result:?}");
             assert_clean(name, &result, &host_port);
         }
+
+        // The first artist's files fail, so the second artist's are never asked for.
+        let halted = stub(vec![
+            reply(200, r#"[{"id":1},{"id":2}]"#),
+            reply(200, "[]"),
+            reply(200, "not json"),
+            reply(200, "[]"),
+        ])
+        .await;
+        let result = artists(&halted.base_url, KEY).await;
+        assert!(matches!(result, Err(CoreError::Lidarr)), "stop");
+        assert_eq!(halted.abort().len(), 3, "stop");
 
         let other = stub(vec![reply(200, "[]")]).await;
         let location = format!("{}/api/v1/artist", other.base_url);
