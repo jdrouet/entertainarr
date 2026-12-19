@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= spid= dpid= tpid= xpid= mpid= log= addr= base=
+n=0 pid= spid= dpid= tpid= xpid= mpid= opid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
@@ -10,6 +10,7 @@ cleanup() {
   [ -z "${tpid:-}" ] || kill "$tpid" 2>/dev/null || true
   [ -z "${xpid:-}" ] || kill "$xpid" 2>/dev/null || true
   [ -z "${mpid:-}" ] || kill "$mpid" 2>/dev/null || true
+  [ -z "${opid:-}" ] || kill "$opid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -40,7 +41,7 @@ app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
 # Extra arguments are env assignments for this start; $config picks the file.
 start() {
   log="$dir/log.$((++n))"
-  ENTERTAINARR_CONFIG="${config:-$dir/config.toml}" "${app_env[@]}" "$@" "$bin" 2>"$log" &
+  ENTERTAINARR_CONFIG="${config:-$dir/config.toml}" "${app_env[@]}" "$@" "$bin" 2>"$log" >"$log.out" &
   pid=$!
   addr=
   for _ in $(seq 50); do
@@ -903,5 +904,78 @@ tail -n +"$((mb_lines + 1))" "$dir/musicbrainz-stub.log" | grep -qE '"GET /ws/2/
 [ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "Movie import left a temporary file"
 [ "$(sha256sum "$movie_release/Stub.Pending.2020.1080p.WEB.mkv")" = "$movie_sum" ] || fail "Movie import changed the source"
 stop
+
+# The sonarr Migration runs on its own database. The stub serves fixtures only for the key in the X-Api-Key
+# header; every response, the app's logs and the database are checked for both keys.
+sonarr_key=e2e-sonarr-key
+wrong_key=e2e-wrong-sonarr-key
+python3 scripts/sonarr-stub.py 2>"$dir/sonarr-stub.log" >"$dir/sonarr-stub.out" &
+opid=$!
+ostub=$(listen_addr "$dir/sonarr-stub.out" "$opid" "sonarr stub")
+s=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H "X-Api-Key: $sonarr_key" "http://$ostub/api/v3/series?apikey=$sonarr_key") || fail "sonarr stub: key in the query request"
+expect_status 400 "$s" "sonarr stub with the key in the query"
+no_key() { if grep -qF -e "$sonarr_key" -e "$wrong_key" "$dir/h" "$dir/b"; then fail "$1: a response echoes a sonarr key"; fi; }
+sed "s|^database = .*|database = \"$dir/sonarr.sqlite\"|" "$dir/config.toml" >"$dir/sonarr.toml"
+config="$dir/sonarr.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "sonarr sign-in request"
+expect_status 204 "$s" "sonarr sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the sonarr run"
+s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d '{"username":"dave","password":"dave pw"}') || fail "create dave request"
+expect_status 201 "$s" "create dave"
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"dave","password":"dave pw"}') || fail "dave sign-in request"
+expect_status 204 "$s" "dave sign-in"
+dave_cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$dave_cookie" ] || fail "no session cookie for dave"
+run="{\"url\":\"http://$ostub\",\"api_key\":\"$sonarr_key\",\"from\":\"/sonarr/tv\",\"to\":\"$dir/library\"}"
+s=$(req POST /api/sonarr-migration -H "cookie: $dave_cookie" -H "$json" -d "$run") || fail "dave migration request"
+no_key "dave migration"
+expect_status 403 "$s" "dave migration"
+[ "$(cat "$dir/b")" = '{"error":"only the Admin may do this"}' ] || fail "dave migration: unexpected body: $(cat "$dir/b")"
+s=$(req POST /api/sonarr-migration -H "cookie: $cookie" -H "$json" -d "${run/$sonarr_key/$wrong_key}") || fail "wrong key migration request"
+no_key "wrong key migration"
+expect_status 400 "$s" "wrong key migration"
+[ "$(cat "$dir/b")" = '{"error":"sonarr refused the API key"}' ] || fail "wrong key migration: unexpected body: $(cat "$dir/b")"
+# Stub Show maps through TVDB 81189 to Show 7; its 1x9 file has no TMDB Episode. A second run changes nothing.
+report='{"migrated":1,"not_migrated":[{"title":"Elsewhere Show","reason":"outside_library"},{"title":"Unmappable Show","reason":"no_tmdb_show"}],"unmatched":[{"title":"Stub Show","episodes":[{"season":1,"number":9}]}]}'
+migrated='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":null,"watched":false,"next":false}]'
+for round in first second; do
+  s=$(req POST /api/sonarr-migration -H "cookie: $cookie" -H "$json" -d "$run") || fail "$round migration request"
+  no_key "$round migration"
+  expect_status 200 "$s" "$round migration"
+  [ "$(cat "$dir/b")" = "$report" ] || fail "$round migration: unexpected body: $(cat "$dir/b")"
+  s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "$round migration: subscriptions request"
+  expect_status 200 "$s" "$round migration: subscriptions"
+  [ "$(cat "$dir/b")" = "[$show]" ] || fail "$round migration: Show 7 is not the one Subscription: $(cat "$dir/b")"
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "$round migration: episodes request"
+  expect_status 200 "$s" "$round migration: episodes"
+  [ "$(cat "$dir/b")" = "$migrated" ] || fail "$round migration: unexpected episodes: $(cat "$dir/b")"
+done
+stop
+paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{s}x{n}={p}" for s, n, p in sqlite3.connect(sys.argv[1]).execute("SELECT season, number, library_path FROM episodes WHERE library_path IS NOT NULL ORDER BY season, number")))' "$dir/sonarr.sqlite") || fail "library_path query"
+[ "$paths" = "1x1=$dir/library/Stub Show/Season 01/Stub Show - S01E01.mkv|1x2=$dir/library/Stub Show/Season 01/Stub Show - S01E02.mkv" ] || fail "unexpected library_path rows: $paths"
+# An overdue search runs once at start. The download stub offers S01E01, so searching it would change its
+# download and the stub's adds; S02E01, searched after it, shows the pass ran.
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/sonarr.sqlite" search || fail "the sonarr start did not record the search schedule"
+adds=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the sonarr search"
+searched=${migrated/'"status":"wanted","download":null'/'"status":"wanted","download":{"state":"not_found","searched_at":0}'}
+start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
+seen=
+for _ in $(seq 50); do
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "sonarr search: episodes request"
+  expect_status 200 "$s" "sonarr search: episodes"
+  seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "sonarr search: sed failed"
+  [ "$seen" != "$searched" ] || break
+  sleep 0.1
+done
+[ "$seen" = "$searched" ] || fail "sonarr search: episodes did not settle: $seen"
+[ "$(curl -s --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "the sonarr search sent a migrated Episode"
+stop
+# Exit 1 is "no match": a missing file (exit 2) must not pass as clean.
+status=0
+grep -qaF -e "$sonarr_key" -e "$wrong_key" "$dir"/log.* "$dir"/sonarr.sqlite* || status=$?
+[ "$status" = 1 ] || fail "an app log or the database holds a sonarr key (grep exit $status)"
+config=
 
 echo "e2e: ok"
