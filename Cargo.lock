@@ -357,6 +357,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "entertainarr-lidarr"
+version = "0.1.0"
+dependencies = [
+ "entertainarr-core",
+ "reqwest",
+ "serde",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "entertainarr-musicbrainz"
 version = "0.1.0"
 dependencies = [
