@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::{EpisodeNumber, Error, SeasonNumber, TvdbId};
+use crate::{EpisodeNumber, Error, SeasonNumber, Show, TvdbId};
 
 /// A sonarr series and the Episodes it has a file for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,18 @@ pub trait SonarrSource: Send + Sync + 'static {
         url: &str,
         api_key: &str,
     ) -> impl Future<Output = Result<Vec<SonarrShow>, Error>> + Send;
+}
+
+/// Port to the store a sonarr Migration writes to.
+pub trait SonarrMigrationStore: Send + Sync + 'static {
+    /// Atomically subscribes to `show` unless stored, adds or refreshes its Episodes, and puts each
+    /// file's Episode in the Library at that path unless it is there already; other files are ignored.
+    /// Returns [`Error::Store`], with nothing changed, if the store cannot be written.
+    fn migrate_show(
+        &self,
+        show: &Show,
+        files: &[(SeasonNumber, EpisodeNumber, String)],
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// The sonarr an Admin enters for one Migration run; it is never stored.
