@@ -1,6 +1,52 @@
 //! The sonarr Migration: sonarr's Shows and the Episode files it has on disk.
 
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
+
+use crate::{EpisodeNumber, Error, SeasonNumber, TvdbId};
+
+/// A sonarr series and the Episodes it has a file for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SonarrShow {
+    pub title: String,
+    pub tvdb_id: Option<TvdbId>,
+    pub files: Vec<SonarrFile>,
+}
+
+/// An Episode sonarr has a file for; `path` is `None` when sonarr gives none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SonarrFile {
+    pub season: SeasonNumber,
+    pub number: EpisodeNumber,
+    pub path: Option<String>,
+}
+
+/// Port to a running sonarr, reached with the credentials of one run.
+pub trait SonarrSource: Send + Sync + 'static {
+    /// Every series in sonarr's order, each with the Episodes it has a file for.
+    /// # Errors
+    /// [`Error::InvalidSonarr`], [`Error::SonarrRefused`] or [`Error::Sonarr`].
+    fn shows(
+        &self,
+        url: &str,
+        api_key: &str,
+    ) -> impl Future<Output = Result<Vec<SonarrShow>, Error>> + Send;
+}
+
+/// The sonarr an Admin enters for one Migration run; it is never stored.
+pub struct SonarrRequest<'a> {
+    pub url: &'a str,
+    pub api_key: &'a str,
+}
+
+impl fmt::Debug for SonarrRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SonarrRequest")
+            .field("url", &"<redacted>")
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
 
 /// Replaces sonarr's path prefix with entertainarr's, for a sonarr that mounts the Library elsewhere.
 #[derive(Debug)]
@@ -195,5 +241,32 @@ mod tests {
                 "row ({from:?}, {to:?}) is refused"
             );
         }
+    }
+
+    #[test]
+    fn sonarr_request_debug_hides_the_url_and_key() {
+        let req = SonarrRequest {
+            url: "http://user:hunter2@sonarr.example:8989",
+            api_key: "secret-key",
+        };
+        let out = format!("{req:?}");
+        for hidden in ["secret-key", "sonarr.example", "hunter2"] {
+            assert!(!out.contains(hidden), "{hidden} is hidden");
+        }
+        assert!(out.contains("<redacted>"));
+        assert!(out.contains("SonarrRequest"));
+    }
+
+    #[test]
+    fn sonarr_errors_name_no_value() {
+        assert_eq!(
+            Error::InvalidSonarr.to_string(),
+            "sonarr needs an http(s) URL with a host and an API key"
+        );
+        assert_eq!(
+            Error::SonarrRefused.to_string(),
+            "sonarr refused the API key"
+        );
+        assert_eq!(Error::Sonarr.to_string(), "sonarr failed");
     }
 }

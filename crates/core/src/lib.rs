@@ -49,7 +49,9 @@ pub use shows::{
     SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
     TvdbId, TvdbLookup,
 };
-pub use sonarr_migration::{PathMapping, library_file};
+pub use sonarr_migration::{
+    PathMapping, SonarrFile, SonarrRequest, SonarrShow, SonarrSource, library_file,
+};
 pub use watched::{EpisodeView, WatchedStore, Watching};
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
@@ -133,6 +135,15 @@ pub enum Error {
     /// The Admin is not a User and has no Watched marks.
     #[error("only a User has Watched marks")]
     NotAUser,
+    /// sonarr's URL or API key is unusable.
+    #[error("sonarr needs an http(s) URL with a host and an API key")]
+    InvalidSonarr,
+    /// sonarr refused the API key.
+    #[error("sonarr refused the API key")]
+    SonarrRefused,
+    /// sonarr failed or answered something unreadable.
+    #[error("sonarr failed")]
+    Sonarr,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
