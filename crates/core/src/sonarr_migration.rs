@@ -717,34 +717,40 @@ mod tests {
 
     #[test]
     fn a_failure_stops_the_migration_and_keeps_earlier_series() {
-        let rows = [
-            ("sonarr", Error::Sonarr, vec![]),
-            ("find", Error::Metadata, vec![1396]),
-            ("show", Error::Metadata, vec![1396]),
-            ("store", Error::Store, vec![1396]),
+        type Setup = fn(&mut FakeSonarr, &mut FakeMetadata, &mut FakeMigrationStore);
+        let rows: [(&str, Error, Vec<u32>, Setup); 4] = [
+            ("sonarr", Error::Sonarr, vec![], |s, _, _| {
+                s.fail = true;
+            }),
+            ("find", Error::Metadata, vec![1396], |_, m, _| {
+                m.fail_finds = vec![393_189];
+            }),
+            ("show", Error::Metadata, vec![1396], |_, m, _| {
+                m.fail_ids = vec![83867];
+            }),
+            ("store", Error::Store, vec![1396], |_, _, st| {
+                st.fail_id = Some(83867);
+            }),
         ];
-        for (label, want, want_stored) in rows {
+        for (label, want, want_stored, setup) in rows {
             let mut sonarr = FakeSonarr {
                 shows: vec![
                     series("Breaking Bad", 81189, vec![file(1, 1, Some("/tv/bb.mkv"))]),
                     series("Andor", 393_189, vec![file(1, 1, Some("/tv/andor.mkv"))]),
+                    series("Chernobyl", 360_893, vec![file(1, 1, Some("/tv/ch.mkv"))]),
                 ],
                 ..FakeSonarr::default()
             };
             let mut metadata = metadata(
-                &[(81189, 1396), (393_189, 83867)],
+                &[(81189, 1396), (393_189, 83867), (360_893, 87108)],
                 vec![
                     tmdb_show(1396, "Breaking Bad", &[(1, 1)]),
                     tmdb_show(83867, "Andor", &[(1, 1)]),
+                    tmdb_show(87108, "Chernobyl", &[(1, 1)]),
                 ],
             );
             let mut store = FakeMigrationStore::default();
-            match label {
-                "sonarr" => sonarr.fail = true,
-                "find" => metadata.fail_finds = vec![393_189],
-                "show" => metadata.fail_ids = vec![83867],
-                _ => store.fail_id = Some(83867),
-            }
+            setup(&mut sonarr, &mut metadata, &mut store);
 
             let result = run(&metadata, &store, &sonarr, &admin());
 
@@ -754,6 +760,15 @@ mod tests {
                 "row {label}: error"
             );
             assert_eq!(stored_ids(&store), want_stored, "row {label}: stored ids");
+            assert!(
+                metadata
+                    .finds
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .all(|id| id.get() != 360_893),
+                "row {label}: stopped before the next series"
+            );
             if label == "sonarr" {
                 assert!(
                     metadata.finds.lock().expect("lock").is_empty(),
