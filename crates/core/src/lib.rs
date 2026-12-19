@@ -47,6 +47,7 @@ pub use schedule::{Job, Schedule, ScheduleStore};
 pub use shows::{
     AirDate, CountryCode, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata,
     SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
+    TvdbId, TvdbLookup,
 };
 pub use sonarr_migration::{PathMapping, library_file};
 pub use watched::{EpisodeView, WatchedStore, Watching};
