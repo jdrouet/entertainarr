@@ -89,7 +89,7 @@ pub enum Error {
     #[error("unknown user")]
     UnknownUser,
     /// The caller is not the Admin.
-    #[error("only the Admin may manage Users")]
+    #[error("only the Admin may do this")]
     Forbidden,
     /// The session or user store failed.
     #[error("store failed")]
@@ -262,11 +262,11 @@ impl Principal {
         matches!(self, Self::Admin(_))
     }
 
-    /// Only the Admin manages Users.
+    /// Only the Admin manages Users and runs a sonarr Migration.
     ///
     /// # Errors
     /// Returns [`Error::Forbidden`] for a User.
-    pub fn authorize_user_management(&self) -> Result<(), Error> {
+    pub fn authorize_admin(&self) -> Result<(), Error> {
         if self.is_admin() {
             Ok(())
         } else {
@@ -478,7 +478,7 @@ impl<S: SessionStore + UserStore> Auth<S> {
         username: &str,
         password: &str,
     ) -> Result<User, Error> {
-        by.authorize_user_management()?;
+        by.authorize_admin()?;
         let name = Username::trimmed(username)?;
         if password.is_empty() {
             return Err(Error::EmptyPassword);
@@ -496,7 +496,7 @@ impl<S: SessionStore + UserStore> Auth<S> {
     /// # Errors
     /// `Forbidden` unless `by` is the Admin, or a store error.
     pub async fn list_users(&self, by: &Principal) -> Result<Vec<User>, Error> {
-        by.authorize_user_management()?;
+        by.authorize_admin()?;
         self.store.list_users().await
     }
 
@@ -505,7 +505,7 @@ impl<S: SessionStore + UserStore> Auth<S> {
     /// # Errors
     /// `Forbidden` unless `by` is the Admin, `UnknownUser`, or a store error.
     pub async fn remove_user(&self, by: &Principal, id: UserId) -> Result<(), Error> {
-        by.authorize_user_management()?;
+        by.authorize_admin()?;
         if self.store.delete_user(id).await? {
             Ok(())
         } else {

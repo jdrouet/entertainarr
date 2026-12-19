@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use entertainarr_core::{
@@ -221,7 +221,7 @@ fn absolute_path(
     file: Option<String>,
 ) -> Result<PathBuf, Error> {
     let path = PathBuf::from(non_empty(env, var, name, file)?);
-    if !path.is_absolute() {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(Error::Invalid { name, var });
     }
     Ok(path)
@@ -684,18 +684,21 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             ),
             ("library.music", "ENTERTAINARR_LIBRARY_MUSIC", "/file-music"),
         ];
-        for (name, var, file) in rows {
-            let in_file = FULL.replace(file, "relative/root");
-            let env = [(var, "relative/root")];
-            for (text, env) in [(in_file.as_str(), &[][..]), (FULL, &env[..])] {
-                let err = parse(text, env_of(env)).expect_err("relative root");
-                assert!(matches!(err, Error::Invalid { .. }), "{err:?}");
-                assert!(err.to_string().contains(name), "{err}");
-                for shown in [err.to_string(), format!("{err:?}")] {
-                    assert!(!shown.contains("relative/root"), "{shown}");
+        for bad in ["relative/root", "/srv/../root"] {
+            for (name, var, file) in rows {
+                let in_file = FULL.replace(file, bad);
+                let env = [(var, bad)];
+                for (text, env) in [(in_file.as_str(), &[][..]), (FULL, &env[..])] {
+                    let err = parse(text, env_of(env)).expect_err("relative root");
+                    assert!(matches!(err, Error::Invalid { .. }), "{err:?}");
+                    assert!(err.to_string().contains(name), "{err}");
+                    for shown in [err.to_string(), format!("{err:?}")] {
+                        assert!(!shown.contains(bad), "{shown}");
+                    }
                 }
             }
         }
+        parse(&FULL.replace("/file-tv", "/file..tv"), env_of(&[])).expect("dots in a name");
     }
 
     #[test]

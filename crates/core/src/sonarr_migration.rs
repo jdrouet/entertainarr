@@ -118,7 +118,7 @@ impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrM
         by: &Principal,
         request: &SonarrRequest<'_>,
     ) -> Result<SonarrMigrationReport, Error> {
-        by.authorize_user_management()?;
+        by.authorize_admin()?;
         let mapping = if request.from.trim().is_empty() && request.to.trim().is_empty() {
             None
         } else {
