@@ -15,7 +15,7 @@ pub enum Job {
     MovieRefresh,
     /// Refreshing subscribed Artists from the metadata source.
     ArtistRefresh,
-    /// Searching for missing Episodes.
+    /// Searching for missing Episodes, Movies and Albums.
     Search,
 }
 

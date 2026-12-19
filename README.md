@@ -68,6 +68,8 @@ Each key can be overridden by an environment variable, which takes precedence ov
 | `releases.preferred_resolution` | `ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION` | `1080p`                      |
 | `releases.fallback_resolution`  | `ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION`  | `720p`                       |
 | `releases.max_size_mib`         | `ENTERTAINARR_RELEASES_MAX_SIZE_MIB`         | `2048`                       |
+| `releases.preferred_audio`      | `ENTERTAINARR_RELEASES_PREFERRED_AUDIO`      | `flac`                       |
+| `releases.fallback_audio`       | `ENTERTAINARR_RELEASES_FALLBACK_AUDIO`       | `mp3-320`                    |
 | `library.tv`                    | `ENTERTAINARR_LIBRARY_TV`                    | required                     |
 | `library.movies`                | `ENTERTAINARR_LIBRARY_MOVIES`                | required                     |
 | `schedule.search_interval_secs` | `ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS` | `21600`                      |
@@ -81,9 +83,9 @@ Each key can be overridden by an environment variable, which takes precedence ov
 
 The `[prowlarr]` and `[torrent]` sections are both required, and the app refuses to start without them. The torrent username and password are optional, but set both or neither. The Prowlarr and torrent base URLs must be exact, because the app follows no redirects. Both URLs must be `http` or `https`.
 
-The optional `[releases]` section sets the Release rules: resolutions like `720p`, and the maximum size in MiB. A bad value stops the boot.
+The optional `[releases]` section sets the Release rules: resolutions like `720p`, the maximum size in MiB, and the Album audio formats, `flac` or `mp3-320`. Within a format the most seeders wins. A bad value stops the boot.
 
-The optional `[schedule]` section sets how often the app searches Wanted Episodes and the pause between two Episode searches, in seconds. A bad value stops the boot.
+The optional `[schedule]` section sets how often the app searches Wanted Episodes, Movies and Albums, and the pause between two searches, in seconds. A bad value stops the boot.
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 
