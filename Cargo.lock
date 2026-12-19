@@ -390,6 +390,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "entertainarr-radarr"
+version = "0.1.0"
+dependencies = [
+ "entertainarr-core",
+ "reqwest",
+ "serde",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "entertainarr-sonarr"
 version = "0.1.0"
 dependencies = [
