@@ -78,7 +78,7 @@ Moving a completed download into the Library under its canonical name and folder
 _Avoid_: post-processing, move
 
 **Migration**:
-A one-time switch from sonarr or radarr: their Shows and Movies become Subscriptions, and the Episode and Movie files they have on disk are marked as in the Library. No file is moved; Episodes and Movies with no file become Wanted, as for any Subscription.
+A one-time switch from sonarr, radarr or lidarr: their Shows, Movies and Artists become Subscriptions, and the Episode, Movie and Album files they have on disk are marked as in the Library. No file is moved; Episodes, Movies and Albums with no file become Wanted, as for any Subscription.
 _Avoid_: import, sync, schema migration
 
 **Needs check**:
