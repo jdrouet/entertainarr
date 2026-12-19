@@ -7,9 +7,10 @@ use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::imports::{completed, import_download};
 use crate::watched::user_of;
 use crate::{
-    AirDate, AlbumDownloads, AlbumStore, Download, Downloads, EpisodeImports, Error, Indexer,
-    InfoHash, LastSearch, Library, LibraryPath, Metadata, MovieName, MovieQuery, Pause, Principal,
-    ReleaseRules, SearchOutcome, ShowStore, Subscribed, TmdbId, TorrentClient, WatchedStore,
+    AirDate, AlbumDownloads, AlbumImports, AlbumStore, Download, Downloads, EpisodeImports, Error,
+    Indexer, InfoHash, LastSearch, Library, LibraryPath, Metadata, MovieName, MovieQuery,
+    MusicMetadata, Pause, Principal, ReleaseRules, SearchOutcome, ShowStore, Subscribed, TagReader,
+    TmdbId, TorrentClient, WatchedStore,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -466,21 +467,26 @@ where
     errors
 }
 
-/// Runs the Episode import pass then the Movie import pass, the second even if the first failed,
-/// and returns the errors of both in that order.
-pub async fn import_completed<S, T, C, L>(
+/// Runs the Episode import pass, the Movie import pass, then the Album import pass, each even if
+/// an earlier one failed, and returns their errors in that order.
+pub async fn import_completed<S, T, U, C, L, R, M>(
     imports: &EpisodeImports<S, C, L>,
     movie_imports: &MovieImports<T, C, L>,
+    album_imports: &AlbumImports<U, C, L, R, M>,
 ) -> Vec<Error>
 where
     S: ShowStore,
     T: MovieStore,
+    U: AlbumStore,
     C: TorrentClient,
     L: Library,
+    R: TagReader,
+    M: MusicMetadata,
 {
     let mut errors = Vec::new();
     errors.extend(imports.run().await.err());
     errors.extend(movie_imports.run().await.err());
+    errors.extend(album_imports.run().await.err());
     errors
 }
 
@@ -904,8 +910,11 @@ mod tests {
 
     use super::*;
     use crate::downloads::NoPause;
-    use crate::fakes::{FakeAlbumStore, FakeWatched, admin, alice, bob};
-    use crate::{Album, AlbumRules, DownloadedFile, MusicBrainzId, Show, ShowSummary, block_on};
+    use crate::fakes::{FakeAlbumStore, FakeTagReader, FakeWatched, admin, alice, bob};
+    use crate::{
+        Album, AlbumRules, Artist, ArtistSummary, DownloadedFile, MusicBrainzId, Show, ShowSummary,
+        block_on,
+    };
 
     const MAY_31: i64 = 1_717_156_800;
     const JUNE_1: i64 = 1_717_243_200;
@@ -2820,7 +2829,26 @@ mod tests {
             .collect()
     }
 
-    fn import_both(rig: &ImportRig) -> Vec<Error> {
+    #[derive(Clone)]
+    struct NoMetadata;
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl MusicMetadata for NoMetadata {
+        async fn search_artists(&self, _query: &str) -> Result<Vec<ArtistSummary>, Error> {
+            Err(Error::Metadata)
+        }
+        async fn artist(&self, _id: &MusicBrainzId) -> Result<Option<Artist>, Error> {
+            Err(Error::Metadata)
+        }
+        async fn track_counts(&self, _album: &MusicBrainzId) -> Result<Vec<u32>, Error> {
+            Err(Error::Metadata)
+        }
+    }
+
+    fn import_both(rig: &ImportRig, albums: FakeAlbumStore) -> Vec<Error> {
         let failing = FakeStore {
             fail: true,
             ..FakeStore::default()
@@ -2828,7 +2856,14 @@ mod tests {
         let imports = EpisodeImports::new(failing, FakeClient::default(), FakeLibrary::default());
         let movie_imports =
             MovieImports::new(rig.store.clone(), rig.client.clone(), rig.library.clone());
-        block_on(import_completed(&imports, &movie_imports))
+        let album_imports = AlbumImports::new(
+            albums,
+            FakeClient::default(),
+            FakeLibrary::default(),
+            FakeTagReader::default(),
+            NoMetadata,
+        );
+        block_on(import_completed(&imports, &movie_imports, &album_imports))
     }
 
     #[test]
@@ -2836,20 +2871,24 @@ mod tests {
         let rig = import_rig(&[stub(11)]);
         claim(&rig, 11, 1);
         complete(&rig, 1, 100, &[("a.mkv", 10)]);
-        let errors = import_both(&rig);
+        let errors = import_both(&rig, FakeAlbumStore::default());
         assert!(matches!(errors.as_slice(), [Error::Store]));
         assert_eq!(in_library(&rig), [tmdb(11)]);
     }
 
     #[test]
-    fn import_errors_come_episode_first() {
+    fn import_errors_come_episode_then_movie_then_album() {
         let rig = import_rig(&[stub(11)]);
         claim(&rig, 11, 1);
         *rig.client.progress_down.lock().expect("lock") = true;
-        let errors = import_both(&rig);
+        let failing_albums = FakeAlbumStore {
+            fail_searches: true,
+            ..FakeAlbumStore::default()
+        };
+        let errors = import_both(&rig, failing_albums);
         assert!(matches!(
             errors.as_slice(),
-            [Error::Store, Error::TorrentClient]
+            [Error::Store, Error::TorrentClient, Error::Store]
         ));
     }
 
