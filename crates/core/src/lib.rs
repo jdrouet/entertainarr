@@ -50,8 +50,8 @@ pub use shows::{
     TvdbId, TvdbLookup,
 };
 pub use sonarr_migration::{
-    PathMapping, SonarrFile, SonarrMigrationStore, SonarrRequest, SonarrShow, SonarrSource,
-    library_file,
+    NotMigrated, PathMapping, SonarrFile, SonarrMigration, SonarrMigrationReport,
+    SonarrMigrationStore, SonarrRequest, SonarrShow, SonarrSource, library_file,
 };
 pub use watched::{EpisodeView, WatchedStore, Watching};
 
