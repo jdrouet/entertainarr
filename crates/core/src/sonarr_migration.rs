@@ -71,6 +71,8 @@ impl fmt::Debug for MigrationRequest<'_> {
 pub enum NotMigrated {
     /// It has no TVDB id, or TMDB has no Show for it.
     NoTmdbShow,
+    /// It has no TMDB id, or TMDB has no Movie with it.
+    NoTmdbMovie,
     /// A file of it (a non-special one, for a Show) has no path, or a path outside its Library
     /// after the path mapping.
     OutsideLibrary,

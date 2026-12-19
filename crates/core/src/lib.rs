@@ -39,7 +39,9 @@ pub use music::{
     Album, AlbumDownloads, AlbumImports, AlbumState, AlbumStore, Artist, ArtistStore,
     ArtistSummary, Artists, MusicBrainzId, MusicMetadata,
 };
-pub use radarr_migration::{RadarrMigrationStore, RadarrMovie, RadarrSource};
+pub use radarr_migration::{
+    RadarrMigration, RadarrMigrationReport, RadarrMigrationStore, RadarrMovie, RadarrSource,
+};
 pub use releases::{
     AddError, AlbumName, AlbumQuery, AlbumRules, AudioFormat, DownloadLink, EpisodeQuery, Indexer,
     InfoHash, MovieName, MovieQuery, Release, ReleaseRules, Resolution, ShowName, Torrent,
