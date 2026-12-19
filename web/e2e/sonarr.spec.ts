@@ -37,9 +37,27 @@ async function mock(page: Page, answer: (route: Route) => Promise<void> | void):
 
 const submit = (page: Page) => page.getByRole('button', { name: 'Migrate from sonarr' }).click()
 
-test('admin runs the migration and sees the count', async ({ page }) => {
+test('admin runs the migration and sees each list in display order', async ({ page }) => {
   const seen = await mock(page, (route) =>
-    route.fulfill({ json: { migrated: 2, not_migrated: [], unmatched: [] } }),
+    route.fulfill({
+      json: {
+        migrated: 2,
+        not_migrated: [
+          { title: 'Zed Show', reason: 'outside_library' },
+          { title: 'alpha show', reason: 'no_tmdb_show' },
+        ],
+        unmatched: [
+          {
+            title: 'Zed Show',
+            episodes: [
+              { season: 1, number: 9 },
+              { season: 10, number: 120 },
+            ],
+          },
+          { title: 'beta', episodes: [{ season: 2, number: 3 }] },
+        ],
+      },
+    }),
   )
   await openPage(page)
   await fill(page)
@@ -56,10 +74,29 @@ test('admin runs the migration and sees the count', async ({ page }) => {
   })
   expect(seen[0]?.url).not.toContain(key)
   await expect(page.getByText('Shows migrated: 2')).toBeVisible()
+  await expect(page.getByRole('listitem')).toHaveText([
+    'alpha show: TMDB has no Show for this series.',
+    'Zed Show: Its folder is outside the Library. Check the path mapping.',
+    'beta: S02E03',
+    'Zed Show: S01E09, S10E120',
+  ])
   await expect(page.getByRole('heading', { name: 'Migration report' })).toBeFocused()
   await expect(page.getByLabel('API key')).toHaveValue('')
   await expect(page.getByLabel('sonarr URL')).toHaveValue('http://sonarr:8989')
   expect(await page.content()).not.toContain(key)
+})
+
+test('an empty report says None for each list', async ({ page }) => {
+  await mock(page, (route) =>
+    route.fulfill({ json: { migrated: 0, not_migrated: [], unmatched: [] } }),
+  )
+  await openPage(page)
+  await fill(page)
+  await submit(page)
+
+  await expect(page.getByText('Shows migrated: 0')).toBeVisible()
+  await expect(page.getByText('None.')).toHaveCount(2)
+  await expect(page.getByRole('listitem')).toHaveCount(0)
 })
 
 test('a running migration blocks a second submit', async ({ page }) => {
