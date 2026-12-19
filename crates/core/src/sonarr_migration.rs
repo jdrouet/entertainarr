@@ -51,6 +51,7 @@ pub struct SonarrRequest<'a> {
     pub api_key: &'a str,
     /// sonarr's path prefix, replaced by `to`; both blank means no mapping.
     pub from: &'a str,
+    /// entertainarr's prefix that replaces `from`.
     pub to: &'a str,
 }
 
@@ -70,7 +71,7 @@ impl fmt::Debug for SonarrRequest<'_> {
 pub enum NotMigrated {
     /// It has no TVDB id, or TMDB has no Show for it.
     NoTmdbShow,
-    /// A file of it has no path, or none inside `library.tv` after the path mapping.
+    /// A non-special file of it has no path, or a path outside `library.tv` after the path mapping.
     OutsideLibrary,
 }
 
@@ -534,6 +535,32 @@ mod tests {
         )
     }
 
+    /// Runs `request` against one matching series, Andor.
+    fn andor_rig(
+        by: &Principal,
+        request: &SonarrRequest<'_>,
+    ) -> (
+        Result<SonarrMigrationReport, Error>,
+        FakeSonarr,
+        FakeMigrationStore,
+    ) {
+        let sonarr = FakeSonarr {
+            shows: vec![series(
+                "Andor",
+                393_189,
+                vec![file(1, 1, Some("/tv/a.mkv"))],
+            )],
+            ..FakeSonarr::default()
+        };
+        let metadata = metadata(
+            &[(393_189, 83867)],
+            vec![tmdb_show(83867, "Andor", &[(1, 1)])],
+        );
+        let store = FakeMigrationStore::default();
+        let result = migrate(&metadata, &store, &sonarr, by, request);
+        (result, sonarr, store)
+    }
+
     fn run(
         metadata: &FakeMetadata,
         store: &FakeMigrationStore,
@@ -741,41 +768,15 @@ mod tests {
             ("http://sonarr.local", ""),
             ("http://sonarr.local", "  "),
         ];
-        let run_with = |by: &Principal, url, api_key| {
-            let sonarr = FakeSonarr {
-                shows: vec![series(
-                    "Andor",
-                    393_189,
-                    vec![file(1, 1, Some("/tv/a.mkv"))],
-                )],
-                ..FakeSonarr::default()
-            };
-            let metadata = metadata(
-                &[(393_189, 83867)],
-                vec![tmdb_show(83867, "Andor", &[(1, 1)])],
-            );
-            let store = FakeMigrationStore::default();
-            let result = block_on(
-                SonarrMigration::new(
-                    metadata,
-                    store.clone(),
-                    sonarr.clone(),
-                    PathBuf::from(RIG_LIBRARY),
-                )
-                .run(
-                    by,
-                    &SonarrRequest {
-                        url,
-                        api_key,
-                        from: "",
-                        to: "",
-                    },
-                ),
-            );
-            (result, sonarr, store)
-        };
         for (url, api_key) in rows {
-            let (result, sonarr, store) = run_with(&admin(), url, api_key);
+            let (result, sonarr, store) = andor_rig(
+                &admin(),
+                &SonarrRequest {
+                    url,
+                    api_key,
+                    ..REQUEST
+                },
+            );
 
             assert!(
                 matches!(result, Err(Error::InvalidSonarr)),
@@ -792,7 +793,14 @@ mod tests {
             );
         }
 
-        let (result, ..) = run_with(&alice(), "", "key");
+        let (result, ..) = andor_rig(
+            &alice(),
+            &SonarrRequest {
+                url: "",
+                api_key: "key",
+                ..REQUEST
+            },
+        );
         assert!(matches!(result, Err(Error::Forbidden)));
     }
 
@@ -933,23 +941,6 @@ mod tests {
 
     #[test]
     fn invalid_path_mapping_is_refused_before_sonarr_is_called() {
-        let run_with = |by: &Principal, request: &SonarrRequest<'_>| {
-            let sonarr = FakeSonarr {
-                shows: vec![series(
-                    "Andor",
-                    393_189,
-                    vec![file(1, 1, Some("/tv/a.mkv"))],
-                )],
-                ..FakeSonarr::default()
-            };
-            let metadata = metadata(
-                &[(393_189, 83867)],
-                vec![tmdb_show(83867, "Andor", &[(1, 1)])],
-            );
-            let store = FakeMigrationStore::default();
-            let result = migrate(&metadata, &store, &sonarr, by, request);
-            (result, sonarr, store)
-        };
         let request = |from, to| SonarrRequest {
             from,
             to,
@@ -961,9 +952,10 @@ mod tests {
             ("tv", "/tv"),
             ("/sonarr", "tv"),
             ("/sonarr/..", "/"),
+            (" /sonarr", "/"),
         ];
         for (from, to) in rows {
-            let (result, sonarr, store) = run_with(&admin(), &request(from, to));
+            let (result, sonarr, store) = andor_rig(&admin(), &request(from, to));
 
             assert!(
                 matches!(result, Err(Error::PathMapping)),
@@ -976,10 +968,10 @@ mod tests {
             );
         }
 
-        let (result, ..) = run_with(&alice(), &request("/tv", ""));
+        let (result, ..) = andor_rig(&alice(), &request("/tv", ""));
         assert!(matches!(result, Err(Error::Forbidden)));
 
-        let (result, ..) = run_with(
+        let (result, ..) = andor_rig(
             &admin(),
             &SonarrRequest {
                 url: "",
@@ -988,7 +980,7 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::PathMapping)));
 
-        let (result, _, store) = run_with(&admin(), &request("  ", "  "));
+        let (result, _, store) = andor_rig(&admin(), &request("  ", "  "));
         assert_eq!(result.expect("blank mapping is no mapping").migrated, 1);
         assert_eq!(store.migrated.lock().expect("lock").len(), 1);
     }
