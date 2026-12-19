@@ -10,6 +10,7 @@ mod fakes;
 mod imports;
 mod movies;
 mod music;
+mod radarr_migration;
 mod releases;
 mod schedule;
 mod shows;
@@ -38,6 +39,7 @@ pub use music::{
     Album, AlbumDownloads, AlbumImports, AlbumState, AlbumStore, Artist, ArtistStore,
     ArtistSummary, Artists, MusicBrainzId, MusicMetadata,
 };
+pub use radarr_migration::{RadarrMigrationStore, RadarrMovie, RadarrSource};
 pub use releases::{
     AddError, AlbumName, AlbumQuery, AlbumRules, AudioFormat, DownloadLink, EpisodeQuery, Indexer,
     InfoHash, MovieName, MovieQuery, Release, ReleaseRules, Resolution, ShowName, Torrent,
@@ -148,6 +150,15 @@ pub enum Error {
     /// The Admin's path mapping is not two plain absolute paths.
     #[error("a path mapping needs two absolute paths without ..")]
     PathMapping,
+    /// radarr's URL or API key is unusable.
+    #[error("radarr needs an http(s) URL with a host and an API key")]
+    InvalidRadarr,
+    /// radarr refused the API key.
+    #[error("radarr refused the API key")]
+    RadarrRefused,
+    /// radarr failed or answered something unreadable.
+    #[error("radarr failed")]
+    Radarr,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
