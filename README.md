@@ -94,11 +94,11 @@ In a compose file, write each `$` in the hash as `$$`, because compose interpola
 
 ## Migrating from sonarr
 
-The Admin opens **Migrate from sonarr** on the home page and enters sonarr's URL and API key. The key is used for that one run and never stored. When sonarr's container sees the Library at another path, also give sonarr's path prefix and entertainarr's (`library.tv`) prefix.
+The Admin opens **Migrate from sonarr** on the home page and enters sonarr's URL and API key. The key is used for that one run and never stored. When sonarr's container sees the Library at another path, also give sonarr's path prefix and the entertainarr prefix for the same folder, inside `library.tv`.
 
-Every sonarr series that TMDB knows becomes a Show Subscription. Episodes with a file are marked in the Library and not searched. Series that TMDB cannot match, or with files outside `library.tv`, are listed and not migrated. Files whose season and Episode number match no TMDB Episode are listed too, and that Episode stays Wanted.
+Every sonarr series that TMDB knows becomes a Show Subscription. Episodes with a file are marked in the Library and not searched. Series that TMDB cannot match, or with a file that has no path or a path outside `library.tv`, are listed and not migrated. Files whose season and Episode number match no TMDB Episode are listed too and are not added to the Library. If sonarr numbers an Episode differently from TMDB, the TMDB Episode that file holds stays Wanted and may be downloaded again.
 
-Every Episode sonarr has no file for becomes Wanted and is downloaded, including seasons sonarr did not monitor. Running the migration again duplicates nothing and adds only what is new.
+Every aired Episode sonarr has no file for becomes Wanted and is searched, including seasons sonarr did not monitor. Episodes that have not aired become Wanted when they air. Specials are not migrated. Running the migration again duplicates nothing and adds only what is new.
 
 The run is one request and can take minutes with many series. A reverse proxy with a short timeout may cut it, and running it again resumes.
 

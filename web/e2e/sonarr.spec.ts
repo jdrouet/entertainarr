@@ -99,6 +99,19 @@ test('an empty report says None for each list', async ({ page }) => {
   await expect(page.getByRole('listitem')).toHaveCount(0)
 })
 
+test('a report the page cannot read shows the generic alert', async ({ page }) => {
+  await mock(page, (route) =>
+    route.fulfill({ json: { migrated: 1, not_migrated: [{ title: 'x' }], unmatched: [] } }),
+  )
+  await openPage(page)
+  await fill(page)
+  await submit(page)
+
+  await expect(page.getByRole('alert')).toHaveText('Something went wrong. Try again.')
+  await expect(page.getByRole('listitem')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Migration report' })).toHaveCount(0)
+})
+
 test('a running migration blocks a second submit', async ({ page }) => {
   const pending = hold()
   const seen = await mock(page, async (route) => {
