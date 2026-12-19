@@ -2,12 +2,60 @@
   import { tick } from 'svelte'
   import { call } from './api'
 
-  type Report = { migrated: number }
+  type Report = {
+    migrated: number
+    not_migrated: { title: string; reason: string }[]
+    unmatched: { title: string; episodes: { season: number; number: number }[] }[]
+  }
 
-  const isReport = (v: unknown): v is Report =>
-    typeof v === 'object' && v !== null && 'migrated' in v && typeof v.migrated === 'number'
+  const isEpisode = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'season' in v &&
+    typeof v.season === 'number' &&
+    'number' in v &&
+    typeof v.number === 'number'
 
+  const isNotMigrated = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'title' in v &&
+    typeof v.title === 'string' &&
+    'reason' in v &&
+    typeof v.reason === 'string'
+
+  const isUnmatched = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'title' in v &&
+    typeof v.title === 'string' &&
+    'episodes' in v &&
+    Array.isArray(v.episodes) &&
+    v.episodes.every(isEpisode)
+
+  function isReport(v: unknown): v is Report {
+    return (
+      typeof v === 'object' &&
+      v !== null &&
+      'migrated' in v &&
+      typeof v.migrated === 'number' &&
+      'not_migrated' in v &&
+      Array.isArray(v.not_migrated) &&
+      v.not_migrated.every(isNotMigrated) &&
+      'unmatched' in v &&
+      Array.isArray(v.unmatched) &&
+      v.unmatched.every(isUnmatched)
+    )
+  }
+
+  const reasons: Record<string, string> = {
+    no_tmdb_show: 'TMDB has no Show for this series.',
+    outside_library: 'Its folder is outside the Library. Check the path mapping.',
+  }
   const failed = 'Something went wrong. Try again.'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  // The API sorts byte-wise; the page sorts case-insensitively for display.
+  const byTitle = (a: { title: string }, b: { title: string }) => a.title.localeCompare(b.title)
 
   let url = $state('')
   let apiKey = $state('')
@@ -35,7 +83,11 @@
       })
       const body: unknown = await res.json().catch(() => null)
       if (res.ok && isReport(body)) {
-        report = body
+        report = {
+          ...body,
+          not_migrated: body.not_migrated.toSorted(byTitle),
+          unmatched: body.unmatched.toSorted(byTitle),
+        }
         status = 'Migration finished.'
         await tick()
         reportHeading?.focus()
@@ -91,9 +143,30 @@
 {#if report}
   <h2 tabindex="-1" bind:this={reportHeading}>Migration report</h2>
   <p>Shows migrated: {report.migrated}</p>
+  <h3>Not migrated</h3>
+  {#if report.not_migrated.length === 0}
+    <p>None.</p>
+  {:else}
+    <ul>
+      {#each report.not_migrated as n, i (i)}<li>
+          {n.title}: {reasons[n.reason] ?? n.reason}
+        </li>{/each}
+    </ul>
+  {/if}
+  <h3>Files that matched no Episode</h3>
+  {#if report.unmatched.length === 0}
+    <p>None.</p>
+  {:else}
+    <ul>
+      {#each report.unmatched as u, i (i)}
+        <li>{u.title}: {u.episodes.map((e) => `S${pad(e.season)}E${pad(e.number)}`).join(', ')}</li>
+      {/each}
+    </ul>
+  {/if}
 {/if}
 
 <style>
+  li,
   p {
     overflow-wrap: anywhere;
   }

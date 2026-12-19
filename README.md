@@ -92,6 +92,16 @@ The optional `[schedule]` section sets how often the app searches Wanted Episode
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 
+## Migrating from sonarr
+
+The Admin opens **Migrate from sonarr** on the home page and enters sonarr's URL and API key. The key is used for that one run and never stored. When sonarr's container sees the Library at another path, also give sonarr's path prefix and the entertainarr prefix for the same folder, inside `library.tv`.
+
+Every sonarr series that TMDB knows becomes a Show Subscription. Episodes with a file are marked in the Library and not searched. Series that TMDB cannot match, or with a file that has no path or a path outside `library.tv`, are listed and not migrated. Files whose season and Episode number match no TMDB Episode are listed too and are not added to the Library. If sonarr numbers an Episode differently from TMDB, the TMDB Episode that file holds stays Wanted and may be downloaded again.
+
+Every aired Episode sonarr has no file for becomes Wanted and is searched, including seasons sonarr did not monitor. Episodes that have not aired become Wanted when they air. Specials are not migrated. Running the migration again duplicates nothing and adds only what is new.
+
+The run is one request and can take minutes with many series. A reverse proxy with a short timeout may cut it, and running it again resumes.
+
 ## Docker
 
 CI publishes `ghcr.io/jdrouet/entertainarr` for `linux/amd64` and `linux/arm64` on every push to `main`, with the tags `latest` and the commit SHA. Both tags point to one multi-arch manifest, so `docker pull` takes the native image. The image reads `/config/entertainarr.toml`, listens on port 8080 and keeps the SQLite database in `/data`. `/data` must be a local disk, never the rclone mount (ADR-0004).
