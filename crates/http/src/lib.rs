@@ -787,10 +787,7 @@ async fn unsubscribe_person<
     }
 }
 
-type SharedArtists<A, R> = Arc<Artists<A, R>>;
-
-/// Lists the Artists a search finds, in the source's order.
-// The form is never logged or stored: its URL and API key serve this one run.
+/// Runs a sonarr Migration; the form's URL and API key serve this one run and are never logged or stored.
 async fn migrate_from_sonarr<M: Metadata + TvdbLookup, T: SonarrMigrationStore, K: SonarrSource>(
     Extension(migration): Extension<Arc<SonarrMigration<M, T, K>>>,
     Extension(principal): Extension<Principal>,
@@ -808,6 +805,9 @@ async fn migrate_from_sonarr<M: Metadata + TvdbLookup, T: SonarrMigrationStore, 
     }
 }
 
+type SharedArtists<A, R> = Arc<Artists<A, R>>;
+
+/// Lists the Artists a search finds, in the source's order.
 async fn search_artists<A: MusicMetadata, R: ArtistStore>(
     Extension(artists): Extension<SharedArtists<A, R>>,
     Query(search): Query<Search>,
