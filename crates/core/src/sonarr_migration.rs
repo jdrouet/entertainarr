@@ -98,14 +98,18 @@ impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrM
     /// specials and files without a path are left out.
     ///
     /// # Errors
-    /// `Forbidden` for a User, before sonarr is called. Else the first sonarr, metadata or
-    /// store error stops the run; series stored before it stay stored.
+    /// `Forbidden` for a User, then `InvalidSonarr` for a blank URL or key, both before sonarr
+    /// is called. Else the first sonarr, metadata or store error stops the run; series stored
+    /// before it stay stored.
     pub async fn run(
         &self,
         by: &Principal,
         request: &SonarrRequest<'_>,
     ) -> Result<SonarrMigrationReport, Error> {
         by.authorize_user_management()?;
+        if request.url.trim().is_empty() || request.api_key.trim().is_empty() {
+            return Err(Error::InvalidSonarr);
+        }
         let mut report = SonarrMigrationReport::default();
         for series in self.source.shows(request.url, request.api_key).await? {
             let Some(mut show) = self.tmdb_show(series.tvdb_id).await? else {
@@ -659,6 +663,56 @@ mod tests {
         assert_eq!(sonarr.calls.load(Ordering::SeqCst), 0);
         assert!(store.migrated.lock().expect("lock").is_empty());
         assert!(metadata.finds.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn blank_url_or_key_is_refused_before_sonarr_is_called() {
+        let rows = [
+            ("", "key"),
+            ("  ", "key"),
+            ("http://sonarr.local", ""),
+            ("http://sonarr.local", "  "),
+        ];
+        let run_with = |by: &Principal, url, api_key| {
+            let sonarr = FakeSonarr {
+                shows: vec![series(
+                    "Andor",
+                    393_189,
+                    vec![file(1, 1, Some("/tv/a.mkv"))],
+                )],
+                ..FakeSonarr::default()
+            };
+            let metadata = metadata(
+                &[(393_189, 83867)],
+                vec![tmdb_show(83867, "Andor", &[(1, 1)])],
+            );
+            let store = FakeMigrationStore::default();
+            let result = block_on(
+                SonarrMigration::new(metadata, store.clone(), sonarr.clone())
+                    .run(by, &SonarrRequest { url, api_key }),
+            );
+            (result, sonarr, store)
+        };
+        for (url, api_key) in rows {
+            let (result, sonarr, store) = run_with(&admin(), url, api_key);
+
+            assert!(
+                matches!(result, Err(Error::InvalidSonarr)),
+                "({url:?}, {api_key:?})"
+            );
+            assert_eq!(
+                sonarr.calls.load(Ordering::SeqCst),
+                0,
+                "({url:?}, {api_key:?})"
+            );
+            assert!(
+                store.migrated.lock().expect("lock").is_empty(),
+                "({url:?}, {api_key:?})"
+            );
+        }
+
+        let (result, ..) = run_with(&alice(), "", "key");
+        assert!(matches!(result, Err(Error::Forbidden)));
     }
 
     #[test]
