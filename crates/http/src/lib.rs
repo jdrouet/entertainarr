@@ -100,6 +100,7 @@ impl From<SonarrMigrationReport> for SonarrMigrationBody {
                     title,
                     reason: match reason {
                         NotMigrated::NoTmdbShow => "no_tmdb_show",
+                        NotMigrated::NoTmdbMovie => "no_tmdb_movie",
                         NotMigrated::OutsideLibrary => "outside_library",
                     },
                 })

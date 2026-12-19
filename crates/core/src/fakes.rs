@@ -14,10 +14,11 @@ use std::task::Poll;
 use crate::{
     AddError, Album, AlbumQuery, AlbumStore, DownloadLink, DownloadedFile, Episode, EpisodeNumber,
     EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, Metadata, Movie,
-    MovieQuery, MovieSummary, MusicBrainzId, Person, PersonSummary, Principal, Release,
-    ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, SonarrMigrationStore,
-    SonarrShow, SonarrSource, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags,
-    TvdbId, TvdbLookup, User, UserId, Username, WatchedStore,
+    MovieQuery, MovieSummary, MusicBrainzId, Person, PersonSummary, Principal,
+    RadarrMigrationStore, RadarrMovie, RadarrSource, Release, ScheduleStore, SearchOutcome,
+    SeasonNumber, Show, ShowStore, ShowSummary, SonarrMigrationStore, SonarrShow, SonarrSource,
+    TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, TvdbId, TvdbLookup, User,
+    UserId, Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -753,11 +754,13 @@ impl ScheduleStore for FakeScheduleStore {
     }
 }
 
-/// Metadata port fake: canned search results and Shows, with call recording and failure switches.
+/// Metadata port fake: canned search results, Shows and Movies, with call recording and failure
+/// switches.
 #[derive(Clone, Default)]
 pub(crate) struct FakeMetadata {
     pub(crate) results: Vec<ShowSummary>,
     pub(crate) shows: Arc<Mutex<Vec<Show>>>,
+    pub(crate) movies: Vec<Movie>,
     pub(crate) queries: Arc<Mutex<Vec<String>>>,
     pub(crate) fail: bool,
     pub(crate) fail_ids: Vec<u32>,
@@ -788,8 +791,12 @@ impl Metadata for FakeMetadata {
     async fn search_movies(&self, _query: &str) -> Result<Vec<MovieSummary>, Error> {
         Ok(Vec::new())
     }
-    async fn movie(&self, _id: TmdbId) -> Result<Option<Movie>, Error> {
-        Ok(None)
+    async fn movie(&self, id: TmdbId) -> Result<Option<Movie>, Error> {
+        self.calls.lock().expect("lock").push(id);
+        if self.fail || self.fail_ids.contains(&id.get()) {
+            return Err(Error::Metadata);
+        }
+        Ok(self.movies.iter().find(|m| m.summary.id == id).cloned())
     }
     async fn search_people(&self, _query: &str) -> Result<Vec<PersonSummary>, Error> {
         Ok(Vec::new())
@@ -864,6 +871,45 @@ impl SonarrMigrationStore for FakeMigrationStore {
             .lock()
             .expect("lock")
             .push((show.summary.id, numbers, files));
+        Ok(())
+    }
+}
+
+/// radarr port fake: canned movies and a failure switch.
+#[derive(Clone, Default)]
+pub(crate) struct FakeRadarr {
+    pub(crate) movies: Vec<RadarrMovie>,
+    pub(crate) fail: bool,
+}
+
+impl RadarrSource for FakeRadarr {
+    async fn movies(&self, _url: &str, _api_key: &str) -> Result<Vec<RadarrMovie>, Error> {
+        if self.fail {
+            return Err(Error::Radarr);
+        }
+        Ok(self.movies.clone())
+    }
+}
+
+type MigratedMovies = Arc<Mutex<Vec<(TmdbId, Option<String>)>>>;
+
+/// Answers as the real store does: records each Movie's id and path, changed or not;
+/// `fail_id` fails that Movie with nothing recorded.
+#[derive(Clone, Default)]
+pub(crate) struct FakeMovieMigrationStore {
+    pub(crate) migrated: MigratedMovies,
+    pub(crate) fail_id: Option<u32>,
+}
+
+impl RadarrMigrationStore for FakeMovieMigrationStore {
+    async fn migrate_movie(&self, movie: &Movie, path: Option<&str>) -> Result<(), Error> {
+        if self.fail_id == Some(movie.summary.id.get()) {
+            return Err(Error::Store);
+        }
+        self.migrated
+            .lock()
+            .expect("lock")
+            .push((movie.summary.id, path.map(str::to_owned)));
         Ok(())
     }
 }
