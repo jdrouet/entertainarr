@@ -18,6 +18,7 @@
   let error = $state('')
   let report = $state<Report | null>(null)
   let reportHeading = $state<HTMLHeadingElement>()
+  let button = $state<HTMLButtonElement>()
 
   async function run(event: SubmitEvent) {
     event.preventDefault()
@@ -56,6 +57,10 @@
     } finally {
       apiKey = ''
       running = false
+      if (error) {
+        await tick()
+        button?.focus()
+      }
     }
   }
 </script>
@@ -80,7 +85,7 @@
     <label>entertainarr path <input name="to" autocomplete="off" bind:value={to} /></label>
   </fieldset>
   {#if error}<p role="alert">{error}</p>{/if}
-  <button type="submit" disabled={running}>Migrate from sonarr</button>
+  <button type="submit" disabled={running} bind:this={button}>Migrate from sonarr</button>
 </form>
 <p role="status">{status}</p>
 {#if report}

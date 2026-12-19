@@ -9,6 +9,7 @@ type Seen = { method: string; url: string; body: unknown }
 
 async function openPage(page: Page) {
   await signInAsAdmin(page)
+  await expect(page.locator('main')).toContainText('Manage Users Migrate from sonarr')
   await page.getByRole('link', { name: 'Migrate from sonarr' }).click()
   await expect(page.getByRole('heading', { name: 'Migrate from sonarr' })).toBeVisible()
 }
@@ -93,8 +94,8 @@ test('errors show as plain messages and clear the key', async ({ page }) => {
       alert: 'sonarr refused the API key',
     },
     {
-      name: 'no body',
-      answer: (route) => route.fulfill({ status: 500 }),
+      name: 'server error',
+      answer: (route) => route.fulfill({ status: 500, json: { error: 'internal error' } }),
       alert: 'Something went wrong. Try again.',
     },
     {
@@ -112,11 +113,21 @@ test('errors show as plain messages and clear the key', async ({ page }) => {
     await page.getByLabel('API key').fill(key)
     await submit(page)
     await expect(page.getByRole('alert'), row.name).toHaveText(row.alert)
+    await expect(page.getByRole('button', { name: 'Migrate from sonarr' })).toBeFocused()
     await expect(page.getByRole('status')).toHaveText('')
     await expect(page.getByLabel('API key')).toHaveValue('')
     expect(await page.content()).not.toContain(key)
     await expect(page.getByRole('heading', { name: 'Migration report' })).toHaveCount(0)
   }
+})
+
+test('an expired session goes to sign-in', async ({ page }) => {
+  await mock(page, (route) => route.fulfill({ status: 401, json: { error: 'not signed in' } }))
+  await openPage(page)
+  await fill(page)
+  await submit(page)
+
+  await expect(page).toHaveURL(/\/sign-in$/)
 })
 
 test('the real route answers a dead sonarr with an alert', async ({ page }) => {

@@ -119,7 +119,10 @@
     <a href="/shows">Shows</a>
     <a href="/movies">Movies</a>
     <a href="/artists">Artists</a>
-    {#if me.admin}<a href="/users">Manage Users</a><a href="/sonarr">Migrate from sonarr</a>{/if}
+    {#if me.admin}
+      <a href="/users">Manage Users</a>
+      <a href="/sonarr">Migrate from sonarr</a>
+    {/if}
     <button type="button" onclick={signOut}>Sign out</button>
   {/if}
 </main>
