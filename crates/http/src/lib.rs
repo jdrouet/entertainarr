@@ -16,12 +16,12 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, AlbumState, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads,
-    EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MovieStatus, MovieStore,
-    MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId, MusicMetadata, NotMigrated,
-    Pause, PersonStore, PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore,
-    ShowStore, ShowSummary, SonarrMigration, SonarrMigrationReport, SonarrMigrationStore,
-    SonarrRequest, SonarrSource, Subscribed, Subscriptions, TmdbId, TorrentClient, TvdbLookup,
-    User, UserId, UserStore, WatchedStore, Watching,
+    EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MigrationRequest,
+    MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId,
+    MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary, Principal, SESSION_TTL_SECS,
+    SeasonNumber, SessionStore, ShowStore, ShowSummary, SonarrMigration, SonarrMigrationReport,
+    SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, TmdbId, TorrentClient,
+    TvdbLookup, User, UserId, UserStore, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -793,7 +793,7 @@ async fn migrate_from_sonarr<M: Metadata + TvdbLookup, T: SonarrMigrationStore, 
     Extension(principal): Extension<Principal>,
     Json(form): Json<SonarrForm>,
 ) -> Response {
-    let request = SonarrRequest {
+    let request = MigrationRequest {
         url: &form.url,
         api_key: &form.api_key,
         from: &form.from,
