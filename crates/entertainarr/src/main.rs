@@ -13,14 +13,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use entertainarr_core::{
     Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports, Error,
     IMPORT_INTERVAL_SECS, Job, MovieDownloads, MovieImports, MovieWatching, Movies, Pause,
-    REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, SonarrMigration, Subscriptions, Watching,
-    hash_password, import_completed, search_wanted,
+    REFRESH_INTERVAL_SECS, RadarrMigration, Schedule, ScheduleStore, SonarrMigration,
+    Subscriptions, Watching, hash_password, import_completed, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::{DiskLibrary, DiskTags};
 use entertainarr_musicbrainz::MusicBrainz;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
+use entertainarr_radarr::Radarr;
 use entertainarr_sonarr::Sonarr;
 use entertainarr_sqlite::Sqlite;
 use entertainarr_tmdb::Tmdb;
@@ -245,6 +246,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Sonarr::new()?,
         config.library_tv.clone(),
     ));
+    let radarr_migration = Arc::new(RadarrMigration::new(
+        Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?,
+        store.clone(),
+        Radarr::new()?,
+        config.library_movies.clone(),
+    ));
     let imports = EpisodeImports::new(
         store.clone(),
         import_client,
@@ -311,6 +318,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             downloads,
             watching,
             sonarr_migration,
+            radarr_migration,
             &config.web_dir,
         ),
     )
