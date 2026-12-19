@@ -77,6 +77,10 @@ _Avoid_: torrent, result
 Moving a completed download into the Library under its canonical name and folder.
 _Avoid_: post-processing, move
 
+**Migration**:
+A one-time switch from sonarr: its Shows become Subscriptions, and the Episode files it has on disk are marked as in the Library. No file is moved; Episodes with no file become Wanted, as for any Subscription.
+_Avoid_: import, sync, schema migration
+
 **Needs check**:
 An Album in the Library whose track count matches none of its MusicBrainz releases; a User should check it.
 _Avoid_: flagged, suspicious
