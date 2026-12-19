@@ -875,15 +875,20 @@ impl SonarrMigrationStore for FakeMigrationStore {
     }
 }
 
-/// radarr port fake: canned movies and a failure switch.
+/// radarr port fake: canned movies, the url and key of each call, and a failure switch.
 #[derive(Clone, Default)]
 pub(crate) struct FakeRadarr {
     pub(crate) movies: Vec<RadarrMovie>,
+    pub(crate) requests: Arc<Mutex<Vec<(String, String)>>>,
     pub(crate) fail: bool,
 }
 
 impl RadarrSource for FakeRadarr {
-    async fn movies(&self, _url: &str, _api_key: &str) -> Result<Vec<RadarrMovie>, Error> {
+    async fn movies(&self, url: &str, api_key: &str) -> Result<Vec<RadarrMovie>, Error> {
+        self.requests
+            .lock()
+            .expect("lock")
+            .push((url.to_owned(), api_key.to_owned()));
         if self.fail {
             return Err(Error::Radarr);
         }

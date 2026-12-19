@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use crate::{
-    Error, Metadata, MigrationRequest, Movie, NotMigrated, Principal, TmdbId, library_file,
+    Error, Metadata, MigrationRequest, Movie, NotMigrated, PathMapping, Principal, TmdbId,
+    library_file,
 };
 
 /// A radarr movie; `path` is its file's path, `None` when radarr gives none.
@@ -68,16 +69,17 @@ impl<M: Metadata, S: RadarrMigrationStore, K: RadarrSource> RadarrMigration<M, S
     }
 
     /// Migrates each radarr movie whose TMDB id finds a TMDB Movie and whose file, if it has
-    /// one, is strictly inside `library.movies`, one movie at a time.
+    /// one, is strictly inside `library.movies` after the path mapping, one movie at a time.
     ///
     /// # Errors
-    /// The first radarr, metadata or store error stops the run; movies stored before it stay
-    /// stored.
+    /// `PathMapping` before radarr is called. Else the first radarr, metadata or store error
+    /// stops the run; movies stored before it stay stored.
     pub async fn run(
         &self,
         _by: &Principal,
         request: &MigrationRequest<'_>,
     ) -> Result<RadarrMigrationReport, Error> {
+        let mapping = PathMapping::parse(request.from, request.to)?;
         let mut report = RadarrMigrationReport::default();
         for movie in self.source.movies(request.url, request.api_key).await? {
             let Some(id) = movie.tmdb_id else {
@@ -90,7 +92,7 @@ impl<M: Metadata, S: RadarrMigrationStore, K: RadarrSource> RadarrMigration<M, S
                 let Some(path) = movie
                     .path
                     .as_deref()
-                    .and_then(|p| library_file(p, None, &self.library))
+                    .and_then(|p| library_file(p, mapping.as_ref(), &self.library))
                 else {
                     report
                         .not_migrated
@@ -139,6 +141,12 @@ mod tests {
         api_key: "key",
         from: "",
         to: "",
+    };
+
+    const MAPPED: MigrationRequest<'static> = MigrationRequest {
+        from: "/radarr",
+        to: "/",
+        ..REQUEST
     };
 
     const RIG_LIBRARY: &str = "/movies";
@@ -192,6 +200,16 @@ mod tests {
         metadata: &FakeMetadata,
         store: &FakeMovieMigrationStore,
     ) -> Result<RadarrMigrationReport, Error> {
+        migrate_as(&admin(), &REQUEST, radarr, metadata, store)
+    }
+
+    fn migrate_as(
+        by: &Principal,
+        request: &MigrationRequest<'_>,
+        radarr: &FakeRadarr,
+        metadata: &FakeMetadata,
+        store: &FakeMovieMigrationStore,
+    ) -> Result<RadarrMigrationReport, Error> {
         block_on(
             RadarrMigration::new(
                 metadata.clone(),
@@ -199,8 +217,23 @@ mod tests {
                 radarr.clone(),
                 PathBuf::from(RIG_LIBRARY),
             )
-            .run(&admin(), &REQUEST),
+            .run(by, request),
         )
+    }
+
+    fn andor_rig(
+        by: &Principal,
+        request: &MigrationRequest<'_>,
+    ) -> (
+        Result<RadarrMigrationReport, Error>,
+        FakeRadarr,
+        FakeMovieMigrationStore,
+    ) {
+        let radarr = radarr(vec![with_file("Andor", 1, "/movies/andor.mkv")]);
+        let metadata = metadata(vec![tmdb_movie(1, "Andor")]);
+        let store = FakeMovieMigrationStore::default();
+        let result = migrate_as(by, request, &radarr, &metadata, &store);
+        (result, radarr, store)
     }
 
     fn stored(store: &FakeMovieMigrationStore) -> Vec<(u32, Option<String>)> {
@@ -221,6 +254,10 @@ mod tests {
             .iter()
             .map(|id| id.get())
             .collect()
+    }
+
+    fn requests(radarr: &FakeRadarr) -> Vec<(String, String)> {
+        radarr.requests.lock().expect("lock").clone()
     }
 
     #[test]
@@ -326,6 +363,83 @@ mod tests {
             ]
         );
         assert_eq!(calls(&metadata), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn movie_file_is_stored_at_its_mapped_library_path() {
+        let radarr = radarr(vec![
+            with_file("Zulu", 603, "/radarr/movies/Zulu/z.mkv"),
+            with_file("Ugly", 11, "/movies/u.mkv"),
+            with_file("Andor", 1, "/radarr/movies/a.mkv"),
+            with_file("Venture", 12, "/radarr/other/v.mkv"),
+            without_file("Brazil", 2),
+        ]);
+        let metadata = metadata(
+            [
+                (603, "Zulu"),
+                (11, "Ugly"),
+                (1, "Andor"),
+                (12, "Venture"),
+                (2, "Brazil"),
+            ]
+            .into_iter()
+            .map(|(id, title)| tmdb_movie(id, title))
+            .collect(),
+        );
+        let store = FakeMovieMigrationStore::default();
+
+        let report = migrate_as(&admin(), &MAPPED, &radarr, &metadata, &store).expect("run");
+
+        assert_eq!(
+            report.not_migrated,
+            [
+                ("Ugly".to_owned(), NotMigrated::OutsideLibrary),
+                ("Venture".to_owned(), NotMigrated::OutsideLibrary),
+            ]
+        );
+        assert_eq!(report.migrated, 3);
+        assert_eq!(
+            stored(&store),
+            [
+                (603, Some("/movies/Zulu/z.mkv".to_owned())),
+                (1, Some("/movies/a.mkv".to_owned())),
+                (2, None),
+            ]
+        );
+        assert_eq!(calls(&metadata), [603, 1, 2]);
+        assert_eq!(
+            requests(&radarr),
+            [("http://radarr.local".to_owned(), "key".to_owned())]
+        );
+    }
+
+    #[test]
+    fn invalid_path_mapping_is_refused_before_radarr_is_called() {
+        let request = |from, to| MigrationRequest {
+            from,
+            to,
+            ..REQUEST
+        };
+        for (from, to) in [
+            ("/movies", ""),
+            ("", "/movies"),
+            ("movies", "/"),
+            ("/radarr/..", "/"),
+            (" /radarr", "/"),
+        ] {
+            let (result, radarr, store) = andor_rig(&admin(), &request(from, to));
+
+            assert!(
+                matches!(result, Err(Error::PathMapping)),
+                "({from:?}, {to:?})"
+            );
+            assert!(requests(&radarr).is_empty(), "({from:?}, {to:?})");
+            assert!(stored(&store).is_empty(), "({from:?}, {to:?})");
+        }
+
+        let (result, _, store) = andor_rig(&admin(), &request("  ", "  "));
+        assert_eq!(result.expect("blank mapping is no mapping").migrated, 1);
+        assert_eq!(stored(&store).len(), 1);
     }
 
     #[test]
