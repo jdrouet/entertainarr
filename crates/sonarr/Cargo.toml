@@ -1,0 +1,18 @@
+[package]
+name = "entertainarr-sonarr"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+entertainarr-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "time"] }
+
+[lints]
+workspace = true
