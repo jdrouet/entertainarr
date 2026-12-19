@@ -1,0 +1,7 @@
+[
+  {"title":"No Id Movie","tmdbId":0},
+  {"title":"Unknown Movie","tmdbId":99,"hasFile":false},
+  {"title":"Elsewhere Movie","tmdbId":12,"hasFile":true,"movieFile":{"path":"/elsewhere/e.mkv"}},
+  {"title":"Stub Credit","tmdbId":10,"hasFile":true,"movieFile":{"path":"/radarr/movies/Stub Credit (2021)/Stub Credit.mkv"}},
+  {"title":"Stub Movie","tmdbId":11,"hasFile":false}
+]

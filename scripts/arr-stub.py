@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Test-only sonarr stand-in: serves fixtures only when the e2e key comes in the X-Api-Key header."""
+"""Test-only sonarr/radarr stand-in: serves the fixtures in argv[2] only when the key in argv[1] comes in the X-Api-Key header."""
 import http.server
 import re
 import sys
 from pathlib import Path
 
-KEY = "e2e-sonarr-key"
-FIXTURES = Path(__file__).resolve().parent / "sonarr-fixtures"
+KEY = sys.argv[1]
+FIXTURES = Path(sys.argv[2])
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
