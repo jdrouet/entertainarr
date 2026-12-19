@@ -21,9 +21,9 @@ impl PathMapping {
     }
 }
 
-/// Where a sonarr file is in the TV Library: `path` with the mapping's prefix replaced.
-/// `None` unless `path` is absolute with no `..`, starts with the mapping's prefix, and the
-/// result is strictly inside `library`; prefixes compare by path component.
+/// Where a sonarr file is in the TV Library: `path` with the mapping's prefix replaced, normalised
+/// (no `.` or repeated `/`). `None` unless `path` is absolute with no `..`, starts with the
+/// mapping's prefix, and the result is strictly inside `library`; prefixes compare by component.
 #[must_use]
 pub fn library_file(path: &str, mapping: Option<&PathMapping>, library: &Path) -> Option<String> {
     let path = Path::new(path);
@@ -34,6 +34,7 @@ pub fn library_file(path: &str, mapping: Option<&PathMapping>, library: &Path) -
         Some(mapping) => mapping.to.join(path.strip_prefix(&mapping.from).ok()?),
         None => path.to_path_buf(),
     };
+    let mapped: PathBuf = mapped.components().collect();
     if mapped.strip_prefix(library).ok()?.as_os_str().is_empty() {
         return None;
     }
@@ -93,6 +94,21 @@ mod tests {
                 "row {path} with {from} -> {to}"
             );
         }
+        assert_eq!(
+            mapped("/tv/Show/a.mkv", "/tv", "/data/./tv").as_deref(),
+            Some("/data/tv/Show/a.mkv"),
+            "row /tv/Show/a.mkv with /tv -> /data/./tv"
+        );
+        assert_eq!(
+            mapped("/tv/./Show/a.mkv", "/tv", "/data/tv").as_deref(),
+            Some("/data/tv/Show/a.mkv"),
+            "row /tv/./Show/a.mkv with /tv -> /data/tv"
+        );
+        assert_eq!(
+            mapped("/Show/a.mkv", "/", "/data/tv").as_deref(),
+            Some("/data/tv/Show/a.mkv"),
+            "row /Show/a.mkv with / -> /data/tv"
+        );
     }
 
     #[test]
@@ -117,7 +133,13 @@ mod tests {
             Some("/data/tv/Show/a.mkv"),
             "row /data/tv/Show/a.mkv is inside the Library"
         );
+        assert_eq!(
+            unmapped("/data/tv/./Show//a.mkv").as_deref(),
+            Some("/data/tv/Show/a.mkv"),
+            "row /data/tv/./Show//a.mkv is normalised"
+        );
         for path in [
+            "/data/tv/.",
             "/data/tvshows/a.mkv",
             "/data/movies/a.mkv",
             "/data/tv",
