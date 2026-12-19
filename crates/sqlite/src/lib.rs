@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session, user, Show, Movie, Person, Artist, Watched and schedule ports.
+//! SQLite adapter for the core session, user, Show, sonarr Migration, Movie, Person, Artist, Watched and schedule ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -10,8 +10,8 @@ use entertainarr_core::{
     AirDate, Album, AlbumState, AlbumStore, Artist, ArtistStore, ArtistSummary, CountryCode,
     Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore,
     MovieSummary, MusicBrainzId, PasswordHash, PersonStore, ScheduleStore, SearchOutcome,
-    SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId,
-    UserStore, Username, WatchedStore,
+    SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary, SonarrMigrationStore,
+    TmdbId, User, UserId, UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -171,21 +171,7 @@ impl ShowStore for Sqlite {
             .await
             .map_err(store_err)?;
         let summary = &show.summary;
-        let created = sqlx::query(
-            "INSERT INTO shows (tmdb_id, title, first_air_date, poster_url, origin_country) \
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(tmdb_id) DO NOTHING",
-        )
-        .bind(i64::from(summary.id.get()))
-        .bind(&summary.title)
-        .bind(summary.first_air_date.map(|date| date.to_string()))
-        .bind(summary.poster_url.as_deref())
-        .bind(summary.origin_country.as_ref().map(CountryCode::as_str))
-        .execute(&mut *tx)
-        .await
-        .map_err(store_err)?
-        .rows_affected()
-            == 1;
-        if !created {
+        if !insert_summary(&mut tx, summary).await? {
             return Ok(false);
         }
         for episode in &show.episodes {
@@ -222,19 +208,7 @@ impl ShowStore for Sqlite {
             return Ok(false);
         }
         for episode in episodes {
-            sqlx::query(
-                "INSERT INTO episodes (show_id, season, number, title, air_date) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(show_id, season, number) \
-                 DO UPDATE SET title = excluded.title, air_date = excluded.air_date",
-            )
-            .bind(id)
-            .bind(i64::from(episode.season.get()))
-            .bind(i64::from(episode.number.get()))
-            .bind(&episode.title)
-            .bind(episode.air_date.map(|date| date.to_string()))
-            .execute(&mut *tx)
-            .await
-            .map_err(store_err)?;
+            upsert_episode(&mut tx, id, episode).await?;
         }
         tx.commit().await.map_err(store_err)?;
         Ok(true)
@@ -465,6 +439,80 @@ impl ShowStore for Sqlite {
         .map(|_| ())
         .map_err(store_err)
     }
+}
+
+impl SonarrMigrationStore for Sqlite {
+    async fn migrate_show(
+        &self,
+        show: &Show,
+        files: &[(SeasonNumber, EpisodeNumber, String)],
+    ) -> Result<(), CoreError> {
+        let id = i64::from(show.summary.id.get());
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        insert_summary(&mut tx, &show.summary).await?;
+        for episode in &show.episodes {
+            upsert_episode(&mut tx, id, episode).await?;
+        }
+        for (season, number, path) in files {
+            // A path set by an earlier run, or an Import's NULL, is kept.
+            sqlx::query(
+                "UPDATE episodes SET in_library = 1, library_path = ?1 \
+                 WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND in_library = 0",
+            )
+            .bind(path)
+            .bind(id)
+            .bind(i64::from(season.get()))
+            .bind(i64::from(number.get()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)
+    }
+}
+
+async fn insert_summary(
+    tx: &mut sqlx::SqliteConnection,
+    summary: &ShowSummary,
+) -> Result<bool, CoreError> {
+    sqlx::query(
+        "INSERT INTO shows (tmdb_id, title, first_air_date, poster_url, origin_country) \
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(tmdb_id) DO NOTHING",
+    )
+    .bind(i64::from(summary.id.get()))
+    .bind(&summary.title)
+    .bind(summary.first_air_date.map(|date| date.to_string()))
+    .bind(summary.poster_url.as_deref())
+    .bind(summary.origin_country.as_ref().map(CountryCode::as_str))
+    .execute(&mut *tx)
+    .await
+    .map(|result| result.rows_affected() == 1)
+    .map_err(store_err)
+}
+
+async fn upsert_episode(
+    tx: &mut sqlx::SqliteConnection,
+    show: i64,
+    episode: &Episode,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        "INSERT INTO episodes (show_id, season, number, title, air_date) \
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(show_id, season, number) \
+         DO UPDATE SET title = excluded.title, air_date = excluded.air_date",
+    )
+    .bind(show)
+    .bind(i64::from(episode.season.get()))
+    .bind(i64::from(episode.number.get()))
+    .bind(&episode.title)
+    .bind(episode.air_date.map(|date| date.to_string()))
+    .execute(&mut *tx)
+    .await
+    .map(|_| ())
+    .map_err(store_err)
 }
 
 impl MovieStore for Sqlite {
@@ -1387,8 +1435,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 15);
-        assert_eq!(succeeded, 15);
+        assert_eq!(applied, 16);
+        assert_eq!(succeeded, 16);
     }
 
     #[tokio::test]
@@ -1887,6 +1935,287 @@ mod tests {
                 (episode(1, 2, "b", None), false)
             ]
         );
+    }
+
+    type MigrationFile = (SeasonNumber, EpisodeNumber, String);
+    type LibraryRow = (i64, i64, i64, Option<String>);
+
+    fn file(season: u16, number: u16, path: &str) -> MigrationFile {
+        (
+            SeasonNumber::new(season),
+            EpisodeNumber::new(number),
+            path.into(),
+        )
+    }
+
+    fn row(season: i64, number: i64, in_library: i64, path: Option<&str>) -> LibraryRow {
+        (season, number, in_library, path.map(Into::into))
+    }
+
+    async fn migrate(store: &Sqlite, show: &Show, files: &[MigrationFile]) {
+        store.migrate_show(show, files).await.expect("migrate");
+    }
+
+    async fn library_rows(path: &Path, show: i64) -> Vec<LibraryRow> {
+        sqlx::query_as(
+            "SELECT season, number, in_library, library_path FROM episodes \
+             WHERE show_id = ?1 ORDER BY season, number",
+        )
+        .bind(show)
+        .fetch_all(&mut raw(path).await)
+        .await
+        .expect("rows")
+    }
+
+    #[tokio::test]
+    async fn migration_subscribes_and_puts_on_disk_episodes_in_the_library() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        let other = show(
+            2,
+            "Other",
+            vec![episode(1, 1, "o1", None), episode(1, 2, "o2", None)],
+        );
+        store.insert_show(&other).await.expect("decoy");
+        let episodes = vec![
+            episode(1, 1, "a", None),
+            episode(1, 2, "b", None),
+            episode(1, 3, "c", None),
+            episode(2, 1, "d", None),
+        ];
+        let p = "/data/tv/Show/S01E01-E02.mkv";
+        migrate(
+            &store,
+            &show(1, "Show", episodes),
+            &[file(1, 1, p), file(1, 2, p)],
+        )
+        .await;
+
+        let titles: Vec<_> = store.list_shows().await.expect("list");
+        let titles: Vec<_> = titles.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Other", "Show"]);
+        let flags: Vec<_> = episodes_of(&store, 1)
+            .await
+            .expect("stored")
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect();
+        assert_eq!(flags, [true, true, false, false]);
+        assert_eq!(
+            library_rows(&path, 1).await,
+            [
+                row(1, 1, 1, Some(p)),
+                row(1, 2, 1, Some(p)),
+                row(1, 3, 0, None),
+                row(2, 1, 0, None)
+            ]
+        );
+        assert_eq!(
+            library_rows(&path, 2).await,
+            [row(1, 1, 0, None), row(1, 2, 0, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn migrating_twice_duplicates_nothing_and_keeps_the_first_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        let one = show(
+            1,
+            "Show",
+            vec![episode(1, 1, "a", None), episode(1, 2, "b", None)],
+        );
+        migrate(&store, &one, &[file(1, 1, "/data/tv/a.mkv")]).await;
+        let files = [file(1, 1, "/data/tv/b.mkv"), file(1, 2, "/data/tv/c.mkv")];
+        migrate(&store, &one, &files).await;
+
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM shows").await, 1);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM episodes").await, 2);
+        assert_eq!(
+            library_rows(&path, 1).await,
+            [
+                row(1, 1, 1, Some("/data/tv/a.mkv")),
+                row(1, 2, 1, Some("/data/tv/c.mkv"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_an_existing_subscriptions_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        let old = vec![
+            episode(1, 1, "a", None),
+            episode(1, 2, "b", None),
+            episode(1, 3, "c", None),
+        ];
+        store
+            .insert_show(&show(1, "Old", old))
+            .await
+            .expect("insert");
+        claim(&store, 1, 1, 1, 'a').await;
+        let imported = store
+            .mark_imported(tmdb(1), s1(), e1(), &infohash('a'))
+            .await
+            .expect("import");
+        assert!(imported);
+        claim(&store, 1, 1, 2, 'b').await;
+        let before = store.searches(tmdb(1)).await.expect("searches");
+
+        let new = vec![
+            episode(1, 1, "a2", None),
+            episode(1, 2, "b2", None),
+            episode(1, 3, "c2", None),
+            episode(1, 4, "d", None),
+        ];
+        migrate(
+            &store,
+            &show(1, "New", new),
+            &[file(1, 1, "/x"), file(1, 2, "/y")],
+        )
+        .await;
+
+        let shows = store.list_shows().await.expect("list");
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].title, "Old");
+        assert_eq!(store.searches(tmdb(1)).await.expect("searches"), before);
+        let stored: Vec<_> = episodes_of(&store, 1)
+            .await
+            .expect("stored")
+            .into_iter()
+            .map(|(e, l)| (e.title, l))
+            .collect();
+        let titles = [("a2", true), ("b2", true), ("c2", false), ("d", false)];
+        assert_eq!(stored, titles.map(|(t, l)| (t.to_owned(), l)));
+        assert_eq!(
+            library_rows(&path, 1).await,
+            [
+                row(1, 1, 1, None),
+                row(1, 2, 1, Some("/y")),
+                row(1, 3, 0, None),
+                row(1, 4, 0, None)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_ignores_a_file_for_an_unknown_episode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        let files = [file(1, 1, "/a"), file(1, 9, "/z"), file(2, 1, "/w")];
+        migrate(
+            &store,
+            &show(1, "Show", vec![episode(1, 1, "a", None)]),
+            &files,
+        )
+        .await;
+
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM episodes").await, 1);
+        assert_eq!(library_rows(&path, 1).await, [row(1, 1, 1, Some("/a"))]);
+    }
+
+    #[tokio::test]
+    async fn library_path_schema_change_keeps_existing_episodes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0016").await;
+        let hash = "a".repeat(40);
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO shows (tmdb_id, title) VALUES (1, 'Old'); \
+                 INSERT INTO episodes (show_id, season, number, title, in_library) \
+                 VALUES (1, 1, 1, 'a', 1); \
+                 INSERT INTO episodes (show_id, season, number, title, searched_at, torrent_hash) \
+                 VALUES (1, 1, 2, 'b', 5, '{hash}'); \
+                 INSERT INTO episodes (show_id, season, number, title) VALUES (1, 1, 3, 'c')"
+            ),
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+        assert_eq!(
+            library_rows(&path, 1).await,
+            [row(1, 1, 1, None), row(1, 2, 0, None), row(1, 3, 0, None)]
+        );
+        let stored = episodes_of(&store, 1).await.expect("stored");
+        let flags: Vec<_> = stored.iter().map(|(e, l)| (e.title.as_str(), *l)).collect();
+        assert_eq!(flags, [("a", true), ("b", false), ("c", false)]);
+        assert_eq!(
+            store.searches(tmdb(1)).await.expect("searches"),
+            [(s1(), e2(), at(5, SearchOutcome::Sent(infohash('a'))))]
+        );
+
+        let all = vec![
+            episode(1, 1, "a", None),
+            episode(1, 2, "b", None),
+            episode(1, 3, "c", None),
+        ];
+        migrate(
+            &store,
+            &show(1, "Old", all),
+            &[file(1, 1, "/x"), file(1, 3, "/z")],
+        )
+        .await;
+        assert_eq!(
+            library_rows(&path, 1).await,
+            [
+                row(1, 1, 1, None),
+                row(1, 2, 0, None),
+                row(1, 3, 1, Some("/z"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_migration_changes_nothing() {
+        let rows = [
+            (
+                "insert refused",
+                "CREATE TRIGGER refuse BEFORE INSERT ON shows BEGIN SELECT RAISE(ABORT, 'no'); END",
+                show(2, "Two", vec![]),
+                vec![],
+            ),
+            (
+                "episode refused",
+                "CREATE TRIGGER refuse BEFORE INSERT ON episodes WHEN NEW.number = 2 \
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+                show(
+                    2,
+                    "Two",
+                    vec![episode(1, 1, "a", None), episode(1, 2, "b", None)],
+                ),
+                vec![],
+            ),
+            (
+                "library update refused",
+                "CREATE TRIGGER refuse BEFORE UPDATE OF library_path ON episodes \
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+                show(2, "Two", vec![episode(1, 1, "a", None)]),
+                vec![file(1, 1, "/a")],
+            ),
+        ];
+        for (name, trigger, show, files) in rows {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("db.sqlite");
+            let store = open_in(&dir).await;
+            raw_exec(&path, trigger).await;
+            let result = store.migrate_show(&show, &files).await;
+            assert!(matches!(result, Err(CoreError::Store)), "{name}");
+            assert_eq!(
+                count(&path, "SELECT COUNT(*) FROM shows").await,
+                0,
+                "{name}"
+            );
+            assert_eq!(
+                count(&path, "SELECT COUNT(*) FROM episodes").await,
+                0,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
