@@ -9,9 +9,9 @@ use std::path::Path;
 use entertainarr_core::{
     AirDate, Album, AlbumState, AlbumStore, Artist, ArtistStore, ArtistSummary, CountryCode,
     Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore,
-    MovieSummary, MusicBrainzId, PasswordHash, PersonStore, ScheduleStore, SearchOutcome,
-    SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary, SonarrMigrationStore,
-    TmdbId, User, UserId, UserStore, Username, WatchedStore,
+    MovieSummary, MusicBrainzId, PasswordHash, PersonStore, RadarrMigrationStore, ScheduleStore,
+    SearchOutcome, SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary,
+    SonarrMigrationStore, TmdbId, User, UserId, UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -475,6 +475,40 @@ impl SonarrMigrationStore for Sqlite {
     }
 }
 
+impl RadarrMigrationStore for Sqlite {
+    async fn migrate_movie(&self, movie: &Movie, path: Option<&str>) -> Result<(), CoreError> {
+        let summary = &movie.summary;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        sqlx::query(INSERT_MOVIE)
+            .bind(i64::from(summary.id.get()))
+            .bind(&summary.title)
+            .bind(summary.release_date.map(|date| date.to_string()))
+            .bind(summary.poster_url.as_deref())
+            .bind(movie.digital_release.map(|date| date.to_string()))
+            .bind(movie.physical_release.map(|date| date.to_string()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        if let Some(path) = path {
+            // A path set by an earlier run, or an Import's NULL, is kept.
+            sqlx::query(
+                "UPDATE movies SET in_library = 1, library_path = ?1 \
+                 WHERE tmdb_id = ?2 AND in_library = 0",
+            )
+            .bind(path)
+            .bind(i64::from(summary.id.get()))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)
+    }
+}
+
 async fn insert_summary(
     tx: &mut sqlx::SqliteConnection,
     summary: &ShowSummary,
@@ -518,21 +552,17 @@ async fn upsert_episode(
 impl MovieStore for Sqlite {
     async fn insert_movie(&self, movie: &Movie) -> Result<bool, CoreError> {
         let summary = &movie.summary;
-        sqlx::query(
-            "INSERT INTO movies (tmdb_id, title, release_date, poster_url, digital_release, \
-             physical_release) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(tmdb_id) DO UPDATE SET direct = 1 WHERE direct = 0",
-        )
-        .bind(i64::from(summary.id.get()))
-        .bind(&summary.title)
-        .bind(summary.release_date.map(|date| date.to_string()))
-        .bind(summary.poster_url.as_deref())
-        .bind(movie.digital_release.map(|date| date.to_string()))
-        .bind(movie.physical_release.map(|date| date.to_string()))
-        .execute(&self.pool)
-        .await
-        .map(|result| result.rows_affected() == 1)
-        .map_err(store_err)
+        sqlx::query(INSERT_MOVIE)
+            .bind(i64::from(summary.id.get()))
+            .bind(&summary.title)
+            .bind(summary.release_date.map(|date| date.to_string()))
+            .bind(summary.poster_url.as_deref())
+            .bind(movie.digital_release.map(|date| date.to_string()))
+            .bind(movie.physical_release.map(|date| date.to_string()))
+            .execute(&self.pool)
+            .await
+            .map(|result| result.rows_affected() == 1)
+            .map_err(store_err)
     }
 
     async fn update_movie(&self, movie: &Movie) -> Result<bool, CoreError> {
@@ -828,6 +858,10 @@ impl PersonStore for Sqlite {
         Ok(true)
     }
 }
+
+const INSERT_MOVIE: &str = "INSERT INTO movies (tmdb_id, title, release_date, poster_url, \
+     digital_release, physical_release) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+     ON CONFLICT(tmdb_id) DO UPDATE SET direct = 1 WHERE direct = 0";
 
 // Movies no Subscription wants any more; In Library or sent ones stay.
 const SWEEP: &str = "DELETE FROM movies WHERE direct = 0 AND in_library = 0 \
@@ -1435,8 +1469,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 16);
-        assert_eq!(succeeded, 16);
+        assert_eq!(applied, 17);
+        assert_eq!(succeeded, 17);
     }
 
     #[tokio::test]
@@ -2216,6 +2250,218 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    type MovieLibraryRow = (i64, i64, i64, Option<String>);
+
+    async fn movie_rows(path: &Path) -> Vec<MovieLibraryRow> {
+        sqlx::query_as(
+            "SELECT tmdb_id, in_library, direct, library_path FROM movies ORDER BY tmdb_id",
+        )
+        .fetch_all(&mut raw(path).await)
+        .await
+        .expect("rows")
+    }
+
+    fn movie_row(id: i64, in_library: i64, direct: i64, path: Option<&str>) -> MovieLibraryRow {
+        (id, in_library, direct, path.map(Into::into))
+    }
+
+    async fn movie_text(path: &Path, sql: &'static str) -> String {
+        sqlx::query_scalar(sql)
+            .fetch_one(&mut raw(path).await)
+            .await
+            .expect("text")
+    }
+
+    #[tokio::test]
+    async fn movie_migration_subscribes_and_puts_a_file_in_the_library() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        assert!(
+            store
+                .insert_movie(&movie(3, "Three", [None, None, None]))
+                .await
+                .expect("insert")
+        );
+        for (id, file) in [(1, Some("/m/a.mkv")), (2, None)] {
+            store
+                .migrate_movie(&movie(id, "M", [None, None, None]), file)
+                .await
+                .expect("migrate");
+        }
+        assert_eq!(
+            movie_rows(&path).await,
+            [
+                movie_row(1, 1, 1, Some("/m/a.mkv")),
+                movie_row(2, 0, 1, None),
+                movie_row(3, 0, 1, None)
+            ]
+        );
+        assert_eq!(store.library_movies().await.expect("library"), [tmdb(1)]);
+    }
+
+    #[tokio::test]
+    async fn migrating_a_movie_twice_duplicates_nothing_and_keeps_the_first_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        for file in [Some("/a"), Some("/b"), None] {
+            store
+                .migrate_movie(&movie(1, "One", [None, None, None]), file)
+                .await
+                .expect("migrate");
+        }
+        assert_eq!(movie_rows(&path).await, [movie_row(1, 1, 1, Some("/a"))]);
+    }
+
+    #[tokio::test]
+    async fn movie_migration_keeps_an_existing_subscriptions_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        assert!(subscribe_person(&store, 9, &[movie(4, "Four", [None, None, None])]).await);
+        store
+            .migrate_movie(&movie(4, "New title", [None, None, None]), None)
+            .await
+            .expect("migrate");
+        assert_eq!(movie_rows(&path).await, [movie_row(4, 0, 1, None)]);
+        assert_eq!(
+            movie_text(&path, "SELECT title FROM movies WHERE tmdb_id = 4").await,
+            "Four"
+        );
+
+        for id in [5, 6] {
+            assert!(
+                store
+                    .insert_movie(&movie(id, "M", [None, None, None]))
+                    .await
+                    .expect("insert")
+            );
+        }
+        assert!(claim_movie(&store, 5, 'e', 7).await);
+        store
+            .migrate_movie(&movie(5, "M", [None, None, None]), Some("/m/e.mkv"))
+            .await
+            .expect("migrate");
+        assert_eq!(
+            movie_rows(&path)
+                .await
+                .into_iter()
+                .filter(|row| row.0 == 5)
+                .collect::<Vec<_>>(),
+            [movie_row(5, 1, 1, Some("/m/e.mkv"))]
+        );
+        assert_eq!(
+            movie_text(&path, "SELECT torrent_hash FROM movies WHERE tmdb_id = 5").await,
+            infohash('e').as_str()
+        );
+        assert!(!mark_movie(&store, 5, 'e').await);
+
+        assert!(claim_movie(&store, 6, 'f', 7).await);
+        assert!(mark_movie(&store, 6, 'f').await);
+        store
+            .migrate_movie(&movie(6, "M", [None, None, None]), Some("/m/f.mkv"))
+            .await
+            .expect("migrate");
+        assert_eq!(
+            movie_rows(&path)
+                .await
+                .into_iter()
+                .filter(|row| row.0 == 6)
+                .collect::<Vec<_>>(),
+            [movie_row(6, 1, 1, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_movie_migration_changes_nothing() {
+        let update_refused = "CREATE TRIGGER refuse BEFORE UPDATE OF library_path ON movies \
+                              BEGIN SELECT RAISE(ABORT, 'no'); END";
+        let rows = [
+            ("library update refused", update_refused, None, 7, vec![]),
+            (
+                "existing kept",
+                update_refused,
+                Some(8),
+                8,
+                vec![movie_row(8, 0, 0, None)],
+            ),
+            (
+                "insert refused",
+                "CREATE TRIGGER refuse BEFORE INSERT ON movies \
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+                None,
+                7,
+                vec![],
+            ),
+        ];
+        for (name, trigger, covered, id, expected) in rows {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("db.sqlite");
+            let store = open_in(&dir).await;
+            if let Some(covered) = covered {
+                assert!(
+                    subscribe_person(&store, 9, &[movie(covered, "C", [None, None, None])]).await,
+                    "{name}"
+                );
+            }
+            raw_exec(&path, trigger).await;
+            let result = store
+                .migrate_movie(&movie(id, "M", [None, None, None]), Some("/a"))
+                .await;
+            assert!(matches!(result, Err(CoreError::Store)), "{name}");
+            assert_eq!(movie_rows(&path).await, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn movie_library_path_schema_change_keeps_existing_movies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0017").await;
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO movies (tmdb_id, title, in_library) VALUES (1, 'In', 1); \
+                 INSERT INTO movies (tmdb_id, title, searched_at, torrent_hash) \
+                 VALUES (2, 'Claimed', 5, '{}'); \
+                 INSERT INTO movies (tmdb_id, title) VALUES (3, 'Plain')",
+                "a".repeat(40)
+            ),
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+        assert_eq!(
+            movie_rows(&path).await,
+            [
+                movie_row(1, 1, 1, None),
+                movie_row(2, 0, 1, None),
+                movie_row(3, 0, 1, None)
+            ]
+        );
+        assert_eq!(store.library_movies().await.expect("library"), [tmdb(1)]);
+        assert_eq!(movie_ids(&store).await, [2, 1, 3]);
+        assert_eq!(
+            store.movie_searches().await.expect("searches"),
+            [(tmdb(2), at(5, SearchOutcome::Sent(infohash('a'))))]
+        );
+
+        for (id, title, file) in [(1, "In", "/x"), (3, "Plain", "/z")] {
+            store
+                .migrate_movie(&movie(id, title, [None, None, None]), Some(file))
+                .await
+                .expect("migrate");
+        }
+        assert_eq!(
+            movie_rows(&path).await,
+            [
+                movie_row(1, 1, 1, None),
+                movie_row(2, 0, 1, None),
+                movie_row(3, 1, 1, Some("/z"))
+            ]
+        );
     }
 
     #[tokio::test]
