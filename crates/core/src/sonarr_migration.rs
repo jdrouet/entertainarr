@@ -49,6 +49,10 @@ pub trait SonarrMigrationStore: Send + Sync + 'static {
 pub struct SonarrRequest<'a> {
     pub url: &'a str,
     pub api_key: &'a str,
+    /// sonarr's path prefix, replaced by `to`; both blank means no mapping.
+    pub from: &'a str,
+    /// entertainarr's prefix that replaces `from`.
+    pub to: &'a str,
 }
 
 impl fmt::Debug for SonarrRequest<'_> {
@@ -56,6 +60,8 @@ impl fmt::Debug for SonarrRequest<'_> {
         f.debug_struct("SonarrRequest")
             .field("url", &"<redacted>")
             .field("api_key", &"<redacted>")
+            .field("from", &self.from)
+            .field("to", &self.to)
             .finish()
     }
 }
@@ -65,6 +71,8 @@ impl fmt::Debug for SonarrRequest<'_> {
 pub enum NotMigrated {
     /// It has no TVDB id, or TMDB has no Show for it.
     NoTmdbShow,
+    /// A non-special file of it has no path, or a path outside `library.tv` after the path mapping.
+    OutsideLibrary,
 }
 
 /// What a sonarr Migration did. Both lists are ordered by title, then by their other part.
@@ -82,49 +90,78 @@ pub struct SonarrMigration<M, S, K> {
     metadata: M,
     store: S,
     source: K,
+    library: PathBuf,
 }
 
 impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrMigration<M, S, K> {
+    /// `library` is `library.tv`: every migrated file must be strictly inside it.
     #[must_use]
-    pub fn new(metadata: M, store: S, source: K) -> Self {
+    pub fn new(metadata: M, store: S, source: K, library: PathBuf) -> Self {
         Self {
             metadata,
             store,
             source,
+            library,
         }
     }
 
-    /// Migrates each sonarr series whose TVDB id finds a TMDB Show, one series at a time;
-    /// specials and files without a path are left out.
+    /// Migrates each sonarr series whose TVDB id finds a TMDB Show and whose files are all
+    /// strictly inside `library.tv` after the path mapping, one series at a time; specials are
+    /// left out.
     ///
     /// # Errors
-    /// `Forbidden` for a User, then `InvalidSonarr` for a blank URL or key, both before sonarr
-    /// is called. Else the first sonarr, metadata or store error stops the run; series stored
-    /// before it stay stored.
+    /// `Forbidden` for a User, then `PathMapping`, then `InvalidSonarr` for a blank URL or key, all
+    /// before sonarr is called. Else the first sonarr, metadata or store error stops the run;
+    /// series stored before it stay stored.
     pub async fn run(
         &self,
         by: &Principal,
         request: &SonarrRequest<'_>,
     ) -> Result<SonarrMigrationReport, Error> {
         by.authorize_user_management()?;
+        let mapping = if request.from.trim().is_empty() && request.to.trim().is_empty() {
+            None
+        } else {
+            Some(PathMapping::new(request.from, request.to).ok_or(Error::PathMapping)?)
+        };
         if request.url.trim().is_empty() || request.api_key.trim().is_empty() {
             return Err(Error::InvalidSonarr);
         }
         let mut report = SonarrMigrationReport::default();
         for series in self.source.shows(request.url, request.api_key).await? {
-            let Some(mut show) = self.tmdb_show(series.tvdb_id).await? else {
+            let Some(tvdb_id) = series.tvdb_id else {
+                report
+                    .not_migrated
+                    .push((series.title, NotMigrated::NoTmdbShow));
+                continue;
+            };
+            let files: Option<Vec<_>> = series
+                .files
+                .into_iter()
+                .filter(|f| f.season.get() != 0)
+                .map(|f| {
+                    Some((
+                        f.season,
+                        f.number,
+                        library_file(&f.path?, mapping.as_ref(), &self.library)?,
+                    ))
+                })
+                .collect();
+            let Some(files) = files else {
+                report
+                    .not_migrated
+                    .push((series.title, NotMigrated::OutsideLibrary));
+                continue;
+            };
+            let Some(mut show) = self.tmdb_show(tvdb_id).await? else {
                 report
                     .not_migrated
                     .push((series.title, NotMigrated::NoTmdbShow));
                 continue;
             };
             show.episodes.retain(|e| e.season.get() != 0);
-            let (files, unmatched): (Vec<_>, Vec<_>) = series
-                .files
-                .into_iter()
-                .filter(|f| f.season.get() != 0)
-                .filter_map(|f| Some((f.season, f.number, f.path?)))
-                .partition(|(season, number, _)| {
+            let (files, unmatched): (Vec<_>, Vec<_>) =
+                files.into_iter().partition(|(season, number, _)| {
                     show.episodes
                         .iter()
                         .any(|e| (e.season, e.number) == (*season, *number))
@@ -142,10 +179,7 @@ impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrM
         Ok(report)
     }
 
-    async fn tmdb_show(&self, tvdb_id: Option<TvdbId>) -> Result<Option<Show>, Error> {
-        let Some(tvdb_id) = tvdb_id else {
-            return Ok(None);
-        };
+    async fn tmdb_show(&self, tvdb_id: TvdbId) -> Result<Option<Show>, Error> {
         match self.metadata.show_by_tvdb(tvdb_id).await? {
             Some(id) => self.metadata.show(id).await,
             None => Ok(None),
@@ -359,10 +393,15 @@ mod tests {
         let req = SonarrRequest {
             url: "http://user:hunter2@sonarr.example:8989",
             api_key: "secret-key",
+            from: "/sonarr-root",
+            to: "/data/tv",
         };
         let out = format!("{req:?}");
         for hidden in ["secret-key", "sonarr.example", "hunter2"] {
             assert!(!out.contains(hidden), "{hidden} is hidden");
+        }
+        for shown in ["/sonarr-root", "/data/tv"] {
+            assert!(out.contains(shown), "{shown} is shown");
         }
         assert!(out.contains("<redacted>"));
         assert!(out.contains("SonarrRequest"));
@@ -379,12 +418,27 @@ mod tests {
             "sonarr refused the API key"
         );
         assert_eq!(Error::Sonarr.to_string(), "sonarr failed");
+        assert_eq!(
+            Error::PathMapping.to_string(),
+            "a path mapping needs two absolute paths without .."
+        );
     }
 
     const REQUEST: SonarrRequest<'static> = SonarrRequest {
         url: "http://sonarr.local",
         api_key: "key",
+        from: "",
+        to: "",
     };
+
+    const MAPPED: SonarrRequest<'static> = SonarrRequest {
+        url: "http://sonarr.local",
+        api_key: "key",
+        from: "/sonarr",
+        to: "/",
+    };
+
+    const RIG_LIBRARY: &str = "/tv";
 
     type Stored = (
         TmdbId,
@@ -463,15 +517,57 @@ mod tests {
         )
     }
 
+    fn migrate(
+        metadata: &FakeMetadata,
+        store: &FakeMigrationStore,
+        sonarr: &FakeSonarr,
+        by: &Principal,
+        request: &SonarrRequest<'_>,
+    ) -> Result<SonarrMigrationReport, Error> {
+        block_on(
+            SonarrMigration::new(
+                metadata.clone(),
+                store.clone(),
+                sonarr.clone(),
+                PathBuf::from(RIG_LIBRARY),
+            )
+            .run(by, request),
+        )
+    }
+
+    /// Runs `request` against one matching series, Andor.
+    fn andor_rig(
+        by: &Principal,
+        request: &SonarrRequest<'_>,
+    ) -> (
+        Result<SonarrMigrationReport, Error>,
+        FakeSonarr,
+        FakeMigrationStore,
+    ) {
+        let sonarr = FakeSonarr {
+            shows: vec![series(
+                "Andor",
+                393_189,
+                vec![file(1, 1, Some("/tv/a.mkv"))],
+            )],
+            ..FakeSonarr::default()
+        };
+        let metadata = metadata(
+            &[(393_189, 83867)],
+            vec![tmdb_show(83867, "Andor", &[(1, 1)])],
+        );
+        let store = FakeMigrationStore::default();
+        let result = migrate(&metadata, &store, &sonarr, by, request);
+        (result, sonarr, store)
+    }
+
     fn run(
         metadata: &FakeMetadata,
         store: &FakeMigrationStore,
         sonarr: &FakeSonarr,
         by: &Principal,
     ) -> Result<SonarrMigrationReport, Error> {
-        block_on(
-            SonarrMigration::new(metadata.clone(), store.clone(), sonarr.clone()).run(by, &REQUEST),
-        )
+        migrate(metadata, store, sonarr, by, &REQUEST)
     }
 
     fn stored_ids(store: &FakeMigrationStore) -> Vec<u32> {
@@ -496,7 +592,6 @@ mod tests {
                         file(1, 1, Some("/tv/bb/e1.mkv")),
                         file(1, 3, Some("/tv/bb/e2-3.mkv")),
                         file(0, 1, Some("/tv/bb/s0.mkv")),
-                        file(1, 4, None),
                     ],
                 ),
                 series("Andor", 393_189, vec![file(1, 1, Some("/tv/andor/e1.mkv"))]),
@@ -673,28 +768,15 @@ mod tests {
             ("http://sonarr.local", ""),
             ("http://sonarr.local", "  "),
         ];
-        let run_with = |by: &Principal, url, api_key| {
-            let sonarr = FakeSonarr {
-                shows: vec![series(
-                    "Andor",
-                    393_189,
-                    vec![file(1, 1, Some("/tv/a.mkv"))],
-                )],
-                ..FakeSonarr::default()
-            };
-            let metadata = metadata(
-                &[(393_189, 83867)],
-                vec![tmdb_show(83867, "Andor", &[(1, 1)])],
-            );
-            let store = FakeMigrationStore::default();
-            let result = block_on(
-                SonarrMigration::new(metadata, store.clone(), sonarr.clone())
-                    .run(by, &SonarrRequest { url, api_key }),
-            );
-            (result, sonarr, store)
-        };
         for (url, api_key) in rows {
-            let (result, sonarr, store) = run_with(&admin(), url, api_key);
+            let (result, sonarr, store) = andor_rig(
+                &admin(),
+                &SonarrRequest {
+                    url,
+                    api_key,
+                    ..REQUEST
+                },
+            );
 
             assert!(
                 matches!(result, Err(Error::InvalidSonarr)),
@@ -711,8 +793,196 @@ mod tests {
             );
         }
 
-        let (result, ..) = run_with(&alice(), "", "key");
+        let (result, ..) = andor_rig(
+            &alice(),
+            &SonarrRequest {
+                url: "",
+                api_key: "key",
+                ..REQUEST
+            },
+        );
         assert!(matches!(result, Err(Error::Forbidden)));
+    }
+
+    #[test]
+    fn files_are_stored_at_their_mapped_library_path() {
+        let sonarr = FakeSonarr {
+            shows: vec![
+                series(
+                    "Breaking Bad",
+                    81189,
+                    vec![
+                        file(1, 1, Some("/sonarr/tv/bb/e1.mkv")),
+                        file(1, 2, Some("/sonarr/tv/bb/e2.mkv")),
+                        file(1, 9, Some("/sonarr/tv/bb/e9.mkv")),
+                    ],
+                ),
+                series(
+                    "Andor",
+                    393_189,
+                    vec![file(1, 1, Some("/sonarr/tv/andor/e1.mkv"))],
+                ),
+            ],
+            ..FakeSonarr::default()
+        };
+        let metadata = metadata(
+            &[(81189, 1396), (393_189, 83867)],
+            vec![
+                tmdb_show(1396, "Breaking Bad", &[(1, 1), (1, 2)]),
+                tmdb_show(83867, "Andor", &[(1, 1)]),
+            ],
+        );
+        let store = FakeMigrationStore::default();
+
+        let report = migrate(&metadata, &store, &sonarr, &admin(), &MAPPED);
+
+        assert_eq!(
+            report.expect("run"),
+            SonarrMigrationReport {
+                migrated: 2,
+                not_migrated: vec![],
+                unmatched: vec![("Breaking Bad".to_owned(), numbers(&[(1, 9)]))],
+            }
+        );
+        assert_eq!(
+            store.migrated.lock().expect("lock").clone(),
+            vec![
+                stored(
+                    1396,
+                    &[(1, 1), (1, 2)],
+                    &[(1, 1, "/tv/bb/e1.mkv"), (1, 2, "/tv/bb/e2.mkv")],
+                ),
+                stored(83867, &[(1, 1)], &[(1, 1, "/tv/andor/e1.mkv")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn series_with_a_file_outside_the_library_is_listed_without_a_tmdb_call() {
+        let sonarr = FakeSonarr {
+            shows: vec![
+                series("Zorro", 444, vec![file(1, 1, None)]),
+                series("Zorro", 0, vec![file(1, 1, Some("/sonarr/movies/z.mkv"))]),
+                series(
+                    "Wire",
+                    555,
+                    vec![
+                        file(1, 1, Some("/sonarr/tv/wire/e1.mkv")),
+                        file(1, 2, Some("/sonarr/movies/w.mkv")),
+                    ],
+                ),
+                series(
+                    "Venture",
+                    666,
+                    vec![
+                        file(1, 1, Some("/sonarr/tv/../movies/v.mkv")),
+                        file(1, 2, Some("/sonarr/tv/v/e2.mkv")),
+                    ],
+                ),
+                series("Ugly", 777, vec![file(1, 1, Some("/tv/ugly/e1.mkv"))]),
+                series(
+                    "Andor",
+                    393_189,
+                    vec![
+                        file(1, 1, Some("/sonarr/tv/andor/e1.mkv")),
+                        file(0, 1, Some("/sonarr/movies/s.mkv")),
+                        file(0, 2, None),
+                    ],
+                ),
+            ],
+            ..FakeSonarr::default()
+        };
+        let metadata = metadata(
+            &[(444, 1), (555, 2), (666, 3), (777, 4), (393_189, 83867)],
+            vec![
+                tmdb_show(1, "Zorro", &[(1, 1), (1, 2)]),
+                tmdb_show(2, "Wire", &[(1, 1), (1, 2)]),
+                tmdb_show(3, "Venture", &[(1, 1), (1, 2)]),
+                tmdb_show(4, "Ugly", &[(1, 1), (1, 2)]),
+                tmdb_show(83867, "Andor", &[(1, 1)]),
+            ],
+        );
+        let store = FakeMigrationStore::default();
+
+        let report = migrate(&metadata, &store, &sonarr, &admin(), &MAPPED).expect("run");
+
+        assert_eq!(
+            report.not_migrated,
+            vec![
+                ("Ugly".to_owned(), NotMigrated::OutsideLibrary),
+                ("Venture".to_owned(), NotMigrated::OutsideLibrary),
+                ("Wire".to_owned(), NotMigrated::OutsideLibrary),
+                ("Zorro".to_owned(), NotMigrated::NoTmdbShow),
+                ("Zorro".to_owned(), NotMigrated::OutsideLibrary),
+            ]
+        );
+        assert_eq!(report.migrated, 1);
+        assert_eq!(
+            store.migrated.lock().expect("lock").clone(),
+            vec![stored(83867, &[(1, 1)], &[(1, 1, "/tv/andor/e1.mkv")])]
+        );
+        let finds: Vec<u32> = metadata
+            .finds
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|id| id.get())
+            .collect();
+        assert_eq!(finds, [393_189]);
+        let calls: Vec<u32> = metadata
+            .calls
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|id| id.get())
+            .collect();
+        assert_eq!(calls, [83867]);
+    }
+
+    #[test]
+    fn invalid_path_mapping_is_refused_before_sonarr_is_called() {
+        let request = |from, to| SonarrRequest {
+            from,
+            to,
+            ..REQUEST
+        };
+        let rows = [
+            ("/tv", ""),
+            ("", "/tv"),
+            ("tv", "/tv"),
+            ("/sonarr", "tv"),
+            ("/sonarr/..", "/"),
+            (" /sonarr", "/"),
+        ];
+        for (from, to) in rows {
+            let (result, sonarr, store) = andor_rig(&admin(), &request(from, to));
+
+            assert!(
+                matches!(result, Err(Error::PathMapping)),
+                "({from:?}, {to:?})"
+            );
+            assert_eq!(sonarr.calls.load(Ordering::SeqCst), 0, "({from:?}, {to:?})");
+            assert!(
+                store.migrated.lock().expect("lock").is_empty(),
+                "({from:?}, {to:?})"
+            );
+        }
+
+        let (result, ..) = andor_rig(&alice(), &request("/tv", ""));
+        assert!(matches!(result, Err(Error::Forbidden)));
+
+        let (result, ..) = andor_rig(
+            &admin(),
+            &SonarrRequest {
+                url: "",
+                ..request("/tv", "")
+            },
+        );
+        assert!(matches!(result, Err(Error::PathMapping)));
+
+        let (result, _, store) = andor_rig(&admin(), &request("  ", "  "));
+        assert_eq!(result.expect("blank mapping is no mapping").migrated, 1);
+        assert_eq!(store.migrated.lock().expect("lock").len(), 1);
     }
 
     #[test]
