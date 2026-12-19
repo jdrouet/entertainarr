@@ -15,12 +15,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    AirDate, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads, EpisodeNumber,
-    EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MovieStatus, MovieStore, MovieSummary,
-    MovieView, MovieWatching, Movies, MusicBrainzId, MusicMetadata, Pause, PersonStore,
-    PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary,
-    Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore, WatchedStore,
-    Watching,
+    AirDate, AlbumState, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads,
+    EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MovieStatus, MovieStore,
+    MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId, MusicMetadata, Pause,
+    PersonStore, PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore,
+    ShowSummary, Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore,
+    WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -152,6 +152,8 @@ struct AlbumBody {
     title: String,
     year: Option<u16>,
     in_library: bool,
+    needs_check: bool,
+    import_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -760,7 +762,8 @@ async fn list_artist_subscriptions<A: MusicMetadata, R: ArtistStore>(
     }
 }
 
-/// Lists a subscribed Artist's Albums, each with its Library state.
+/// Lists a subscribed Artist's Albums, each with its Library state, whether it Needs check and
+/// its last Import error.
 async fn list_artist_albums<A: MusicMetadata, R: ArtistStore>(
     Extension(artists): Extension<SharedArtists<A, R>>,
     UrlPath(mbid): UrlPath<String>,
@@ -772,11 +775,16 @@ async fn list_artist_albums<A: MusicMetadata, R: ArtistStore>(
         Ok(found) => Json(
             found
                 .iter()
-                .map(|(album, in_library)| AlbumBody {
+                .map(|(album, state)| AlbumBody {
                     mbid: album.id.as_str().to_owned(),
                     title: album.title.clone(),
                     year: album.year,
-                    in_library: *in_library,
+                    in_library: matches!(state, AlbumState::InLibrary { .. }),
+                    needs_check: matches!(state, AlbumState::InLibrary { needs_check: true }),
+                    import_error: match state {
+                        AlbumState::Wanted { import_error } => import_error.clone(),
+                        AlbumState::InLibrary { .. } => None,
+                    },
                 })
                 .collect::<Vec<_>>(),
         )
@@ -1529,7 +1537,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeArtistStore {
         artists: Arc<Mutex<Vec<Artist>>>,
-        in_library: Arc<Mutex<Vec<MusicBrainzId>>>,
+        states: Arc<Mutex<Vec<(MusicBrainzId, AlbumState)>>>,
     }
 
     #[expect(
@@ -1552,13 +1560,24 @@ mod tests {
             let artists = self.artists.lock().expect("lock");
             Ok(artists.iter().map(|a| a.summary.clone()).collect())
         }
-        async fn albums(&self, id: &MusicBrainzId) -> Result<Option<Vec<(Album, bool)>>, Error> {
+        async fn albums(
+            &self,
+            id: &MusicBrainzId,
+        ) -> Result<Option<Vec<(Album, AlbumState)>>, Error> {
             let artists = self.artists.lock().expect("lock");
-            let in_library = self.in_library.lock().expect("lock");
+            let states = self.states.lock().expect("lock");
             Ok(artists.iter().find(|a| a.summary.id == *id).map(|a| {
                 a.albums
                     .iter()
-                    .map(|album| (album.clone(), in_library.contains(&album.id)))
+                    .map(|album| {
+                        let state = states
+                            .iter()
+                            .find(|(m, _)| *m == album.id)
+                            .map_or(AlbumState::Wanted { import_error: None }, |(_, state)| {
+                                state.clone()
+                            });
+                        (album.clone(), state)
+                    })
                     .collect()
             }))
         }
@@ -1783,6 +1802,16 @@ mod tests {
                     title: "First Album".to_owned(),
                     year: Some(2001),
                 },
+                Album {
+                    id: mbid(43),
+                    title: "Third Album".to_owned(),
+                    year: Some(2003),
+                },
+                Album {
+                    id: mbid(44),
+                    title: "Fourth Album".to_owned(),
+                    year: Some(2004),
+                },
             ],
         };
         FakeMusic {
@@ -1807,9 +1836,19 @@ mod tests {
             down: Arc::clone(down),
             ..artist_catalogue()
         };
-        // Album 42 is in the Library, every other Album is Wanted.
+        // Album 44 has no entry, so it is Wanted with no import error.
+        let states = vec![
+            (mbid(42), AlbumState::InLibrary { needs_check: true }),
+            (
+                mbid(41),
+                AlbumState::Wanted {
+                    import_error: Some("disk full".to_owned()),
+                },
+            ),
+            (mbid(43), AlbumState::InLibrary { needs_check: false }),
+        ];
         let store = FakeArtistStore {
-            in_library: Arc::new(Mutex::new(vec![mbid(42)])),
+            states: Arc::new(Mutex::new(states)),
             ..FakeArtistStore::default()
         };
         Arc::new(Artists::new(music, store))
@@ -3668,7 +3707,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artist_albums_carry_their_year_and_in_library_state() {
+    async fn artist_albums_carry_their_library_state_needs_check_and_import_error() {
         let fx = fixture().await;
         let cookie = sign_in_with(&fx, ALICE).await;
         let headers = json_headers(&cookie);
@@ -3676,9 +3715,11 @@ mod tests {
         let uri = "/api/artist-subscriptions/00000000-0000-4000-8000-000000000031/albums";
         let r = send(&fx.app, "GET", uri, &headers, "").await;
         assert_eq!(r.status, StatusCode::OK);
-        let zeta = r#"{"mbid":"00000000-0000-4000-8000-000000000042","title":"Zeta Album","year":null,"in_library":true}"#;
-        let first = r#"{"mbid":"00000000-0000-4000-8000-000000000041","title":"First Album","year":2001,"in_library":false}"#;
-        assert_eq!(r.body, format!("[{zeta},{first}]"));
+        let zeta = r#"{"mbid":"00000000-0000-4000-8000-000000000042","title":"Zeta Album","year":null,"in_library":true,"needs_check":true,"import_error":null}"#;
+        let first = r#"{"mbid":"00000000-0000-4000-8000-000000000041","title":"First Album","year":2001,"in_library":false,"needs_check":false,"import_error":"disk full"}"#;
+        let third = r#"{"mbid":"00000000-0000-4000-8000-000000000043","title":"Third Album","year":2003,"in_library":true,"needs_check":false,"import_error":null}"#;
+        let fourth = r#"{"mbid":"00000000-0000-4000-8000-000000000044","title":"Fourth Album","year":2004,"in_library":false,"needs_check":false,"import_error":null}"#;
+        assert_eq!(r.body, format!("[{zeta},{first},{third},{fourth}]"));
     }
 
     #[tokio::test]

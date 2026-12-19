@@ -7,11 +7,11 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    AirDate, Album, AlbumStore, Artist, ArtistStore, ArtistSummary, CountryCode, Episode,
-    EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore, MovieSummary,
-    MusicBrainzId, PasswordHash, PersonStore, ScheduleStore, SearchOutcome, SeasonNumber, Session,
-    SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId, UserStore, Username,
-    WatchedStore,
+    AirDate, Album, AlbumState, AlbumStore, Artist, ArtistStore, ArtistSummary, CountryCode,
+    Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore,
+    MovieSummary, MusicBrainzId, PasswordHash, PersonStore, ScheduleStore, SearchOutcome,
+    SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary, TmdbId, User, UserId,
+    UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -901,7 +901,10 @@ impl ArtistStore for Sqlite {
             .collect()
     }
 
-    async fn albums(&self, id: &MusicBrainzId) -> Result<Option<Vec<(Album, bool)>>, CoreError> {
+    async fn albums(
+        &self,
+        id: &MusicBrainzId,
+    ) -> Result<Option<Vec<(Album, AlbumState)>>, CoreError> {
         // One snapshot for the existence check and the rows.
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         let stored: bool =
@@ -913,8 +916,9 @@ impl ArtistStore for Sqlite {
         if !stored {
             return Ok(None);
         }
-        let rows: Vec<(String, String, Option<i64>, bool)> = sqlx::query_as(
-            "SELECT al.mbid, al.title, al.year, al.in_library FROM artist_albums aa \
+        let rows: Vec<AlbumRow> = sqlx::query_as(
+            "SELECT al.mbid, al.title, al.year, al.in_library, al.needs_check, al.import_error \
+             FROM artist_albums aa \
              JOIN albums al ON al.mbid = aa.album_id WHERE aa.artist_id = ?1 \
              ORDER BY al.year IS NULL, al.year, al.title, al.mbid",
         )
@@ -923,14 +927,18 @@ impl ArtistStore for Sqlite {
         .await
         .map_err(store_err)?;
         rows.into_iter()
-            .map(|(id, title, year, in_library)| {
+            .map(|(id, title, year, in_library, needs_check, import_error)| {
                 Ok((
                     Album {
                         id: music_id(&id)?,
                         title,
                         year: year.map(narrow).transpose()?,
                     },
-                    in_library,
+                    if in_library {
+                        AlbumState::InLibrary { needs_check }
+                    } else {
+                        AlbumState::Wanted { import_error }
+                    },
                 ))
             })
             .collect::<Result<_, CoreError>>()
@@ -1286,6 +1294,8 @@ type MovieRow = (
 
 /// `movies` search columns: id, searched at, search failed, hash, import error.
 type MovieSearchRow = (i64, i64, i64, Option<String>, Option<String>);
+/// `albums` listing columns: mbid, title, year, in library, needs check, import error.
+type AlbumRow = (String, String, Option<i64>, bool, bool, Option<String>);
 /// `albums` search columns: id, searched at, search failed, hash, import error.
 type AlbumSearchRow = (String, i64, i64, Option<String>, Option<String>);
 
@@ -4309,12 +4319,58 @@ mod tests {
         assert_eq!(
             listed,
             Some(vec![
-                (album(13, "C", Some(1999)), false),
-                (album(11, "A", Some(2001)), false),
-                (album(15, "A", Some(2001)), false),
-                (album(10, "B", Some(2001)), true),
-                (album(14, "A", None), false),
-                (album(12, "Z", None), false),
+                (album(13, "C", Some(1999)), wanted()),
+                (album(11, "A", Some(2001)), wanted()),
+                (album(15, "A", Some(2001)), wanted()),
+                (
+                    album(10, "B", Some(2001)),
+                    AlbumState::InLibrary { needs_check: false }
+                ),
+                (album(14, "A", None), wanted()),
+                (album(12, "Z", None), wanted()),
+            ])
+        );
+    }
+
+    fn wanted() -> AlbumState {
+        AlbumState::Wanted { import_error: None }
+    }
+
+    #[tokio::test]
+    async fn albums_carry_their_import_error_and_needs_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        let [a, b, c, d] = [10, 11, 12, 13].map(|n| album(n, "T", Some(2000 + u16::from(n))));
+        let one = artist(1, "One", vec![a.clone(), b.clone(), c.clone(), d.clone()]);
+        assert!(store.insert_artist(&one).await.expect("one"));
+        for (n, set) in [
+            (10, "in_library = 1, needs_check = 1"),
+            (
+                11,
+                "in_library = 1, needs_check = 0, import_error = 'stale'",
+            ),
+            (12, "in_library = 0, import_error = 'disk full'"),
+            (13, "in_library = 0, needs_check = 1, import_error = NULL"),
+        ] {
+            let sql = format!("UPDATE albums SET {set} WHERE mbid = '{}'", sid(n));
+            raw_exec(&path, &sql).await;
+        }
+
+        let listed = store.albums(&mbid(1)).await.expect("albums");
+
+        assert_eq!(
+            listed,
+            Some(vec![
+                (a, AlbumState::InLibrary { needs_check: true }),
+                (b, AlbumState::InLibrary { needs_check: false }),
+                (
+                    c,
+                    AlbumState::Wanted {
+                        import_error: Some("disk full".to_owned())
+                    }
+                ),
+                (d, wanted()),
             ])
         );
     }

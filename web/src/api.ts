@@ -93,7 +93,14 @@ export function isArtist(v: unknown): v is Artist {
   )
 }
 
-export type Album = { mbid: string; title: string; year: number | null; in_library: boolean }
+export type Album = {
+  mbid: string
+  title: string
+  year: number | null
+  in_library: boolean
+  needs_check: boolean
+  import_error: string | null
+}
 
 export function isAlbum(v: unknown): v is Album {
   return (
@@ -106,7 +113,11 @@ export function isAlbum(v: unknown): v is Album {
     'year' in v &&
     (v.year === null || typeof v.year === 'number') &&
     'in_library' in v &&
-    typeof v.in_library === 'boolean'
+    typeof v.in_library === 'boolean' &&
+    'needs_check' in v &&
+    typeof v.needs_check === 'boolean' &&
+    'import_error' in v &&
+    (v.import_error === null || typeof v.import_error === 'string')
   )
 }
 
