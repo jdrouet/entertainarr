@@ -45,19 +45,19 @@ pub trait SonarrMigrationStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
-/// The sonarr an Admin enters for one Migration run; it is never stored.
-pub struct SonarrRequest<'a> {
+/// The source an Admin enters for one Migration run; it is never stored.
+pub struct MigrationRequest<'a> {
     pub url: &'a str,
     pub api_key: &'a str,
-    /// sonarr's path prefix, replaced by `to`; both blank means no mapping.
+    /// The source's path prefix, replaced by `to`; both blank means no mapping.
     pub from: &'a str,
     /// entertainarr's prefix that replaces `from`.
     pub to: &'a str,
 }
 
-impl fmt::Debug for SonarrRequest<'_> {
+impl fmt::Debug for MigrationRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SonarrRequest")
+        f.debug_struct("MigrationRequest")
             .field("url", &"<redacted>")
             .field("api_key", &"<redacted>")
             .field("from", &self.from)
@@ -66,12 +66,13 @@ impl fmt::Debug for SonarrRequest<'_> {
     }
 }
 
-/// Why a sonarr series was not migrated.
+/// Why an item from a Migration source was not migrated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NotMigrated {
     /// It has no TVDB id, or TMDB has no Show for it.
     NoTmdbShow,
-    /// A non-special file of it has no path, or a path outside `library.tv` after the path mapping.
+    /// A file of it (a non-special one, for a Show) has no path, or a path outside its Library
+    /// after the path mapping.
     OutsideLibrary,
 }
 
@@ -116,14 +117,10 @@ impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrM
     pub async fn run(
         &self,
         by: &Principal,
-        request: &SonarrRequest<'_>,
+        request: &MigrationRequest<'_>,
     ) -> Result<SonarrMigrationReport, Error> {
         by.authorize_admin()?;
-        let mapping = if request.from.trim().is_empty() && request.to.trim().is_empty() {
-            None
-        } else {
-            Some(PathMapping::new(request.from, request.to).ok_or(Error::PathMapping)?)
-        };
+        let mapping = PathMapping::parse(request.from, request.to)?;
         if request.url.trim().is_empty() || request.api_key.trim().is_empty() {
             return Err(Error::InvalidSonarr);
         }
@@ -187,7 +184,7 @@ impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrM
     }
 }
 
-/// Replaces sonarr's path prefix with entertainarr's, for a sonarr that mounts the Library elsewhere.
+/// Replaces a source's path prefix with entertainarr's, for a source that mounts the Library elsewhere.
 #[derive(Debug)]
 pub struct PathMapping {
     from: PathBuf,
@@ -204,9 +201,20 @@ impl PathMapping {
             to: to.to_path_buf(),
         })
     }
+
+    /// The Admin's mapping: `None` when both prefixes are blank.
+    ///
+    /// # Errors
+    /// [`Error::PathMapping`] unless both are blank or [`PathMapping::new`] accepts them as given.
+    pub fn parse(from: &str, to: &str) -> Result<Option<Self>, Error> {
+        if from.trim().is_empty() && to.trim().is_empty() {
+            return Ok(None);
+        }
+        Self::new(from, to).map(Some).ok_or(Error::PathMapping)
+    }
 }
 
-/// Where a sonarr file is in the TV Library: `path` with the mapping's prefix replaced, normalised
+/// Where a source's file is in a Library: `path` with the mapping's prefix replaced, normalised
 /// (no `.` or repeated `/`). `None` unless `path` is absolute with no `..`, starts with the
 /// mapping's prefix, and the result is strictly inside `library`; prefixes compare by component.
 #[must_use]
@@ -389,8 +397,28 @@ mod tests {
     }
 
     #[test]
-    fn sonarr_request_debug_hides_the_url_and_key() {
-        let req = SonarrRequest {
+    fn blank_mapping_is_none_and_a_half_or_padded_one_is_refused() {
+        for (from, to) in [("", ""), (" ", "\t")] {
+            assert!(
+                matches!(PathMapping::parse(from, to), Ok(None)),
+                "row ({from:?}, {to:?}) is no mapping"
+            );
+        }
+        assert!(
+            matches!(PathMapping::parse("/tv", "/data/tv"), Ok(Some(_))),
+            "row (/tv, /data/tv) is a mapping"
+        );
+        for (from, to) in [("/tv", ""), ("", "/data/tv"), (" /tv", "/data/tv")] {
+            assert!(
+                matches!(PathMapping::parse(from, to), Err(Error::PathMapping)),
+                "row ({from:?}, {to:?}) is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_request_debug_hides_the_url_and_key() {
+        let req = MigrationRequest {
             url: "http://user:hunter2@sonarr.example:8989",
             api_key: "secret-key",
             from: "/sonarr-root",
@@ -404,7 +432,7 @@ mod tests {
             assert!(out.contains(shown), "{shown} is shown");
         }
         assert!(out.contains("<redacted>"));
-        assert!(out.contains("SonarrRequest"));
+        assert!(out.contains("MigrationRequest"));
     }
 
     #[test]
@@ -424,14 +452,14 @@ mod tests {
         );
     }
 
-    const REQUEST: SonarrRequest<'static> = SonarrRequest {
+    const REQUEST: MigrationRequest<'static> = MigrationRequest {
         url: "http://sonarr.local",
         api_key: "key",
         from: "",
         to: "",
     };
 
-    const MAPPED: SonarrRequest<'static> = SonarrRequest {
+    const MAPPED: MigrationRequest<'static> = MigrationRequest {
         url: "http://sonarr.local",
         api_key: "key",
         from: "/sonarr",
@@ -522,7 +550,7 @@ mod tests {
         store: &FakeMigrationStore,
         sonarr: &FakeSonarr,
         by: &Principal,
-        request: &SonarrRequest<'_>,
+        request: &MigrationRequest<'_>,
     ) -> Result<SonarrMigrationReport, Error> {
         block_on(
             SonarrMigration::new(
@@ -538,7 +566,7 @@ mod tests {
     /// Runs `request` against one matching series, Andor.
     fn andor_rig(
         by: &Principal,
-        request: &SonarrRequest<'_>,
+        request: &MigrationRequest<'_>,
     ) -> (
         Result<SonarrMigrationReport, Error>,
         FakeSonarr,
@@ -771,7 +799,7 @@ mod tests {
         for (url, api_key) in rows {
             let (result, sonarr, store) = andor_rig(
                 &admin(),
-                &SonarrRequest {
+                &MigrationRequest {
                     url,
                     api_key,
                     ..REQUEST
@@ -795,7 +823,7 @@ mod tests {
 
         let (result, ..) = andor_rig(
             &alice(),
-            &SonarrRequest {
+            &MigrationRequest {
                 url: "",
                 api_key: "key",
                 ..REQUEST
@@ -941,7 +969,7 @@ mod tests {
 
     #[test]
     fn invalid_path_mapping_is_refused_before_sonarr_is_called() {
-        let request = |from, to| SonarrRequest {
+        let request = |from, to| MigrationRequest {
             from,
             to,
             ..REQUEST
@@ -973,7 +1001,7 @@ mod tests {
 
         let (result, ..) = andor_rig(
             &admin(),
-            &SonarrRequest {
+            &MigrationRequest {
                 url: "",
                 ..request("/tv", "")
             },
