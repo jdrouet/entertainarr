@@ -5,7 +5,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use entertainarr_core::{PasswordHash, ReleaseRules, Resolution, Username};
+use entertainarr_core::{
+    AlbumRules, AudioFormat, PasswordHash, ReleaseRules, Resolution, Username,
+};
 use serde::Deserialize;
 
 /// Why the configuration could not be loaded.
@@ -77,6 +79,7 @@ pub(crate) struct Config {
     pub torrent_url: String,
     pub torrent_credentials: Option<(String, Secret)>,
     pub release_rules: ReleaseRules,
+    pub album_rules: AlbumRules,
     pub library_tv: PathBuf,
     pub library_movies: PathBuf,
     pub search_interval: Duration,
@@ -147,6 +150,8 @@ struct RawLibrary {
 struct RawReleases {
     preferred_resolution: Option<String>,
     fallback_resolution: Option<String>,
+    preferred_audio: Option<String>,
+    fallback_audio: Option<String>,
     max_size_mib: Option<toml::Value>,
 }
 
@@ -246,15 +251,16 @@ fn torrent_credentials(
     }
 }
 
-fn resolution(
+fn rule<T>(
     env: &impl Fn(&str) -> Option<String>,
     var: &'static str,
     name: &'static str,
     file: Option<String>,
-    default: Resolution,
-) -> Result<Resolution, Error> {
+    default: T,
+    parse: fn(&str) -> Option<T>,
+) -> Result<T, Error> {
     field(env, var, file).map_or(Ok(default), |value| {
-        Resolution::parse(&value).ok_or(Error::Invalid { name, var })
+        parse(&value).ok_or(Error::Invalid { name, var })
     })
 }
 
@@ -307,21 +313,49 @@ fn release_rules(
 ) -> Result<ReleaseRules, Error> {
     let default = ReleaseRules::default();
     Ok(ReleaseRules {
-        preferred: resolution(
+        preferred: rule(
             env,
             "ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION",
             "releases.preferred_resolution",
             raw.preferred_resolution,
             default.preferred,
+            Resolution::parse,
         )?,
-        fallback: resolution(
+        fallback: rule(
             env,
             "ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION",
             "releases.fallback_resolution",
             raw.fallback_resolution,
             default.fallback,
+            Resolution::parse,
         )?,
         max_size: max_size(env, raw.max_size_mib.as_ref(), default.max_size)?,
+    })
+}
+
+fn album_rules(
+    env: &impl Fn(&str) -> Option<String>,
+    preferred: Option<String>,
+    fallback: Option<String>,
+) -> Result<AlbumRules, Error> {
+    let default = AlbumRules::default();
+    Ok(AlbumRules {
+        preferred: rule(
+            env,
+            "ENTERTAINARR_RELEASES_PREFERRED_AUDIO",
+            "releases.preferred_audio",
+            preferred,
+            default.preferred,
+            AudioFormat::parse,
+        )?,
+        fallback: rule(
+            env,
+            "ENTERTAINARR_RELEASES_FALLBACK_AUDIO",
+            "releases.fallback_audio",
+            fallback,
+            default.fallback,
+            AudioFormat::parse,
+        )?,
     })
 }
 
@@ -337,7 +371,11 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
     let prowlarr = raw.prowlarr.unwrap_or_default();
     let torrent = raw.torrent.unwrap_or_default();
     let library = raw.library.unwrap_or_default();
-    let release_rules = release_rules(&env, raw.releases.unwrap_or_default())?;
+    let mut releases = raw.releases.unwrap_or_default();
+    let preferred_audio = releases.preferred_audio.take();
+    let fallback_audio = releases.fallback_audio.take();
+    let release_rules = release_rules(&env, releases)?;
+    let album_rules = album_rules(&env, preferred_audio, fallback_audio)?;
     let schedule = raw.schedule.unwrap_or_default();
     let search_interval = secs(
         &env,
@@ -418,6 +456,7 @@ pub(crate) fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<
         torrent_url,
         torrent_credentials: torrent_credentials(&env, torrent.username, torrent.password)?,
         release_rules,
+        album_rules,
         library_tv,
         library_movies,
         search_interval,
@@ -692,6 +731,8 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
                 "releases.fallback_resolution",
                 "fallback_resolution = \"720\"",
             ),
+            ("releases.preferred_audio", "preferred_audio = \"ogg\""),
+            ("releases.fallback_audio", "fallback_audio = \"mp3\""),
             ("releases.max_size_mib", "max_size_mib = 0"),
             ("releases.max_size_mib", "max_size_mib = -1"),
             ("releases.max_size_mib", "max_size_mib = 1.5"),
@@ -727,6 +768,16 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
                 "ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION",
                 "1080",
             ),
+            (
+                "releases.preferred_audio",
+                "ENTERTAINARR_RELEASES_PREFERRED_AUDIO",
+                "ogg",
+            ),
+            (
+                "releases.fallback_audio",
+                "ENTERTAINARR_RELEASES_FALLBACK_AUDIO",
+                "mp3-v0",
+            ),
         ];
         let mut cases = Vec::new();
         for (name, line) in file_rows {
@@ -752,6 +803,41 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$aSg8DG1HRO8CmJXNUgPKvg$/FkRGBM/7
             for shown in [err.to_string(), format!("{err:?}")] {
                 assert!(!shown.contains(&value), "{shown}");
             }
+        }
+    }
+
+    fn audio(c: &Config) -> (AudioFormat, AudioFormat) {
+        (c.album_rules.preferred, c.album_rules.fallback)
+    }
+
+    #[test]
+    fn album_rules_default_to_flac_then_mp3_320() {
+        let c = parse(FULL, env_of(&[])).expect("parse");
+        assert_eq!(audio(&c), (AudioFormat::Flac, AudioFormat::Mp3At320));
+    }
+
+    #[test]
+    fn album_rules_from_file_and_env() {
+        let text = format!(
+            "{FULL}\n[releases]\npreferred_audio = \"mp3-320\"\nfallback_audio = \"flac\"\n"
+        );
+        let c = parse(&text, env_of(&[])).expect("parse");
+        assert_eq!(audio(&c), (AudioFormat::Mp3At320, AudioFormat::Flac));
+        let rows = [
+            (
+                "ENTERTAINARR_RELEASES_PREFERRED_AUDIO",
+                "flac",
+                (AudioFormat::Flac, AudioFormat::Flac),
+            ),
+            (
+                "ENTERTAINARR_RELEASES_FALLBACK_AUDIO",
+                "mp3-320",
+                (AudioFormat::Mp3At320, AudioFormat::Mp3At320),
+            ),
+        ];
+        for (var, value, want) in rows {
+            let c = parse(&text, env_of(&[(var, value)])).expect("parse");
+            assert_eq!(audio(&c), want, "{var}");
         }
     }
 

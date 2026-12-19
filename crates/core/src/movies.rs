@@ -7,9 +7,9 @@ use crate::downloads::{DownloadKey, record_failure, send_release};
 use crate::imports::{completed, import_download};
 use crate::watched::user_of;
 use crate::{
-    AirDate, Download, Downloads, EpisodeImports, Error, Indexer, InfoHash, LastSearch, Library,
-    LibraryPath, Metadata, MovieName, MovieQuery, Pause, Principal, ReleaseRules, SearchOutcome,
-    ShowStore, Subscribed, TmdbId, TorrentClient, WatchedStore,
+    AirDate, AlbumDownloads, AlbumStore, Download, Downloads, EpisodeImports, Error, Indexer,
+    InfoHash, LastSearch, Library, LibraryPath, Metadata, MovieName, MovieQuery, Pause, Principal,
+    ReleaseRules, SearchOutcome, ShowStore, Subscribed, TmdbId, TorrentClient, WatchedStore,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -443,16 +443,18 @@ impl<M: Metadata, S: MovieStore + PersonStore, I: Indexer, C: TorrentClient, P: 
     }
 }
 
-/// Runs the Episode pass then the Movie pass, the second even if the first failed, and returns
-/// the errors of both in that order.
-pub async fn search_wanted<S, T, I, C, P>(
+/// Runs the Episode pass, the Movie pass, then the Album pass, each even if an earlier one failed,
+/// and returns their errors in that order.
+pub async fn search_wanted<S, T, U, I, C, P>(
     downloads: &Arc<Downloads<S, I, C>>,
     movie_downloads: &Arc<MovieDownloads<T, I, C>>,
+    album_downloads: &AlbumDownloads<U, I, C>,
     pause: &P,
 ) -> Vec<Error>
 where
     S: ShowStore,
     T: MovieStore,
+    U: AlbumStore,
     I: Indexer,
     C: TorrentClient,
     P: Pause,
@@ -460,6 +462,7 @@ where
     let mut errors = Vec::new();
     errors.extend(downloads.search_wanted(pause).await.err());
     errors.extend(movie_downloads.search_wanted(pause).await.err());
+    errors.extend(album_downloads.search_wanted(pause).await.err());
     errors
 }
 
@@ -901,8 +904,8 @@ mod tests {
 
     use super::*;
     use crate::downloads::NoPause;
-    use crate::fakes::{FakeWatched, admin, alice, bob};
-    use crate::{DownloadedFile, Show, ShowSummary, block_on};
+    use crate::fakes::{FakeAlbumStore, FakeWatched, admin, alice, bob};
+    use crate::{Album, AlbumRules, DownloadedFile, MusicBrainzId, Show, ShowSummary, block_on};
 
     const MAY_31: i64 = 1_717_156_800;
     const JUNE_1: i64 = 1_717_243_200;
@@ -2684,11 +2687,35 @@ mod tests {
         ))
     }
 
+    fn albums(
+        store: FakeAlbumStore,
+        rig: &Rig,
+    ) -> AlbumDownloads<FakeAlbumStore, FakeIndexer, FakeClient> {
+        let album = Album {
+            id: MusicBrainzId::parse("00000000-0000-4000-8000-000000000001").expect("id"),
+            title: "Stub Album".into(),
+            year: Some(2020),
+        };
+        store
+            .albums
+            .lock()
+            .expect("lock")
+            .push((album, "Stub Artist".into()));
+        AlbumDownloads::new(
+            store,
+            rig.indexer.clone(),
+            rig.client.clone(),
+            AlbumRules::default(),
+            fixed,
+        )
+    }
+
     fn both(
         episodes: &Arc<Downloads<FakeStore, FakeIndexer, FakeClient>>,
+        albums: &AlbumDownloads<FakeAlbumStore, FakeIndexer, FakeClient>,
         rig: &Rig,
     ) -> Vec<Error> {
-        block_on(search_wanted(episodes, &rig.downloads, &pause(rig)))
+        block_on(search_wanted(episodes, &rig.downloads, albums, &pause(rig)))
     }
 
     #[test]
@@ -2698,20 +2725,44 @@ mod tests {
             fail: true,
             ..FakeStore::default()
         };
-        let errors = both(&episodes(failing, &rig), &rig);
+        let albums = albums(FakeAlbumStore::default(), &rig);
+        let errors = both(&episodes(failing, &rig), &albums, &rig);
         assert!(matches!(errors.as_slice(), [Error::Store]));
         assert_eq!(queried(&rig), [tmdb(1)]);
     }
 
     #[test]
-    fn both_pass_errors_are_returned() {
+    fn album_pass_runs_after_failed_episode_and_movie_passes() {
         let rig = rig_with(vec![stub(1)], FakeMovieStore::default(), out_of_range);
         let failing = FakeStore {
             fail: true,
             ..FakeStore::default()
         };
-        let errors = both(&episodes(failing, &rig), &rig);
+        let albums = albums(FakeAlbumStore::default(), &rig);
+        let errors = both(&episodes(failing, &rig), &albums, &rig);
         assert!(matches!(errors.as_slice(), [Error::Store, Error::Clock]));
+        let queries = rig.indexer.album_queries.lock().expect("lock");
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].2, "Stub Album");
+    }
+
+    #[test]
+    fn every_pass_error_is_returned_in_order() {
+        let rig = rig_with(vec![stub(1)], FakeMovieStore::default(), out_of_range);
+        let failing = FakeStore {
+            fail: true,
+            ..FakeStore::default()
+        };
+        let failing_albums = FakeAlbumStore {
+            fail_wanted: true,
+            ..FakeAlbumStore::default()
+        };
+        let albums = albums(failing_albums, &rig);
+        let errors = both(&episodes(failing, &rig), &albums, &rig);
+        assert!(matches!(
+            errors.as_slice(),
+            [Error::Store, Error::Clock, Error::Store]
+        ));
     }
 
     struct ImportRig {

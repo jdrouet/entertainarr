@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, Artists, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS, Job,
-    MovieDownloads, MovieImports, MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS, Schedule,
-    ScheduleStore, Subscriptions, Watching, hash_password, import_completed, search_wanted,
+    Admin, AlbumDownloads, Artists, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS,
+    Job, MovieDownloads, MovieImports, MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS,
+    Schedule, ScheduleStore, Subscriptions, Watching, hash_password, import_completed,
+    search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::DiskLibrary;
@@ -122,10 +123,7 @@ fn spawn_schedules(
     schedule: Arc<Schedule<Sqlite>>,
     subscriptions: &Arc<Subscriptions<Tmdb, Sqlite, Prowlarr, QBittorrent>>,
     movies: &Arc<Movies<Tmdb, Sqlite, Prowlarr, QBittorrent, Spacing>>,
-    downloads: &Arc<Downloads<Sqlite, Prowlarr, QBittorrent>>,
-    movie_downloads: &Arc<MovieDownloads<Sqlite, Prowlarr, QBittorrent>>,
     artists: &Arc<Artists<MusicBrainz, Sqlite>>,
-    (search_interval, spacing): (Duration, Spacing),
 ) {
     tokio::spawn(scheduled(
         Arc::clone(&schedule),
@@ -152,7 +150,7 @@ fn spawn_schedules(
         },
     ));
     tokio::spawn(scheduled(
-        Arc::clone(&schedule),
+        schedule,
         Job::ArtistRefresh,
         Duration::from_secs(REFRESH_INTERVAL_SECS),
         {
@@ -163,13 +161,24 @@ fn spawn_schedules(
             }
         },
     ));
+}
+
+fn spawn_search(
+    schedule: Arc<Schedule<Sqlite>>,
+    downloads: &Arc<Downloads<Sqlite, Prowlarr, QBittorrent>>,
+    movie_downloads: &Arc<MovieDownloads<Sqlite, Prowlarr, QBittorrent>>,
+    album_downloads: &Arc<AlbumDownloads<Sqlite, Prowlarr, QBittorrent>>,
+    (search_interval, spacing): (Duration, Spacing),
+) {
     tokio::spawn(scheduled(schedule, Job::Search, search_interval, {
         let downloads = Arc::clone(downloads);
         let movie_downloads = Arc::clone(movie_downloads);
+        let album_downloads = Arc::clone(album_downloads);
         move || {
             let downloads = Arc::clone(&downloads);
             let movie_downloads = Arc::clone(&movie_downloads);
-            async move { search_wanted(&downloads, &movie_downloads, &spacing).await }
+            let album_downloads = Arc::clone(&album_downloads);
+            async move { search_wanted(&downloads, &movie_downloads, &album_downloads, &spacing).await }
         }
     }));
 }
@@ -210,6 +219,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let movie_import_client = new_torrent(&config)?;
     let store = Sqlite::open(&config.database).await?;
     let movie_downloads = new_movie_downloads(&config, &store)?;
+    let album_downloads = Arc::new(AlbumDownloads::new(
+        store.clone(),
+        new_prowlarr(&config)?,
+        new_torrent(&config)?,
+        config.album_rules,
+        now,
+    ));
     let admin = Admin::new(config.admin_username, config.admin_password_hash);
     let schedule = Arc::new(Schedule::new(store.clone(), now));
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
@@ -255,15 +271,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
     ));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
-    spawn_schedules(
-        schedule,
-        &subscriptions,
-        &movies,
+    spawn_search(
+        Arc::clone(&schedule),
         &downloads,
         &movie_downloads,
-        &artists,
+        &album_downloads,
         (config.search_interval, Spacing(config.search_spacing)),
     );
+    spawn_schedules(schedule, &subscriptions, &movies, &artists);
     spawn_imports(imports, movie_imports);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);

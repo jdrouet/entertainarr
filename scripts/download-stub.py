@@ -44,7 +44,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def added(self):
         return [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds) if m]
 
-    def releases(self, text):
+    def releases(self, text, category):
         port = self.server.server_address[1]
         torrent = f"http://127.0.0.1:{port}/stub/release.torrent?apikey={API_KEY}"
         if "Stub Pending 2020" in text:
@@ -61,6 +61,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 {"title": title.format("1080p"), "size": GIB, "seeders": 5, "magnetUrl": magnet("a")},
                 {"title": title.format("720p"), "size": GIB, "seeders": 7, "downloadUrl": torrent},
             ]
+        elif text == "Stub Artist Stub Album" and category == "3000":
+            found = [
+                {"title": "Stub Artist - Stub Album (2020) [FLAC]", "size": GIB, "seeders": 9, "magnetUrl": magnet("7")},
+                {"title": "Stub Artist - Stub Album (2020) MP3 320", "size": GIB, "seeders": 5, "magnetUrl": magnet("8")},
+            ]
         else:
             found = []
         return [{**r, "protocol": "torrent"} for r in found]
@@ -71,7 +76,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/v1/search":
             if self.headers.get("X-Api-Key") != API_KEY:
                 return self.reply(401, "{}")
-            return self.reply(200, json.dumps(self.releases(query.get("query", [""])[0])))
+            return self.reply(200, json.dumps(self.releases(query.get("query", [""])[0], query.get("categories", [""])[0])))
         if url.path == "/stub/release.torrent":
             if query.get("apikey") != [API_KEY]:
                 return self.reply(401, "{}")

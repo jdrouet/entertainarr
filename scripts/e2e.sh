@@ -34,7 +34,7 @@ expect_status() {
 # An env override from the caller must not mask what the config file says.
 app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
   -u ENTERTAINARR_PROWLARR_URL -u ENTERTAINARR_PROWLARR_API_KEY -u ENTERTAINARR_TORRENT_URL -u ENTERTAINARR_TORRENT_USERNAME -u ENTERTAINARR_TORRENT_PASSWORD
-  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB -u ENTERTAINARR_LIBRARY_TV -u ENTERTAINARR_LIBRARY_MOVIES
+  -u ENTERTAINARR_RELEASES_PREFERRED_RESOLUTION -u ENTERTAINARR_RELEASES_FALLBACK_RESOLUTION -u ENTERTAINARR_RELEASES_PREFERRED_AUDIO -u ENTERTAINARR_RELEASES_FALLBACK_AUDIO -u ENTERTAINARR_RELEASES_MAX_SIZE_MIB -u ENTERTAINARR_LIBRARY_TV -u ENTERTAINARR_LIBRARY_MOVIES
   -u ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS -u ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS)
 
 # Extra arguments are env assignments for this start; $config picks the file.
@@ -706,7 +706,7 @@ before_at=$(searched_at "$seen") || fail "no S02E01 searched_at before the searc
 searches=$(search_requests)
 adds=$(curl -s --max-time 5 "http://$xstub/stub/adds") || fail "adds request before the search run"
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/schedule.sqlite" search || fail "the first start did not record the search schedule"
-start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
+start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0 ENTERTAINARR_RELEASES_PREFERRED_AUDIO=mp3-320 ENTERTAINARR_RELEASES_FALLBACK_AUDIO=flac
 for _ in $(seq 50); do
   s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "overdue search: episodes request"
   expect_status 200 "$s" "overdue search: episodes"
@@ -729,11 +729,20 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 [ -n "$downloading" ] || fail "the overdue search did not send Movie 13: $(cat "$dir/b")"
+# The Album pass follows the Movie pass: the stub's MP3 320 Release is sent for Stub Album.
+mp3="magnet:?xt=urn:btih:$(printf '8%.0s' $(seq 40))"
+album_sent=
+for _ in $(seq 50); do
+  adds_now=$(curl -s --max-time 5 "http://$xstub/stub/adds") || fail "adds request while waiting for the Album send"
+  if grep -qF "$mp3" <<<"$adds_now"; then album_sent=1; break; fi
+  sleep 0.1
+done
+[ -n "$album_sent" ] || fail "the overdue search did not send the MP3 320 Release of Stub Album: $adds_now"
 sleep 1
-# Each search makes two indexer requests, by id and by title: six for the Episodes, two for the Movie.
-[ "$(search_requests)" = "$((searches + 8))" ] || fail "the overdue search did not search exactly S01E02, S02E01, S02E02 and Movie 13"
-# The 2020 Release is sent, not the 2019 one with more seeders.
-[ "$(curl -s --max-time 5 "http://$xstub/stub/adds")" = "${adds%]}, \"magnet:?xt=urn:btih:$(printf 'e%.0s' $(seq 40))\"]" ] || fail "the overdue search did not send exactly the 2020 Release of Movie 13"
+# Each search makes two indexer requests, by id and by title: six for the Episodes, two for the Movie. An Album makes one.
+[ "$(search_requests)" = "$((searches + 10))" ] || fail "the overdue search did not search exactly S01E02, S02E01, S02E02, Movie 13, Stub Album and New Album, not Undated Album"
+# The 2020 Release is sent, not the 2019 one with more seeders, then the Album's MP3 320 Release, not the FLAC one with more seeders.
+[ "$(curl -s --max-time 5 "http://$xstub/stub/adds")" = "${adds%]}, \"magnet:?xt=urn:btih:$(printf 'e%.0s' $(seq 40))\", \"$mp3\"]" ] || fail "the overdue search did not send exactly the 2020 Release of Movie 13 then the MP3 320 Release of Stub Album"
 stop
 config=
 
