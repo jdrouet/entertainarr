@@ -116,6 +116,7 @@ test('every User sees Artists on home right after Movies', async ({ page }, test
     'Artists',
     'Manage Users',
     'Migrate from sonarr',
+    'Migrate from radarr',
   ])
   await page.context().clearCookies()
   await signInAsNewUser(page, testInfo)
