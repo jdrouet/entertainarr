@@ -4,10 +4,12 @@
   import Episodes from './Episodes.svelte'
   import Movies from './Movies.svelte'
   import Shows from './Shows.svelte'
+  import SonarrMigration from './SonarrMigration.svelte'
   import Users from './Users.svelte'
 
   const signIn = location.pathname === '/sign-in'
   const users = location.pathname === '/users'
+  const sonarr = location.pathname === '/sonarr'
   const shows = location.pathname === '/shows'
   const movies = location.pathname === '/movies'
   const artists = location.pathname === '/artists'
@@ -94,6 +96,13 @@
       <h1>Only the Admin can manage Users.</h1>
       <a href="/">Back to home</a>
     {/if}
+  {:else if me !== null && sonarr}
+    {#if me.admin}
+      <SonarrMigration />
+    {:else}
+      <h1>Only the Admin can migrate from sonarr.</h1>
+      <a href="/">Back to home</a>
+    {/if}
   {:else if me !== null && shows}
     <Shows />
   {:else if me !== null && movies}
@@ -110,7 +119,7 @@
     <a href="/shows">Shows</a>
     <a href="/movies">Movies</a>
     <a href="/artists">Artists</a>
-    {#if me.admin}<a href="/users">Manage Users</a>{/if}
+    {#if me.admin}<a href="/users">Manage Users</a><a href="/sonarr">Migrate from sonarr</a>{/if}
     <button type="button" onclick={signOut}>Sign out</button>
   {/if}
 </main>
