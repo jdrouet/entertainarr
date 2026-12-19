@@ -67,6 +67,7 @@ entertainarr-tmdb = { path = "crates/tmdb" }
 entertainarr-musicbrainz = { path = "crates/musicbrainz" }
 entertainarr-prowlarr = { path = "crates/prowlarr" }
 entertainarr-sonarr = { path = "crates/sonarr" }
+entertainarr-radarr = { path = "crates/radarr" }
 entertainarr-qbittorrent = { path = "crates/qbittorrent" }
 entertainarr-library = { path = "crates/library" }
 
