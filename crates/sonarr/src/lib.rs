@@ -4,9 +4,12 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use entertainarr_core::{Error as CoreError, SonarrShow, SonarrSource, TvdbId};
+use entertainarr_core::{
+    EpisodeNumber, Error as CoreError, SeasonNumber, SonarrFile, SonarrShow, SonarrSource, TvdbId,
+};
 use reqwest::header::HeaderValue;
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
@@ -19,8 +22,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[error(transparent)]
 pub struct Error(#[from] reqwest::Error);
 
-/// Reads the series of the sonarr each call names; it keeps no key.
-/// Episode files are not read yet, so every series comes with none.
+/// Reads series and their Episode files from the sonarr each call names; it keeps no key.
 #[derive(Debug)]
 pub struct Sonarr {
     client: reqwest::Client,
@@ -76,23 +78,65 @@ impl SonarrSource for Sonarr {
         key.set_sensitive(true);
         let base = parsed.as_str().trim_end_matches('/');
         let list: Vec<Series> = self.get(base, &key, "/api/v3/series").await?;
-        Ok(list
-            .into_iter()
-            .map(|series| SonarrShow {
+        let mut shows = Vec::with_capacity(list.len());
+        for series in list {
+            let episodes: Vec<EpisodeResource> = self
+                .get(
+                    base,
+                    &key,
+                    &format!("/api/v3/episode?seriesId={}", series.id),
+                )
+                .await?;
+            let files: Vec<FileResource> = self
+                .get(
+                    base,
+                    &key,
+                    &format!("/api/v3/episodefile?seriesId={}", series.id),
+                )
+                .await?;
+            let paths: HashMap<u32, Option<String>> =
+                files.into_iter().map(|file| (file.id, file.path)).collect();
+            shows.push(SonarrShow {
                 title: series.title,
                 tvdb_id: TvdbId::new(series.tvdb_id),
-                files: Vec::new(),
-            })
-            .collect())
+                files: episodes
+                    .into_iter()
+                    .filter(|episode| episode.has_file)
+                    .map(|episode| SonarrFile {
+                        season: SeasonNumber::new(episode.season_number),
+                        number: EpisodeNumber::new(episode.episode_number),
+                        path: paths.get(&episode.episode_file_id).cloned().flatten(),
+                    })
+                    .collect(),
+            });
+        }
+        Ok(shows)
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Series {
+    id: u32,
     title: String,
     #[serde(default)]
     tvdb_id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeResource {
+    season_number: u16,
+    episode_number: u16,
+    has_file: bool,
+    #[serde(default)]
+    episode_file_id: u32,
+}
+
+#[derive(Deserialize)]
+struct FileResource {
+    id: u32,
+    path: Option<String>,
 }
 
 #[cfg(test)]
@@ -110,6 +154,32 @@ mod tests {
     const KEY: &str = "test-key-not-a-real-one";
     const STEP: Duration = Duration::from_secs(5);
     const ONE_SERIES: &str = r#"[{"id":1,"title":"Solo","tvdbId":5}]"#;
+    const TWO_SERIES: &str =
+        r#"[{"id":1,"title":"Zulu","tvdbId":81189},{"id":2,"title":"Alpha","tvdbId":0}]"#;
+    const ZULU_EPISODES: &str = r#"[
+        {"seasonNumber":0,"episodeNumber":1,"hasFile":true,"episodeFileId":5},
+        {"seasonNumber":1,"episodeNumber":1,"hasFile":true,"episodeFileId":10},
+        {"seasonNumber":1,"episodeNumber":2,"hasFile":true,"episodeFileId":10},
+        {"seasonNumber":1,"episodeNumber":3,"hasFile":false,"episodeFileId":0},
+        {"seasonNumber":1,"episodeNumber":4,"hasFile":false,"episodeFileId":11},
+        {"seasonNumber":2,"episodeNumber":1,"hasFile":true,"episodeFileId":12}
+    ]"#;
+    const ZULU_FILES: &str = r#"[
+        {"id":12,"path":"/tv/Zulu/S02E01.mkv"},
+        {"id":11,"path":"/tv/Zulu/S01E04.mkv"},
+        {"id":10,"path":"/tv/Zulu/S01E01-E02.mkv"},
+        {"id":5,"path":"/tv/Zulu/Specials/S00E01.mkv"}
+    ]"#;
+    const ALPHA_EPISODES: &str =
+        r#"[{"seasonNumber":1,"episodeNumber":1,"hasFile":true,"episodeFileId":20}]"#;
+    const ALPHA_FILES: &str = r#"[{"id":20,"path":"/tv/Alpha/S01E01.mkv"}]"#;
+    const GAMMA_EPISODES: &str = r#"[
+        {"seasonNumber":1,"episodeNumber":1,"hasFile":true,"episodeFileId":30},
+        {"seasonNumber":1,"episodeNumber":2,"hasFile":true,"episodeFileId":31},
+        {"seasonNumber":1,"episodeNumber":3,"hasFile":true},
+        {"seasonNumber":1,"episodeNumber":4,"hasFile":true,"episodeFileId":32}
+    ]"#;
+    const GAMMA_FILES: &str = r#"[{"id":31,"path":null},{"id":32,"path":"/tv/Gamma/S01E04.mkv"}]"#;
 
     type Reply = (u16, String);
 
@@ -212,6 +282,14 @@ mod tests {
         within(Sonarr::new().expect("client").shows(url, key)).await
     }
 
+    fn file(season: u16, number: u16, path: Option<&str>) -> SonarrFile {
+        SonarrFile {
+            season: SeasonNumber::new(season),
+            number: EpisodeNumber::new(number),
+            path: path.map(str::to_owned),
+        }
+    }
+
     fn assert_clean(name: &str, result: &Result<Vec<SonarrShow>, CoreError>, host_port: &str) {
         let error = result.as_ref().expect_err(name);
         let text = format!("{error} {error:?}");
@@ -220,39 +298,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn series_come_in_sonarr_order_with_their_tvdb_id() {
-        let stub = stub(vec![reply(
-            200,
-            r#"[{"id":1,"title":"Zulu","tvdbId":81189},{"id":2,"title":"Alpha","tvdbId":0},{"id":3,"title":"Gamma"}]"#,
-        )])
+    async fn series_carry_the_episodes_sonarr_has_files_for() {
+        let stub = stub(vec![
+            reply(200, TWO_SERIES),
+            reply(200, ZULU_EPISODES),
+            reply(200, ZULU_FILES),
+            reply(200, ALPHA_EPISODES),
+            reply(200, ALPHA_FILES),
+        ])
         .await;
         let found = shows(&stub.base_url, KEY).await.expect("shows");
         let expected = [
             SonarrShow {
                 title: "Zulu".to_owned(),
                 tvdb_id: TvdbId::new(81189),
-                files: vec![],
+                files: vec![
+                    file(0, 1, Some("/tv/Zulu/Specials/S00E01.mkv")),
+                    file(1, 1, Some("/tv/Zulu/S01E01-E02.mkv")),
+                    file(1, 2, Some("/tv/Zulu/S01E01-E02.mkv")),
+                    file(2, 1, Some("/tv/Zulu/S02E01.mkv")),
+                ],
             },
             SonarrShow {
                 title: "Alpha".to_owned(),
                 tvdb_id: None,
-                files: vec![],
-            },
-            SonarrShow {
-                title: "Gamma".to_owned(),
-                tvdb_id: None,
-                files: vec![],
+                files: vec![file(1, 1, Some("/tv/Alpha/S01E01.mkv"))],
             },
         ];
         assert_eq!(found, expected);
         let heads = stub.finish().await;
         let targets: Vec<_> = heads.iter().map(|head| target(head)).collect();
-        assert_eq!(targets, ["/api/v3/series"]);
+        assert_eq!(
+            targets,
+            [
+                "/api/v3/series",
+                "/api/v3/episode?seriesId=1",
+                "/api/v3/episodefile?seriesId=1",
+                "/api/v3/episode?seriesId=2",
+                "/api/v3/episodefile?seriesId=2",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn episode_whose_file_is_missing_has_no_path() {
+        let stub = stub(vec![
+            reply(200, r#"[{"id":3,"title":"Gamma"}]"#),
+            reply(200, GAMMA_EPISODES),
+            reply(200, GAMMA_FILES),
+        ])
+        .await;
+        let found = shows(&stub.base_url, KEY).await.expect("shows");
+        let expected = [SonarrShow {
+            title: "Gamma".to_owned(),
+            tvdb_id: None,
+            files: vec![
+                file(1, 1, None),
+                file(1, 2, None),
+                file(1, 3, None),
+                file(1, 4, Some("/tv/Gamma/S01E04.mkv")),
+            ],
+        }];
+        assert_eq!(found, expected);
+        stub.finish().await;
     }
 
     #[tokio::test]
     async fn api_key_goes_in_the_header_only() {
-        let stub = stub(vec![reply(200, ONE_SERIES)]).await;
+        let stub = stub(vec![
+            reply(200, ONE_SERIES),
+            reply(200, "[]"),
+            reply(200, "[]"),
+        ])
+        .await;
         let url = format!("{}/sonarr/", stub.base_url);
         shows(&url, KEY).await.expect("shows");
         let heads = stub.finish().await;
@@ -263,17 +381,34 @@ mod tests {
             assert!(!lowered.contains("apikey"), "{head}");
         }
         let targets: Vec<_> = heads.iter().map(|head| target(head)).collect();
-        assert_eq!(targets, ["/sonarr/api/v3/series"]);
+        assert_eq!(
+            targets,
+            [
+                "/sonarr/api/v3/series",
+                "/sonarr/api/v3/episode?seriesId=1",
+                "/sonarr/api/v3/episodefile?seriesId=1",
+            ]
+        );
     }
 
     #[tokio::test]
     async fn failures_name_no_secret() {
-        let rows: [(&str, Vec<Reply>, bool); 5] = [
+        let rows: [(&str, Vec<Reply>, bool); 7] = [
             ("401", vec![reply(401, "[]")], true),
             ("403", vec![reply(403, "[]")], true),
             ("500", vec![reply(500, "[]")], false),
             ("404", vec![reply(404, "[]")], false),
             ("not json", vec![reply(200, "not json")], false),
+            (
+                "episode 500",
+                vec![reply(200, ONE_SERIES), reply(500, "[]"), reply(200, "[]")],
+                false,
+            ),
+            (
+                "file 401",
+                vec![reply(200, ONE_SERIES), reply(200, "[]"), reply(401, "[]")],
+                true,
+            ),
         ];
         for (name, replies, refused) in rows {
             let stub = stub(replies).await;
