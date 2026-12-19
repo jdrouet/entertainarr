@@ -8,10 +8,11 @@ use std::path::Path;
 
 use entertainarr_core::{
     AirDate, Album, AlbumState, AlbumStore, Artist, ArtistStore, ArtistSummary, CountryCode,
-    Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, Movie, MovieStore,
-    MovieSummary, MusicBrainzId, PasswordHash, PersonStore, RadarrMigrationStore, ScheduleStore,
-    SearchOutcome, SeasonNumber, Session, SessionStore, Show, ShowStore, ShowSummary,
-    SonarrMigrationStore, TmdbId, User, UserId, UserStore, Username, WatchedStore,
+    Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, LidarrMigrationStore,
+    Movie, MovieStore, MovieSummary, MusicBrainzId, PasswordHash, PersonStore,
+    RadarrMigrationStore, ScheduleStore, SearchOutcome, SeasonNumber, Session, SessionStore, Show,
+    ShowStore, ShowSummary, SonarrMigrationStore, TmdbId, User, UserId, UserStore, Username,
+    WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -910,6 +911,25 @@ type ArtistRow = (
     Option<String>,
 );
 
+async fn insert_artist_row(
+    tx: &mut sqlx::SqliteConnection,
+    summary: &ArtistSummary,
+) -> Result<bool, CoreError> {
+    sqlx::query(
+        "INSERT INTO artists (mbid, name, kind, country, disambiguation) \
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(mbid) DO NOTHING",
+    )
+    .bind(summary.id.as_str())
+    .bind(&summary.name)
+    .bind(summary.kind.as_deref())
+    .bind(summary.country.as_ref().map(CountryCode::as_str))
+    .bind(summary.disambiguation.as_deref())
+    .execute(&mut *tx)
+    .await
+    .map(|result| result.rows_affected() == 1)
+    .map_err(store_err)
+}
+
 impl ArtistStore for Sqlite {
     async fn insert_artist(&self, artist: &Artist) -> Result<bool, CoreError> {
         let summary = &artist.summary;
@@ -918,21 +938,7 @@ impl ArtistStore for Sqlite {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(store_err)?;
-        let created = sqlx::query(
-            "INSERT INTO artists (mbid, name, kind, country, disambiguation) \
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(mbid) DO NOTHING",
-        )
-        .bind(summary.id.as_str())
-        .bind(&summary.name)
-        .bind(summary.kind.as_deref())
-        .bind(summary.country.as_ref().map(CountryCode::as_str))
-        .bind(summary.disambiguation.as_deref())
-        .execute(&mut *tx)
-        .await
-        .map_err(store_err)?
-        .rows_affected()
-            == 1;
-        if !created {
+        if !insert_artist_row(&mut tx, summary).await? {
             return Ok(false);
         }
         cover_artist(&mut tx, &summary.id, &artist.albums).await?;
@@ -1184,6 +1190,37 @@ impl AlbumStore for Sqlite {
         .await
         .map(|_| ())
         .map_err(store_err)
+    }
+}
+
+impl LidarrMigrationStore for Sqlite {
+    async fn migrate_artist(
+        &self,
+        artist: &Artist,
+        folders: &[(MusicBrainzId, String)],
+    ) -> Result<(), CoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        insert_artist_row(&mut tx, &artist.summary).await?;
+        cover_artist(&mut tx, &artist.summary.id, &artist.albums).await?;
+        for (album, folder) in folders {
+            // A folder set by an earlier run, or an Import's NULL, is kept.
+            sqlx::query(
+                "UPDATE albums SET in_library = 1, library_path = ?1 \
+                 WHERE mbid = ?2 AND in_library = 0 \
+                 AND mbid IN (SELECT album_id FROM artist_albums WHERE artist_id = ?3)",
+            )
+            .bind(folder)
+            .bind(album.as_str())
+            .bind(artist.summary.id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)
     }
 }
 
@@ -1469,8 +1506,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 17);
-        assert_eq!(succeeded, 17);
+        assert_eq!(applied, 18);
+        assert_eq!(succeeded, 18);
     }
 
     #[tokio::test]
@@ -5601,5 +5638,316 @@ mod tests {
         assert!(claim_album(&store, 11, 'b', 7).await);
         let searches = album_searches_sorted(&store).await;
         assert_eq!(searches[1], sent(11, 7, 'b'));
+    }
+
+    type AlbumLibraryRow = (String, i64, Option<String>);
+
+    async fn album_library_rows(path: &Path) -> Vec<AlbumLibraryRow> {
+        sqlx::query_as("SELECT mbid, in_library, library_path FROM albums ORDER BY mbid")
+            .fetch_all(&mut raw(path).await)
+            .await
+            .expect("album library rows")
+    }
+
+    fn lrow(n: u8, in_library: i64, folder: Option<&str>) -> AlbumLibraryRow {
+        (sid(n), in_library, folder.map(Into::into))
+    }
+
+    async fn migrate_with(
+        store: &Sqlite,
+        artist: &Artist,
+        folders: &[(u8, &str)],
+    ) -> Result<(), CoreError> {
+        let folders: Vec<_> = folders
+            .iter()
+            .map(|&(n, folder)| (mbid(n), folder.to_owned()))
+            .collect();
+        store.migrate_artist(artist, &folders).await
+    }
+
+    async fn wanted_ids(store: &Sqlite) -> Vec<MusicBrainzId> {
+        store
+            .wanted_albums()
+            .await
+            .expect("wanted")
+            .into_iter()
+            .map(|(album, _)| album.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn artist_migration_subscribes_and_puts_album_folders_in_the_library() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        assert!(
+            store
+                .insert_artist(&artist(2, "Two", vec![album(12, "Twelve", None)]))
+                .await
+                .expect("insert")
+        );
+        let mut one = artist(
+            1,
+            "One",
+            vec![
+                album(10, "Ten", Some(2001)),
+                album(11, "Eleven", None),
+                album(13, "Thirteen", Some(2003)),
+            ],
+        );
+        one.summary.kind = Some("Group".into());
+        one.summary.country = CountryCode::parse("GB");
+        one.summary.disambiguation = Some("the band".into());
+        let folders = [
+            (10, "/music/One/Ten"),
+            (12, "/music/Two/Twelve"),
+            (13, "/music/One/Thirteen"),
+        ];
+        migrate_with(&store, &one, &folders).await.expect("migrate");
+
+        assert_eq!(
+            artist_rows(&path).await,
+            [
+                (
+                    sid(1),
+                    "One".to_owned(),
+                    Some("Group".to_owned()),
+                    Some("gb".to_owned()),
+                    Some("the band".to_owned())
+                ),
+                (sid(2), "Two".to_owned(), None, None, None),
+            ]
+        );
+        assert_eq!(
+            album_library_rows(&path).await,
+            [
+                lrow(10, 1, Some("/music/One/Ten")),
+                lrow(11, 0, None),
+                lrow(12, 0, None),
+                lrow(13, 1, Some("/music/One/Thirteen")),
+            ]
+        );
+        assert_eq!(
+            artist_album_links(&path).await,
+            [link(1, 10), link(1, 11), link(1, 13), link(2, 12)]
+        );
+        let in_library = AlbumState::InLibrary { needs_check: false };
+        assert_eq!(
+            store.albums(&mbid(1)).await.expect("albums"),
+            Some(vec![
+                (album(10, "Ten", Some(2001)), in_library.clone()),
+                (album(13, "Thirteen", Some(2003)), in_library),
+                (album(11, "Eleven", None), wanted()),
+            ])
+        );
+        assert_eq!(wanted_ids(&store).await, [mbid(11), mbid(12)]);
+    }
+
+    #[tokio::test]
+    async fn migrating_an_artist_twice_duplicates_nothing_and_keeps_the_first_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        let one = artist(1, "One", vec![album(10, "Ten", None)]);
+        for folders in [&[(10, "/a")][..], &[(10, "/b")], &[]] {
+            migrate_with(&store, &one, folders).await.expect("migrate");
+        }
+        assert_eq!(
+            artist_rows(&path).await,
+            [(sid(1), "One".to_owned(), None, None, None)]
+        );
+        assert_eq!(album_library_rows(&path).await, [lrow(10, 1, Some("/a"))]);
+        assert_eq!(artist_album_links(&path).await, [link(1, 10)]);
+    }
+
+    #[tokio::test]
+    async fn artist_migration_keeps_an_existing_subscriptions_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        let old = artist(
+            3,
+            "Old name",
+            vec![
+                album(30, "Old title", None),
+                album(32, "C", None),
+                album(33, "I", None),
+            ],
+        );
+        assert!(store.insert_artist(&old).await.expect("insert"));
+        assert!(claim_album(&store, 32, 'c', 7).await);
+        assert!(claim_album(&store, 33, 'd', 7).await);
+        assert!(mark_album(&store, 33, 'd', false).await);
+        let new = artist(
+            3,
+            "New name",
+            vec![
+                album(30, "New title", Some(2001)),
+                album(31, "New", None),
+                album(32, "C", None),
+                album(33, "I", None),
+            ],
+        );
+        migrate_with(&store, &new, &[(32, "/music/C"), (33, "/music/I")])
+            .await
+            .expect("migrate");
+
+        assert_eq!(artist_rows(&path).await[0].1, "Old name");
+        assert_eq!(
+            album_rows(&path).await,
+            [
+                arow(30, "New title", Some(2001), 0),
+                arow(31, "New", None, 0),
+                arow(32, "C", None, 1),
+                arow(33, "I", None, 1),
+            ]
+        );
+        assert_eq!(
+            album_library_rows(&path).await[2..],
+            [lrow(32, 1, Some("/music/C")), lrow(33, 1, None)]
+        );
+        assert_eq!(
+            album_searches_sorted(&store).await,
+            [sent(32, 7, 'c'), sent(33, 7, 'd')]
+        );
+        assert!(!mark_album(&store, 32, 'c', false).await);
+    }
+
+    type FailRow<'a> = (
+        &'a str,
+        &'a str,
+        Option<Artist>,
+        Artist,
+        &'a [(u8, &'a str)],
+        &'a [AlbumLibraryRow],
+        &'a [String],
+        &'a [(String, String)],
+    );
+
+    #[tokio::test]
+    async fn failed_artist_migration_changes_nothing() {
+        let rows: [FailRow<'_>; 4] = [
+            (
+                "folder refused",
+                "UPDATE OF library_path ON albums",
+                None,
+                artist(1, "One", vec![album(10, "Ten", None)]),
+                &[(10, "/a")],
+                &[],
+                &[],
+                &[],
+            ),
+            (
+                "existing kept",
+                "UPDATE OF library_path ON albums",
+                Some(artist(4, "Four", vec![album(40, "Forty", None)])),
+                artist(
+                    4,
+                    "Four",
+                    vec![album(40, "Forty", None), album(41, "Forty-one", None)],
+                ),
+                &[(40, "/a")],
+                &[lrow(40, 0, None)],
+                &[sid(4)],
+                &[link(4, 40)],
+            ),
+            (
+                "album refused",
+                "INSERT ON albums",
+                None,
+                artist(1, "One", vec![album(10, "Ten", None)]),
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+            (
+                "artist refused",
+                "INSERT ON artists",
+                None,
+                artist(1, "One", vec![]),
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+        ];
+        for (name, what, seed, migrated, folders, library, artists, links) in rows {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = open_in(&dir).await;
+            let path = dir.path().join("db.sqlite");
+            if let Some(seed) = seed {
+                assert!(store.insert_artist(&seed).await.expect("seed"), "{name}");
+            }
+            raw_exec(
+                &path,
+                &format!(
+                    "CREATE TRIGGER refuse BEFORE {what} BEGIN SELECT RAISE(ABORT, 'no'); END"
+                ),
+            )
+            .await;
+            let result = migrate_with(&store, &migrated, folders).await;
+            assert!(matches!(result, Err(CoreError::Store)), "{name}");
+            assert_eq!(album_library_rows(&path).await, library, "{name}");
+            let ids: Vec<String> = artist_rows(&path)
+                .await
+                .into_iter()
+                .map(|row| row.0)
+                .collect();
+            assert_eq!(ids, artists, "{name}");
+            assert_eq!(artist_album_links(&path).await, links, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn album_library_path_schema_change_keeps_existing_albums() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0018").await;
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO artists (mbid, name) VALUES ('{one}', 'One'); \
+                 INSERT INTO albums (mbid, title, in_library) VALUES ('{a}', 'In', 1); \
+                 INSERT INTO albums (mbid, title, searched_at, torrent_hash) \
+                 VALUES ('{b}', 'Claimed', 5, '{hash}'); \
+                 INSERT INTO albums (mbid, title) VALUES ('{c}', 'Plain'); \
+                 INSERT INTO artist_albums (artist_id, album_id) \
+                 VALUES ('{one}', '{a}'), ('{one}', '{b}'), ('{one}', '{c}')",
+                one = sid(1),
+                a = sid(10),
+                b = sid(11),
+                c = sid(12),
+                hash = "a".repeat(40),
+            ),
+        )
+        .await;
+        let store = Sqlite::open(&path).await.expect("open");
+        assert_eq!(
+            album_library_rows(&path).await,
+            [lrow(10, 1, None), lrow(11, 0, None), lrow(12, 0, None)]
+        );
+        assert_eq!(wanted_ids(&store).await, [mbid(11), mbid(12)]);
+        assert_eq!(album_searches_sorted(&store).await, [sent(11, 5, 'a')]);
+
+        let one = artist(
+            1,
+            "One",
+            vec![
+                album(10, "In", None),
+                album(11, "Claimed", None),
+                album(12, "Plain", None),
+            ],
+        );
+        migrate_with(&store, &one, &[(10, "/x"), (12, "/z")])
+            .await
+            .expect("migrate");
+        assert_eq!(
+            album_library_rows(&path).await,
+            [
+                lrow(10, 1, None),
+                lrow(11, 0, None),
+                lrow(12, 1, Some("/z"))
+            ]
+        );
     }
 }

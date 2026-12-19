@@ -8,6 +8,7 @@ mod downloads;
 #[cfg(test)]
 mod fakes;
 mod imports;
+mod lidarr_migration;
 mod movies;
 mod music;
 mod radarr_migration;
@@ -31,6 +32,7 @@ pub use imports::{
     DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, album_tracks,
     cover_art, main_video, track_stems,
 };
+pub use lidarr_migration::LidarrMigrationStore;
 pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
