@@ -13,6 +13,7 @@ mod music;
 mod releases;
 mod schedule;
 mod shows;
+mod sonarr_migration;
 mod watched;
 
 use std::fmt;
@@ -47,6 +48,7 @@ pub use shows::{
     AirDate, CountryCode, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata,
     SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
 };
+pub use sonarr_migration::{PathMapping, library_file};
 pub use watched::{EpisodeView, WatchedStore, Watching};
 
 /// Sessions last 30 days from sign-in; expiry does not slide.
