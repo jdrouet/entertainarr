@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use entertainarr_core::{
     AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, Metadata, Movie,
-    MovieSummary, Person, PersonSummary, SeasonNumber, Show, ShowSummary, TmdbId,
+    MovieSummary, Person, PersonSummary, SeasonNumber, Show, ShowSummary, TmdbId, TvdbId,
+    TvdbLookup,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
@@ -316,6 +317,33 @@ impl Metadata for Tmdb {
     }
 }
 
+impl TvdbLookup for Tmdb {
+    async fn show_by_tvdb(&self, id: TvdbId) -> Result<Option<TmdbId>, CoreError> {
+        let response = self
+            .get(&format!("/3/find/{}", id.get()))
+            .query(&[("external_source", "tvdb_id")])
+            .send()
+            .await
+            .map_err(|_| CoreError::Metadata)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let found: FindResults = decode(response).await?;
+        Ok(found.tv_results.into_iter().find_map(|t| TmdbId::new(t.id)))
+    }
+}
+
+#[derive(Deserialize)]
+struct FindResults {
+    #[serde(default)]
+    tv_results: Vec<FindTv>,
+}
+
+#[derive(Deserialize)]
+struct FindTv {
+    id: u32,
+}
+
 #[derive(Deserialize)]
 struct PersonSearchPage {
     results: Vec<PersonSearchResult>,
@@ -552,6 +580,76 @@ mod tests {
 
     fn date(text: &str) -> AirDate {
         AirDate::parse(text).expect("date")
+    }
+
+    fn tvdb(id: u32) -> TvdbId {
+        TvdbId::new(id).expect("tvdb id")
+    }
+
+    #[tokio::test]
+    async fn tvdb_id_finds_the_first_tv_show() {
+        let stub = stub(vec![(
+            "/3/find/121361",
+            200,
+            r#"{"movie_results":[{"id":550}],"tv_results":[{"id":0},{"id":1399},{"id":7}]}"#,
+        )])
+        .await;
+        let found = within(stub.tmdb().show_by_tvdb(tvdb(121_361)))
+            .await
+            .expect("find");
+        assert_eq!(found, Some(id(1399)));
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].contains(TOKEN));
+        let url = Url::parse(&format!("http://stub{}", requests[0])).expect("url");
+        assert_eq!(url.path(), "/3/find/121361");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            [("external_source".to_owned(), "tvdb_id".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn tvdb_id_without_a_tv_show_is_none() {
+        let rows: [(&str, u16, &str); 4] = [
+            ("empty list", 200, r#"{"tv_results":[]}"#),
+            ("missing key", 200, r#"{"movie_results":[{"id":550}]}"#),
+            ("only id zero", 200, r#"{"tv_results":[{"id":0}]}"#),
+            ("404", 404, r#"{"success":false}"#),
+        ];
+        for (name, status, body) in rows {
+            let stub = stub(vec![("/3/find/121361", status, body)]).await;
+            let found = within(stub.tmdb().show_by_tvdb(tvdb(121_361))).await;
+            assert!(matches!(found, Ok(None)), "{name}");
+            stub.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_find_is_metadata_error() {
+        let rows: [(&str, u16, &str); 5] = [
+            ("500", 500, r#"{"tv_results":[{"id":1399}]}"#),
+            ("429", 429, r#"{"tv_results":[{"id":1399}]}"#),
+            ("300", 300, r#"{"tv_results":[{"id":1399}]}"#),
+            ("body is not JSON", 200, "not json"),
+            ("tv_results is not a list", 200, r#"{"tv_results":{}}"#),
+        ];
+        for (name, status, body) in rows {
+            let stub = stub(vec![("/3/find/121361", status, body)]).await;
+            let found = within(stub.tmdb().show_by_tvdb(tvdb(121_361))).await;
+            assert!(matches!(found, Err(CoreError::Metadata)), "{name}");
+            stub.finish().await;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        drop(listener);
+        let tmdb = Tmdb::new(&base_url, TOKEN).expect("client");
+        assert!(matches!(
+            within(tmdb.show_by_tvdb(tvdb(121_361))).await,
+            Err(CoreError::Metadata)
+        ));
     }
 
     #[tokio::test]

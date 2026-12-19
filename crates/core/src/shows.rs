@@ -25,6 +25,23 @@ impl TmdbId {
     }
 }
 
+/// A series' `TheTVDB` identity, as sonarr knows it; always positive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TvdbId(NonZeroU32);
+
+impl TvdbId {
+    /// Returns `None` for 0.
+    #[must_use]
+    pub fn new(id: u32) -> Option<Self> {
+        NonZeroU32::new(id).map(Self)
+    }
+
+    #[must_use]
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
 /// A season's number; 0 is TMDB's "Specials".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SeasonNumber(u16);
@@ -249,6 +266,18 @@ pub trait Metadata: Send + Sync + 'static {
     /// # Errors
     /// Returns [`Error::Metadata`] if the source fails.
     fn person(&self, id: TmdbId) -> impl Future<Output = Result<Option<Person>, Error>> + Send;
+}
+
+/// Port that finds the TMDB Show a TVDB id names.
+pub trait TvdbLookup: Send + Sync + 'static {
+    /// Returns `None` when the source knows no Show for this TVDB id.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn show_by_tvdb(
+        &self,
+        id: TvdbId,
+    ) -> impl Future<Output = Result<Option<TmdbId>, Error>> + Send;
 }
 
 /// What the last search for an Episode ended in.
@@ -855,6 +884,12 @@ mod tests {
 
     fn date(text: &str) -> AirDate {
         AirDate::parse(text).expect("date")
+    }
+
+    #[test]
+    fn tvdb_id_zero_is_not_an_id() {
+        assert_eq!(TvdbId::new(0), None);
+        assert_eq!(TvdbId::new(121_361).map(TvdbId::get), Some(121_361));
     }
 
     #[test]
