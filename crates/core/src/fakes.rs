@@ -13,10 +13,10 @@ use std::task::Poll;
 
 use crate::{
     AddError, Album, AlbumQuery, AlbumStore, DownloadLink, DownloadedFile, Episode, EpisodeNumber,
-    EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, MovieQuery,
-    MusicBrainzId, Principal, Release, ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore,
-    ShowSummary, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, User, UserId,
-    Username, WatchedStore,
+    EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, Metadata, Movie,
+    MovieQuery, MovieSummary, MusicBrainzId, Person, PersonSummary, Principal, Release,
+    ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, TagReader, TmdbId,
+    Torrent, TorrentClient, TorrentSource, TrackTags, User, UserId, Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -749,5 +749,46 @@ impl ScheduleStore for FakeScheduleStore {
         }
         self.rows.lock().expect("lock").insert(job.as_str(), at);
         Ok(())
+    }
+}
+
+/// Metadata port fake: canned search results and Shows, with call recording and failure switches.
+#[derive(Clone, Default)]
+pub(crate) struct FakeMetadata {
+    pub(crate) results: Vec<ShowSummary>,
+    pub(crate) shows: Arc<Mutex<Vec<Show>>>,
+    pub(crate) queries: Arc<Mutex<Vec<String>>>,
+    pub(crate) fail: bool,
+    pub(crate) fail_ids: Vec<u32>,
+    pub(crate) calls: Arc<Mutex<Vec<TmdbId>>>,
+}
+
+impl Metadata for FakeMetadata {
+    async fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, Error> {
+        if self.fail {
+            return Err(Error::Metadata);
+        }
+        self.queries.lock().expect("lock").push(query.to_owned());
+        Ok(self.results.clone())
+    }
+    async fn show(&self, id: TmdbId) -> Result<Option<Show>, Error> {
+        self.calls.lock().expect("lock").push(id);
+        if self.fail || self.fail_ids.contains(&id.get()) {
+            return Err(Error::Metadata);
+        }
+        let shows = self.shows.lock().expect("lock");
+        Ok(shows.iter().find(|s| s.summary.id == id).cloned())
+    }
+    async fn search_movies(&self, _query: &str) -> Result<Vec<MovieSummary>, Error> {
+        Ok(Vec::new())
+    }
+    async fn movie(&self, _id: TmdbId) -> Result<Option<Movie>, Error> {
+        Ok(None)
+    }
+    async fn search_people(&self, _query: &str) -> Result<Vec<PersonSummary>, Error> {
+        Ok(Vec::new())
+    }
+    async fn person(&self, _id: TmdbId) -> Result<Option<Person>, Error> {
+        Ok(None)
     }
 }

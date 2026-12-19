@@ -497,54 +497,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::fakes::{FakeClient, FakeIndexer, FakeStore, hash};
+    use crate::fakes::{FakeClient, FakeIndexer, FakeMetadata, FakeStore, hash};
     use crate::{DownloadLink, Release, ReleaseRules, block_on};
 
     const NOW: i64 = 1_718_452_800;
-
-    #[derive(Clone, Default)]
-    struct FakeMetadata {
-        results: Vec<ShowSummary>,
-        shows: Arc<Mutex<Vec<Show>>>,
-        queries: Arc<Mutex<Vec<String>>>,
-        fail: bool,
-        fail_ids: Vec<u32>,
-        calls: Arc<Mutex<Vec<TmdbId>>>,
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "fakes keep the async signature of the port"
-    )]
-    impl Metadata for FakeMetadata {
-        async fn search_shows(&self, query: &str) -> Result<Vec<ShowSummary>, Error> {
-            if self.fail {
-                return Err(Error::Metadata);
-            }
-            self.queries.lock().expect("lock").push(query.to_owned());
-            Ok(self.results.clone())
-        }
-        async fn show(&self, id: TmdbId) -> Result<Option<Show>, Error> {
-            self.calls.lock().expect("lock").push(id);
-            if self.fail || self.fail_ids.contains(&id.get()) {
-                return Err(Error::Metadata);
-            }
-            let shows = self.shows.lock().expect("lock");
-            Ok(shows.iter().find(|s| s.summary.id == id).cloned())
-        }
-        async fn search_movies(&self, _query: &str) -> Result<Vec<MovieSummary>, Error> {
-            Ok(Vec::new())
-        }
-        async fn movie(&self, _id: TmdbId) -> Result<Option<Movie>, Error> {
-            Ok(None)
-        }
-        async fn search_people(&self, _query: &str) -> Result<Vec<PersonSummary>, Error> {
-            Ok(Vec::new())
-        }
-        async fn person(&self, _id: TmdbId) -> Result<Option<Person>, Error> {
-            Ok(None)
-        }
-    }
 
     fn now() -> i64 {
         NOW
