@@ -564,8 +564,8 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
 
     /// Marks the Movie as searching and returns the task that searches for it and sends the
     /// chosen Release. The caller runs it, and the task ends with the store error that stopped
-    /// it, if any. `None` if the Movie is not released, has a sent Release, or is already
-    /// being searched.
+    /// it, if any. `None` if the Movie is not released, is in the Library, has a sent Release,
+    /// or is already being searched.
     ///
     /// # Errors
     /// `UnknownMovie` if not subscribed, `Clock` if the clock is out of range, or a store error.
@@ -581,9 +581,9 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
         }))
     }
 
-    /// Searches each subscribed Wanted Movie (released, no sent Release, `NotFound` and `Failed`
-    /// retried), awaiting `pause` after each search. Skips a Movie already being searched, or
-    /// unsubscribed during the pass. An indexer failure is recorded as `Failed` for that Movie.
+    /// Searches each subscribed Wanted Movie (released, not in the Library, no sent Release,
+    /// `NotFound` and `Failed` retried), awaiting `pause` after each. Skips a Movie already being
+    /// searched or unsubscribed during the pass. An indexer failure is recorded as `Failed`.
     ///
     /// # Errors
     /// A store error, or `Clock` if the clock is out of range.
@@ -693,7 +693,7 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
         let sent = searches
             .iter()
             .any(|(m, last)| *m == id && matches!(last.outcome, SearchOutcome::Sent(_)));
-        let status = MovieStatus::of(movie.digital_release, movie.physical_release, today);
+        let status = status_today(&movie, &self.store.library_movies().await?, today);
         if status != MovieStatus::Released || sent {
             return Ok(None);
         }
@@ -1664,6 +1664,30 @@ mod tests {
         assert!(run(&rig, 1));
         assert_eq!(added(&rig), [hash(3)]);
         assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::Sent(hash(3)))));
+    }
+
+    #[test]
+    fn a_movie_in_the_library_is_never_searched() {
+        let store = FakeMovieStore::default();
+        store.library.lock().expect("lock").push(tmdb(1));
+        let rig = rig_with(vec![stub(1), stub(2)], store, fixed);
+        offers(&rig, vec![offer("Stub.Movie.2021.1080p", 1, GIB, 50)]);
+        assert!(search(&rig, 1).expect("search").is_none());
+        pass(&rig, &pause(&rig)).expect("pass");
+        assert_eq!(queried(&rig), [tmdb(2)]);
+        assert_eq!(last(&rig, 1), None);
+    }
+
+    #[test]
+    fn a_library_read_failure_stops_a_movie_search() {
+        let store = FakeMovieStore {
+            fail_library: true,
+            ..Default::default()
+        };
+        let rig = rig_with(vec![stub(1)], store, fixed);
+        assert!(matches!(search(&rig, 1), Err(Error::Store)));
+        assert!(matches!(pass(&rig, &pause(&rig)), Err(Error::Store)));
+        assert_eq!(queried(&rig), [] as [TmdbId; 0]);
     }
 
     #[test]
