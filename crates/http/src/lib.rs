@@ -18,8 +18,9 @@ use entertainarr_core::{
     AirDate, AlbumState, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads,
     EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MigrationRequest,
     MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId,
-    MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary, Principal, SESSION_TTL_SECS,
-    SeasonNumber, SessionStore, ShowStore, ShowSummary, SonarrMigration, SonarrMigrationReport,
+    MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary, Principal, RadarrMigration,
+    RadarrMigrationReport, RadarrMigrationStore, RadarrSource, SESSION_TTL_SECS, SeasonNumber,
+    SessionStore, ShowStore, ShowSummary, SonarrMigration, SonarrMigrationReport,
     SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, TmdbId, TorrentClient,
     TvdbLookup, User, UserId, UserStore, WatchedStore, Watching,
 };
@@ -55,7 +56,7 @@ impl From<&User> for UserBody {
 }
 
 #[derive(Deserialize)]
-struct SonarrForm {
+struct MigrationForm {
     url: String,
     api_key: String,
     #[serde(default)]
@@ -69,6 +70,12 @@ struct SonarrMigrationBody {
     migrated: usize,
     not_migrated: Vec<NotMigratedBody>,
     unmatched: Vec<UnmatchedBody>,
+}
+
+#[derive(Serialize)]
+struct RadarrMigrationBody {
+    migrated: usize,
+    not_migrated: Vec<NotMigratedBody>,
 }
 
 #[derive(Serialize)]
@@ -93,18 +100,7 @@ impl From<SonarrMigrationReport> for SonarrMigrationBody {
     fn from(report: SonarrMigrationReport) -> Self {
         Self {
             migrated: report.migrated,
-            not_migrated: report
-                .not_migrated
-                .into_iter()
-                .map(|(title, reason)| NotMigratedBody {
-                    title,
-                    reason: match reason {
-                        NotMigrated::NoTmdbShow => "no_tmdb_show",
-                        NotMigrated::NoTmdbMovie => "no_tmdb_movie",
-                        NotMigrated::OutsideLibrary => "outside_library",
-                    },
-                })
-                .collect(),
+            not_migrated: not_migrated_bodies(report.not_migrated),
             unmatched: report
                 .unmatched
                 .into_iter()
@@ -121,6 +117,28 @@ impl From<SonarrMigrationReport> for SonarrMigrationBody {
                 .collect(),
         }
     }
+}
+
+impl From<RadarrMigrationReport> for RadarrMigrationBody {
+    fn from(report: RadarrMigrationReport) -> Self {
+        Self {
+            migrated: report.migrated,
+            not_migrated: not_migrated_bodies(report.not_migrated),
+        }
+    }
+}
+
+fn not_migrated_bodies(list: Vec<(String, NotMigrated)>) -> Vec<NotMigratedBody> {
+    list.into_iter()
+        .map(|(title, reason)| NotMigratedBody {
+            title,
+            reason: match reason {
+                NotMigrated::NoTmdbShow => "no_tmdb_show",
+                NotMigrated::NoTmdbMovie => "no_tmdb_movie",
+                NotMigrated::OutsideLibrary => "outside_library",
+            },
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -360,6 +378,8 @@ fn user_error(e: &Error) -> Response {
         | Error::EmptyQuery
         | Error::InvalidSonarr
         | Error::SonarrRefused
+        | Error::InvalidRadarr
+        | Error::RadarrRefused
         | Error::PathMapping => error(StatusCode::BAD_REQUEST, &e.to_string()),
         Error::UnknownUser
         | Error::UnknownShow
@@ -367,7 +387,9 @@ fn user_error(e: &Error) -> Response {
         | Error::UnknownPerson
         | Error::UnknownArtist
         | Error::UnknownEpisode => error(StatusCode::NOT_FOUND, &e.to_string()),
-        Error::Metadata | Error::Sonarr => error(StatusCode::BAD_GATEWAY, &e.to_string()),
+        Error::Metadata | Error::Sonarr | Error::Radarr => {
+            error(StatusCode::BAD_GATEWAY, &e.to_string())
+        }
         _ => internal_error(),
     }
 }
@@ -381,7 +403,7 @@ pub fn router<
     S: SessionStore + UserStore,
     M: Metadata + TvdbLookup,
     T: ShowStore + SonarrMigrationStore,
-    V: MovieStore + PersonStore,
+    V: MovieStore + PersonStore + RadarrMigrationStore,
     W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
@@ -389,6 +411,7 @@ pub fn router<
     A: MusicMetadata,
     R: ArtistStore,
     K: SonarrSource,
+    D: RadarrSource,
 >(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
@@ -398,6 +421,7 @@ pub fn router<
     downloads: Arc<Downloads<T, I, C>>,
     watching: Arc<Watching<T, W, I, C>>,
     sonarr_migration: Arc<SonarrMigration<M, T, K>>,
+    radarr_migration: Arc<RadarrMigration<M, V, D>>,
     web_dir: &Path,
 ) -> Router {
     let api = Router::new()
@@ -460,6 +484,7 @@ pub fn router<
             get(list_artist_albums::<A, R>),
         )
         .route("/sonarr-migration", post(migrate_from_sonarr::<M, T, K>))
+        .route("/radarr-migration", post(migrate_from_radarr::<M, V, D>))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
@@ -467,7 +492,8 @@ pub fn router<
         .layer(Extension(movie_watching))
         .layer(Extension(downloads))
         .layer(Extension(watching))
-        .layer(Extension(sonarr_migration));
+        .layer(Extension(sonarr_migration))
+        .layer(Extension(radarr_migration));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
@@ -538,7 +564,8 @@ async fn require_session<S: SessionStore + UserStore>(
         return next.run(req).await;
     }
     let is_api = path == "/api" || path.starts_with("/api/");
-    let users_api = path == "/api/users" || path.starts_with("/api/users/");
+    let admin_api =
+        path == "/api/users" || path.starts_with("/api/users/") || path == "/api/radarr-migration";
     let users_page = path == "/users";
     let token = session_token(req.headers()).map(str::to_owned);
     let principal = match token {
@@ -555,7 +582,7 @@ async fn require_session<S: SessionStore + UserStore>(
             (StatusCode::SEE_OTHER, [(LOCATION, "/sign-in")]).into_response()
         };
     };
-    if users_api && let Err(e) = principal.authorize_admin() {
+    if admin_api && let Err(e) = principal.authorize_admin() {
         return user_error(&e);
     }
     // Forms cannot send JSON and cross-origin JSON needs a CORS preflight, which is never granted.
@@ -792,7 +819,7 @@ async fn unsubscribe_person<
 async fn migrate_from_sonarr<M: Metadata + TvdbLookup, T: SonarrMigrationStore, K: SonarrSource>(
     Extension(migration): Extension<Arc<SonarrMigration<M, T, K>>>,
     Extension(principal): Extension<Principal>,
-    Json(form): Json<SonarrForm>,
+    Json(form): Json<MigrationForm>,
 ) -> Response {
     let request = MigrationRequest {
         url: &form.url,
@@ -802,6 +829,24 @@ async fn migrate_from_sonarr<M: Metadata + TvdbLookup, T: SonarrMigrationStore, 
     };
     match migration.run(&principal, &request).await {
         Ok(report) => Json(SonarrMigrationBody::from(report)).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+/// Runs a radarr Migration; the form's URL and API key serve this one run and are never logged or stored.
+async fn migrate_from_radarr<M: Metadata, V: RadarrMigrationStore, D: RadarrSource>(
+    Extension(migration): Extension<Arc<RadarrMigration<M, V, D>>>,
+    Extension(principal): Extension<Principal>,
+    Json(form): Json<MigrationForm>,
+) -> Response {
+    let request = MigrationRequest {
+        url: &form.url,
+        api_key: &form.api_key,
+        from: &form.from,
+        to: &form.to,
+    };
+    match migration.run(&principal, &request).await {
+        Ok(report) => Json(RadarrMigrationBody::from(report)).into_response(),
         Err(e) => user_error(&e),
     }
 }
@@ -1094,9 +1139,9 @@ mod tests {
     use entertainarr_core::{
         AddError, Admin, Album, AlbumQuery, Artist, CountryCode, DownloadLink, DownloadedFile,
         Episode, EpisodeQuery, InfoHash, LastSearch, Movie, MovieDownloads, MovieQuery, MovieStore,
-        MovieSummary, PasswordHash, Person, PersonSummary, Release, ReleaseRules, SearchOutcome,
-        SeasonNumber, Session, Show, SonarrFile, SonarrShow, Torrent, TvdbId, User, UserId,
-        Username, hash_password,
+        MovieSummary, PasswordHash, Person, PersonSummary, RadarrMovie, Release, ReleaseRules,
+        SearchOutcome, SeasonNumber, Session, Show, SonarrFile, SonarrShow, Torrent, TvdbId, User,
+        UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -1622,6 +1667,47 @@ mod tests {
         }
     }
 
+    impl RadarrMigrationStore for FakeMovies {
+        async fn migrate_movie(&self, movie: &Movie, path: Option<&str>) -> Result<(), Error> {
+            self.insert_movie(movie).await?;
+            if path.is_some() {
+                self.library.lock().expect("lock").push(movie.summary.id);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeRadarr {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl RadarrSource for FakeRadarr {
+        async fn movies(&self, _url: &str, api_key: &str) -> Result<Vec<RadarrMovie>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match api_key {
+                "refused-key" => return Err(Error::RadarrRefused),
+                "broken-key" => return Err(Error::Radarr),
+                _ => {}
+            }
+            let movie = |title: &str, id, path: Option<&str>| RadarrMovie {
+                title: title.to_owned(),
+                tmdb_id: TmdbId::new(id),
+                has_file: path.is_some(),
+                path: path.map(str::to_owned),
+            };
+            Ok(vec![
+                movie("Zulu Movie", 11, Some("/data/movies/zulu.mkv")),
+                movie("No Id", 0, None),
+                movie("Unknown Movie", 99, None),
+            ])
+        }
+    }
+
     #[derive(Clone, Default)]
     struct FakeSonarr {
         calls: Arc<AtomicUsize>,
@@ -2037,6 +2123,7 @@ mod tests {
         movie_searches: Arc<AtomicUsize>,
         metadata_down: Arc<AtomicBool>,
         sonarr_calls: Arc<AtomicUsize>,
+        radarr_calls: Arc<AtomicUsize>,
         web_dir: PathBuf,
         _dir: tempfile::TempDir,
     }
@@ -2059,6 +2146,24 @@ mod tests {
             calls: Arc::clone(calls),
         };
         SonarrMigration::new(metadata, shows.clone(), sonarr, PathBuf::from("/tv"))
+    }
+
+    fn radarr_migration(
+        movies: &FakeMovies,
+        metadata_down: &Arc<AtomicBool>,
+        calls: &Arc<AtomicUsize>,
+    ) -> RadarrMigration<FakeMetadata, FakeMovies, FakeRadarr> {
+        let metadata = FakeMetadata {
+            shows: Vec::new(),
+            movies: movie_catalogue(),
+            people: Vec::new(),
+            persons: Vec::new(),
+            down: Arc::clone(metadata_down),
+        };
+        let radarr = FakeRadarr {
+            calls: Arc::clone(calls),
+        };
+        RadarrMigration::new(metadata, movies.clone(), radarr, PathBuf::from("/movies"))
     }
 
     #[expect(clippy::too_many_lines, reason = "the fixture wires every fake once")]
@@ -2139,6 +2244,8 @@ mod tests {
         );
         let sonarr_calls = Arc::default();
         let sonarr_migration = sonarr_migration(&shows, &metadata_down, &sonarr_calls);
+        let radarr_calls = Arc::default();
+        let radarr_migration = radarr_migration(&fake_movies, &metadata_down, &radarr_calls);
         Fixture {
             app: router(
                 Arc::new(auth),
@@ -2154,6 +2261,7 @@ mod tests {
                 downloads,
                 Arc::new(watching),
                 Arc::new(sonarr_migration),
+                Arc::new(radarr_migration),
                 &web_dir,
             ),
             rows,
@@ -2162,6 +2270,7 @@ mod tests {
             movie_searches,
             metadata_down,
             sonarr_calls,
+            radarr_calls,
             web_dir,
             _dir: dir,
         }
@@ -2360,6 +2469,7 @@ mod tests {
             "/api/person-subscriptions",
             "/api/person-subscriptions/21",
             "/api/sonarr-migration",
+            "/api/radarr-migration",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -2723,7 +2833,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_gets_403_on_users_api() {
+    async fn user_gets_403_on_admin_apis() {
         let fx = fixture().await;
         let cookie = sign_in_with(&fx, ALICE).await;
         let cookie = cookie.as_str();
@@ -2740,6 +2850,25 @@ mod tests {
             ("POST", "/api/users", vec![], "x=1"),
             ("GET", "/api/users/1", vec![], ""),
             ("DELETE", "/api/users/1", vec![("content-type", JSON)], ""),
+            (
+                "POST",
+                "/api/radarr-migration",
+                vec![("content-type", JSON)],
+                RADARR_RUN,
+            ),
+            (
+                "POST",
+                "/api/radarr-migration",
+                vec![("content-type", JSON)],
+                "not json",
+            ),
+            (
+                "POST",
+                "/api/radarr-migration",
+                vec![("content-type", JSON)],
+                r#"{"url":1}"#,
+            ),
+            ("POST", "/api/radarr-migration", vec![], "x=1"),
         ];
         for (method, path, extra, body) in cases {
             let mut headers = vec![("cookie", cookie)];
@@ -2750,6 +2879,8 @@ mod tests {
                 r.body, r#"{"error":"only the Admin may do this"}"#,
                 "{method} {path} {body}"
             );
+            let calls = fx.radarr_calls.load(Ordering::Relaxed);
+            assert_eq!(calls, 0, "{method} {path} {body}");
         }
     }
 
@@ -2902,6 +3033,135 @@ mod tests {
         .await;
         assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(fx.sonarr_calls.load(Ordering::Relaxed), 0);
+    }
+
+    const RADARR_RUN: &str = r#"{"url":"http://radarr:7878","api_key":"radarr-key","from":"/data/movies","to":"/movies"}"#;
+
+    #[tokio::test]
+    async fn admin_radarr_migration_reports_the_movies_not_migrated() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/radarr-migration",
+            &headers,
+            RADARR_RUN,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.body,
+            r#"{"migrated":1,"not_migrated":[{"title":"No Id","reason":"no_tmdb_movie"},{"title":"Unknown Movie","reason":"no_tmdb_movie"}]}"#
+        );
+        let cookie_header = [("cookie", cookie.as_str())];
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/movie-subscriptions",
+            &cookie_header,
+            "",
+        )
+        .await;
+        assert_eq!(
+            r.body,
+            r#"[{"tmdb_id":11,"title":"Zulu Movie","year":2021,"poster_url":"https://img/zulu.jpg","released":true,"in_library":true,"download":null,"watched":false}]"#
+        );
+    }
+
+    #[tokio::test]
+    async fn radarr_migration_errors_map_to_statuses() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let rows = [
+            (
+                r#"{"url":"http://radarr:7878","api_key":"radarr-key","from":"/data/movies"}"#,
+                StatusCode::BAD_REQUEST,
+                "a path mapping needs two absolute paths without ..",
+            ),
+            (
+                r#"{"url":"http://radarr:7878","api_key":"refused-key"}"#,
+                StatusCode::BAD_REQUEST,
+                "radarr refused the API key",
+            ),
+            (
+                r#"{"url":" ","api_key":"radarr-key"}"#,
+                StatusCode::BAD_REQUEST,
+                "radarr needs an http(s) URL with a host and an API key",
+            ),
+            (
+                r#"{"url":"http://radarr:7878","api_key":"broken-key"}"#,
+                StatusCode::BAD_GATEWAY,
+                "radarr failed",
+            ),
+        ];
+        for (body, status, message) in rows {
+            let r = send(&fx.app, "POST", "/api/radarr-migration", &headers, body).await;
+            assert_eq!(r.status, status, "{body}");
+            assert_eq!(r.body, format!(r#"{{"error":"{message}"}}"#), "{body}");
+        }
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/radarr-migration",
+            &headers,
+            RADARR_RUN,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(r.body, r#"{"error":"metadata source failed"}"#);
+    }
+
+    #[tokio::test]
+    async fn radarr_migration_needs_json() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = [("cookie", cookie.as_str())];
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/radarr-migration",
+            &headers,
+            "url=http://radarr:7878&api_key=radarr-key",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/radarr-migration?url=http://radarr:7878&api_key=radarr-key",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/radarr-migration?url=http://radarr:7878&api_key=radarr-key",
+            &json_headers(&cookie),
+            "{}",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // The inherent const shadows the trait's only when the form is Debug.
+    #[test]
+    fn migration_form_has_no_debug() {
+        struct Probe<T>(T);
+        trait NotDebug {
+            const DEBUG: bool = false;
+        }
+        impl<T> NotDebug for Probe<T> {}
+        impl<T: std::fmt::Debug> Probe<T> {
+            #[expect(dead_code, reason = "read only if the form ever derives Debug")]
+            const DEBUG: bool = true;
+        }
+        const { assert!(!Probe::<MigrationForm>::DEBUG) };
     }
 
     const OFFICE: &str = r#"{"tmdb_id":1,"title":"The Office","first_air_year":2005,"poster_url":"https://img/office.jpg"}"#;

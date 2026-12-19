@@ -313,6 +313,7 @@ dependencies = [
  "entertainarr-musicbrainz",
  "entertainarr-prowlarr",
  "entertainarr-qbittorrent",
+ "entertainarr-radarr",
  "entertainarr-sonarr",
  "entertainarr-sqlite",
  "entertainarr-tmdb",
