@@ -15,8 +15,9 @@ use crate::{
     AddError, Album, AlbumQuery, AlbumStore, DownloadLink, DownloadedFile, Episode, EpisodeNumber,
     EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, Metadata, Movie,
     MovieQuery, MovieSummary, MusicBrainzId, Person, PersonSummary, Principal, Release,
-    ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, TagReader, TmdbId,
-    Torrent, TorrentClient, TorrentSource, TrackTags, User, UserId, Username, WatchedStore,
+    ScheduleStore, SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, SonarrMigrationStore,
+    SonarrShow, SonarrSource, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags,
+    TvdbId, TvdbLookup, User, UserId, Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -761,6 +762,9 @@ pub(crate) struct FakeMetadata {
     pub(crate) fail: bool,
     pub(crate) fail_ids: Vec<u32>,
     pub(crate) calls: Arc<Mutex<Vec<TmdbId>>>,
+    /// TVDB id to TMDB id, for `show_by_tvdb`.
+    pub(crate) tvdb: BTreeMap<u32, u32>,
+    pub(crate) finds: Arc<Mutex<Vec<TvdbId>>>,
 }
 
 impl Metadata for FakeMetadata {
@@ -790,5 +794,63 @@ impl Metadata for FakeMetadata {
     }
     async fn person(&self, _id: TmdbId) -> Result<Option<Person>, Error> {
         Ok(None)
+    }
+}
+
+impl TvdbLookup for FakeMetadata {
+    async fn show_by_tvdb(&self, id: TvdbId) -> Result<Option<TmdbId>, Error> {
+        self.finds.lock().expect("lock").push(id);
+        Ok(self.tvdb.get(&id.get()).copied().and_then(TmdbId::new))
+    }
+}
+
+/// sonarr port fake: canned series and a call count.
+#[derive(Clone, Default)]
+pub(crate) struct FakeSonarr {
+    pub(crate) shows: Vec<SonarrShow>,
+    pub(crate) calls: Arc<AtomicUsize>,
+}
+
+impl SonarrSource for FakeSonarr {
+    async fn shows(&self, _url: &str, _api_key: &str) -> Result<Vec<SonarrShow>, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.shows.clone())
+    }
+}
+
+type Migrated = Arc<
+    Mutex<
+        Vec<(
+            TmdbId,
+            Vec<(SeasonNumber, EpisodeNumber)>,
+            Vec<(SeasonNumber, EpisodeNumber, String)>,
+        )>,
+    >,
+>;
+
+/// Answers as the real store does: records each Show's id, Episode numbers and the files of
+/// its Episodes, ignoring other files.
+#[derive(Clone, Default)]
+pub(crate) struct FakeMigrationStore {
+    pub(crate) migrated: Migrated,
+}
+
+impl SonarrMigrationStore for FakeMigrationStore {
+    async fn migrate_show(
+        &self,
+        show: &Show,
+        files: &[(SeasonNumber, EpisodeNumber, String)],
+    ) -> Result<(), Error> {
+        let numbers: Vec<_> = show.episodes.iter().map(|e| (e.season, e.number)).collect();
+        let files = files
+            .iter()
+            .filter(|(s, n, _)| numbers.contains(&(*s, *n)))
+            .cloned()
+            .collect();
+        self.migrated
+            .lock()
+            .expect("lock")
+            .push((show.summary.id, numbers, files));
+        Ok(())
     }
 }
