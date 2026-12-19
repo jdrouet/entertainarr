@@ -102,6 +102,16 @@ Every aired Episode sonarr has no file for becomes Wanted and is searched, inclu
 
 The run is one request and can take minutes with many series. A reverse proxy with a short timeout may cut it, and running it again resumes.
 
+## Migrating from radarr
+
+The Admin opens **Migrate from radarr** on the home page and enters radarr's URL and API key. The key is used for that one run and never stored. When radarr's container sees the Library at another path, also give radarr's path prefix and the entertainarr prefix for the same folder, inside `library.movies`.
+
+Every radarr movie that TMDB knows by its TMDB id becomes a Movie Subscription. Movies with a file are marked in the Library with that file's path and are not searched. Movies with no TMDB id, or one TMDB does not know, and Movies with a file that has no path or a path outside `library.movies`, are listed and not migrated.
+
+Each migrated Movie that radarr has no file for, including Movies radarr did not monitor, is Wanted unless it is already in the Library. A Wanted Movie is searched like any Subscription once it is released. Running the migration again duplicates nothing and adds only what is new.
+
+The run is one request with at most one TMDB call per movie, so it can take minutes with many movies. A reverse proxy with a short timeout may cut it, and running it again resumes.
+
 ## Docker
 
 CI publishes `ghcr.io/jdrouet/entertainarr` for `linux/amd64` and `linux/arm64` on every push to `main`, with the tags `latest` and the commit SHA. Both tags point to one multi-arch manifest, so `docker pull` takes the native image. The image reads `/config/entertainarr.toml`, listens on port 8080 and keeps the SQLite database in `/data`. `/data` must be a local disk, never the rclone mount (ADR-0004).
