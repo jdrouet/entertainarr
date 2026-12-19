@@ -41,7 +41,7 @@ app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
 # Extra arguments are env assignments for this start; $config picks the file.
 start() {
   log="$dir/log.$((++n))"
-  ENTERTAINARR_CONFIG="${config:-$dir/config.toml}" "${app_env[@]}" "$@" "$bin" 2>"$log" &
+  ENTERTAINARR_CONFIG="${config:-$dir/config.toml}" "${app_env[@]}" "$@" "$bin" 2>"$log" >"$log.out" &
   pid=$!
   addr=
   for _ in $(seq 50); do
@@ -918,7 +918,6 @@ no_key() { if grep -qF -e "$sonarr_key" -e "$wrong_key" "$dir/h" "$dir/b"; then 
 sed "s|^database = .*|database = \"$dir/sonarr.sqlite\"|" "$dir/config.toml" >"$dir/sonarr.toml"
 config="$dir/sonarr.toml"
 start
-sonarr_logs=("$log")
 s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "sonarr sign-in request"
 expect_status 204 "$s" "sonarr sign-in"
 cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
@@ -962,7 +961,6 @@ python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("
 adds=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the sonarr search"
 searched=${migrated/'"status":"wanted","download":null'/'"status":"wanted","download":{"state":"not_found","searched_at":0}'}
 start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
-sonarr_logs+=("$log")
 seen=
 for _ in $(seq 50); do
   s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "sonarr search: episodes request"
@@ -974,7 +972,10 @@ done
 [ "$seen" = "$searched" ] || fail "sonarr search: episodes did not settle: $seen"
 [ "$(curl -s --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "the sonarr search sent a migrated Episode"
 stop
-if grep -qaF -e "$sonarr_key" -e "$wrong_key" "${sonarr_logs[@]}" "$dir"/sonarr.sqlite*; then fail "an app log or the database holds a sonarr key"; fi
+# Exit 1 is "no match": a missing file (exit 2) must not pass as clean.
+status=0
+grep -qaF -e "$sonarr_key" -e "$wrong_key" "$dir"/log.* "$dir"/sonarr.sqlite* || status=$?
+[ "$status" = 1 ] || fail "an app log or the database holds a sonarr key (grep exit $status)"
 config=
 
 echo "e2e: ok"

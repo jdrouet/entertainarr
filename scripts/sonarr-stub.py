@@ -14,7 +14,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body, status = b"{}", 404
         name = re.sub(r"[/?=&]", "_", self.path.lstrip("/"))
         # A key in the URL would reach access logs and proxies, so it fails even beside the right header.
-        if "sonarr-key" in self.path or "apikey" in self.path.lower():
+        if "key" in self.path.lower():
             status = 400
         elif self.headers.get("X-Api-Key") != KEY:
             status = 401
