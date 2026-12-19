@@ -145,6 +145,9 @@ pub enum Error {
     /// sonarr failed or answered something unreadable.
     #[error("sonarr failed")]
     Sonarr,
+    /// The Admin's path mapping is not two plain absolute paths.
+    #[error("a path mapping needs two absolute paths without ..")]
+    PathMapping,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
