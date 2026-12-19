@@ -32,7 +32,7 @@ pub use imports::{
     DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, album_tracks,
     cover_art, main_video, track_stems,
 };
-pub use lidarr_migration::LidarrMigrationStore;
+pub use lidarr_migration::{LidarrAlbum, LidarrArtist, LidarrMigrationStore, LidarrSource};
 pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
@@ -163,6 +163,15 @@ pub enum Error {
     /// radarr failed or answered something unreadable.
     #[error("radarr failed")]
     Radarr,
+    /// lidarr's URL or API key is unusable.
+    #[error("lidarr needs an http(s) URL with a host and an API key")]
+    InvalidLidarr,
+    /// lidarr refused the API key.
+    #[error("lidarr refused the API key")]
+    LidarrRefused,
+    /// lidarr failed or answered something unreadable.
+    #[error("lidarr failed")]
+    Lidarr,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
