@@ -72,14 +72,19 @@ impl<M: Metadata, S: RadarrMigrationStore, K: RadarrSource> RadarrMigration<M, S
     /// one, is strictly inside `library.movies` after the path mapping, one movie at a time.
     ///
     /// # Errors
-    /// `PathMapping` before radarr is called. Else the first radarr, metadata or store error
-    /// stops the run; movies stored before it stay stored.
+    /// `Forbidden` for a User, then `PathMapping`, then `InvalidRadarr` for a blank URL or key,
+    /// all before radarr is called. Else the first radarr, metadata or store error, keeping
+    /// earlier movies.
     pub async fn run(
         &self,
-        _by: &Principal,
+        by: &Principal,
         request: &MigrationRequest<'_>,
     ) -> Result<RadarrMigrationReport, Error> {
+        by.authorize_admin()?;
         let mapping = PathMapping::parse(request.from, request.to)?;
+        if request.url.trim().is_empty() || request.api_key.trim().is_empty() {
+            return Err(Error::InvalidRadarr);
+        }
         let mut report = RadarrMigrationReport::default();
         for movie in self.source.movies(request.url, request.api_key).await? {
             let Some(id) = movie.tmdb_id else {
@@ -120,7 +125,7 @@ impl<M: Metadata, S: RadarrMigrationStore, K: RadarrSource> RadarrMigration<M, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fakes::{FakeMetadata, FakeMovieMigrationStore, FakeRadarr, admin};
+    use crate::fakes::{FakeMetadata, FakeMovieMigrationStore, FakeRadarr, admin, alice};
     use crate::{MovieSummary, block_on};
 
     #[test]
@@ -437,9 +442,69 @@ mod tests {
             assert!(stored(&store).is_empty(), "({from:?}, {to:?})");
         }
 
+        let (result, ..) = andor_rig(&alice(), &request("/movies", ""));
+        assert!(matches!(result, Err(Error::Forbidden)));
+
+        let (result, ..) = andor_rig(
+            &admin(),
+            &MigrationRequest {
+                url: "",
+                ..request("/movies", "")
+            },
+        );
+        assert!(matches!(result, Err(Error::PathMapping)));
+
         let (result, _, store) = andor_rig(&admin(), &request("  ", "  "));
         assert_eq!(result.expect("blank mapping is no mapping").migrated, 1);
         assert_eq!(stored(&store).len(), 1);
+    }
+
+    #[test]
+    fn user_cannot_run_the_radarr_migration() {
+        let (result, radarr, store) = andor_rig(&alice(), &REQUEST);
+        assert!(matches!(result, Err(Error::Forbidden)));
+        assert!(requests(&radarr).is_empty(), "alice");
+        assert!(stored(&store).is_empty(), "alice");
+
+        let (result, _, store) = andor_rig(&admin(), &REQUEST);
+        assert_eq!(result.expect("an Admin runs it").migrated, 1);
+        assert_eq!(stored(&store).len(), 1);
+    }
+
+    #[test]
+    fn blank_url_or_key_is_refused_before_radarr_is_called() {
+        for (url, api_key) in [
+            ("", "key"),
+            ("  ", "key"),
+            ("http://radarr.local", ""),
+            ("http://radarr.local", "  "),
+        ] {
+            let (result, radarr, store) = andor_rig(
+                &admin(),
+                &MigrationRequest {
+                    url,
+                    api_key,
+                    ..REQUEST
+                },
+            );
+
+            assert!(
+                matches!(result, Err(Error::InvalidRadarr)),
+                "({url:?}, {api_key:?})"
+            );
+            assert!(requests(&radarr).is_empty(), "({url:?}, {api_key:?})");
+            assert!(stored(&store).is_empty(), "({url:?}, {api_key:?})");
+        }
+
+        let (result, ..) = andor_rig(
+            &alice(),
+            &MigrationRequest {
+                url: "",
+                api_key: "key",
+                ..REQUEST
+            },
+        );
+        assert!(matches!(result, Err(Error::Forbidden)));
     }
 
     #[test]
