@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= spid= dpid= tpid= xpid= mpid= opid= log= addr= base=
+n=0 pid= spid= dpid= tpid= xpid= mpid= opid= rpid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
@@ -11,6 +11,7 @@ cleanup() {
   [ -z "${xpid:-}" ] || kill "$xpid" 2>/dev/null || true
   [ -z "${mpid:-}" ] || kill "$mpid" 2>/dev/null || true
   [ -z "${opid:-}" ] || kill "$opid" 2>/dev/null || true
+  [ -z "${rpid:-}" ] || kill "$rpid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -909,7 +910,7 @@ stop
 # header; every response, the app's logs and the database are checked for both keys.
 sonarr_key=e2e-sonarr-key
 wrong_key=e2e-wrong-sonarr-key
-python3 scripts/sonarr-stub.py 2>"$dir/sonarr-stub.log" >"$dir/sonarr-stub.out" &
+python3 scripts/arr-stub.py "$sonarr_key" scripts/sonarr-fixtures 2>"$dir/sonarr-stub.log" >"$dir/sonarr-stub.out" &
 opid=$!
 ostub=$(listen_addr "$dir/sonarr-stub.out" "$opid" "sonarr stub")
 s=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H "X-Api-Key: $sonarr_key" "http://$ostub/api/v3/series?apikey=$sonarr_key") || fail "sonarr stub: key in the query request"
@@ -976,6 +977,85 @@ stop
 status=0
 grep -qaF -e "$sonarr_key" -e "$wrong_key" "$dir"/log.* "$dir"/sonarr.sqlite* || status=$?
 [ "$status" = 1 ] || fail "an app log or the database holds a sonarr key (grep exit $status)"
+config=
+
+# The radarr Migration runs on its own database. The stub serves fixtures only for the key in the X-Api-Key
+# header; each response, and at the end every file under the e2e directory, is checked for both keys.
+radarr_key=e2e-radarr-key
+wrong_radarr_key=e2e-wrong-radarr-key
+python3 scripts/arr-stub.py "$radarr_key" scripts/radarr-fixtures 2>"$dir/radarr-stub.log" >"$dir/radarr-stub.out" &
+rpid=$!
+rstub=$(listen_addr "$dir/radarr-stub.out" "$rpid" "radarr stub")
+s=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H "X-Api-Key: $radarr_key" "http://$rstub/api/v3/movie?apikey=probe") || fail "radarr stub: key in the query request"
+expect_status 400 "$s" "radarr stub with a key in the query"
+# Exit 1 is "no match": a missing file (exit 2) must not pass as clean.
+no_radarr_key() {
+  local status=0
+  grep -qaF -e "$radarr_key" -e "$wrong_radarr_key" "$dir/h" "$dir/b" || status=$?
+  [ "$status" = 1 ] || fail "$1: a response holds a radarr key (grep exit $status)"
+}
+sed "s|^database = .*|database = \"$dir/radarr.sqlite\"|" "$dir/config.toml" >"$dir/radarr.toml"
+config="$dir/radarr.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "radarr sign-in request"
+expect_status 204 "$s" "radarr sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the radarr run"
+s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d '{"username":"erin","password":"erin pw"}') || fail "create erin request"
+expect_status 201 "$s" "create erin"
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"erin","password":"erin pw"}') || fail "erin sign-in request"
+expect_status 204 "$s" "erin sign-in"
+erin_cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$erin_cookie" ] || fail "no session cookie for erin"
+run="{\"url\":\"http://$rstub\",\"api_key\":\"$radarr_key\",\"from\":\"/radarr/movies\",\"to\":\"$dir/movies\"}"
+# A User is refused before the body is read, so a body that is not JSON gets the same 403.
+for body in "$run" 'not json'; do
+  s=$(req POST /api/radarr-migration -H "cookie: $erin_cookie" -H "$json" -d "$body") || fail "erin radarr migration request"
+  no_radarr_key "erin radarr migration"
+  expect_status 403 "$s" "erin radarr migration"
+  [ "$(cat "$dir/b")" = '{"error":"only the Admin may do this"}' ] || fail "erin radarr migration: unexpected body: $(cat "$dir/b")"
+done
+s=$(req POST /api/radarr-migration -H "cookie: $cookie" -H "$json" -d "${run/$radarr_key/$wrong_radarr_key}") || fail "wrong key radarr migration request"
+no_radarr_key "wrong key radarr migration"
+expect_status 400 "$s" "wrong key radarr migration"
+[ "$(cat "$dir/b")" = '{"error":"radarr refused the API key"}' ] || fail "wrong key radarr migration: unexpected body: $(cat "$dir/b")"
+# Movie 10's file is inside the Library; Movie 11 has no file and comes last; Movie 12's file is outside.
+# Neither the Migration nor the first start searches, and a second run changes nothing.
+report='{"migrated":2,"not_migrated":[{"title":"Elsewhere Movie","reason":"outside_library"},{"title":"No Id Movie","reason":"no_tmdb_movie"},{"title":"Unknown Movie","reason":"no_tmdb_movie"}]}'
+movies='[{"tmdb_id":10,"title":"Stub Credit","year":2021,"poster_url":null,"released":true,"in_library":true,"download":null,"watched":false},{"tmdb_id":11,"title":"Stub Movie","year":2021,"poster_url":"https://image.tmdb.org/t/p/w342/movie.jpg","released":true,"in_library":false,"download":null,"watched":false}]'
+for round in first second; do
+  s=$(req POST /api/radarr-migration -H "cookie: $cookie" -H "$json" -d "$run") || fail "$round radarr migration request"
+  no_radarr_key "$round radarr migration"
+  expect_status 200 "$s" "$round radarr migration"
+  [ "$(cat "$dir/b")" = "$report" ] || fail "$round radarr migration: unexpected body: $(cat "$dir/b")"
+  s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "$round radarr migration: movie list request"
+  expect_status 200 "$s" "$round radarr migration: movie list"
+  [ "$(cat "$dir/b")" = "$movies" ] || fail "$round radarr migration: unexpected movie list: $(cat "$dir/b")"
+done
+stop
+paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{t}={p}" for t, p in sqlite3.connect(sys.argv[1]).execute("SELECT tmdb_id, library_path FROM movies WHERE library_path IS NOT NULL ORDER BY tmdb_id")))' "$dir/radarr.sqlite") || fail "movie library_path query"
+[ "$paths" = "10=$dir/movies/Stub Credit (2021)/Stub Credit.mkv" ] || fail "unexpected movie library_path rows: $paths"
+# An overdue search runs once at start. The download stub offers Movie 10, so searching it would change the
+# stub's adds; Movie 11, searched after it, shows the pass ran.
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/radarr.sqlite" search || fail "the radarr start did not record the search schedule"
+adds=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the radarr search"
+searched=${movies/'"in_library":false,"download":null'/'"in_library":false,"download":{"state":"not_found","searched_at":0}'}
+start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
+seen=
+for _ in $(seq 100); do
+  s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "radarr search: movie list request"
+  expect_status 200 "$s" "radarr search: movie list"
+  seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "radarr search: sed failed"
+  [ "$seen" != "$searched" ] || break
+  sleep 0.1
+done
+[ "$seen" = "$searched" ] || fail "radarr search: Movies did not settle: $seen"
+[ "$(curl -s --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "the radarr search sent a migrated Movie"
+stop
+# Responses, the app's stderr and stdout, the stubs' logs and the database files all live under $dir.
+status=0
+grep -rqaF -e "$radarr_key" -e "$wrong_radarr_key" "$dir" || status=$?
+[ "$status" = 1 ] || fail "a file under the e2e directory holds a radarr key (grep exit $status)"
 config=
 
 echo "e2e: ok"
