@@ -40,14 +40,14 @@ case $hash in
   *) fail "hash-password printed no argon2 hash" ;;
 esac
 
-mkdir "$dir/config" "$dir/data" "$dir/data/library" "$dir/data/movies"
+mkdir "$dir/config" "$dir/data" "$dir/data/library" "$dir/data/movies" "$dir/data/music"
 cat >"$dir/config/entertainarr.toml" <<EOF
 listen = "0.0.0.0:8080"
 database = "/data/entertainarr.sqlite"
 tmdb = { access_token = "smoke-dummy-token" }
 prowlarr = { url = "http://127.0.0.1:9", api_key = "smoke-dummy-key" }
 torrent = { url = "http://127.0.0.1:9" }
-library = { tv = "/data/library", movies = "/data/movies" }
+library = { tv = "/data/library", movies = "/data/movies", music = "/data/music" }
 
 [admin]
 username = "admin"

@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, AlbumDownloads, Artists, Auth, Downloads, EpisodeImports, Error, IMPORT_INTERVAL_SECS,
-    Job, MovieDownloads, MovieImports, MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS,
-    Schedule, ScheduleStore, Subscriptions, Watching, hash_password, import_completed,
-    search_wanted,
+    Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports, Error,
+    IMPORT_INTERVAL_SECS, Job, MovieDownloads, MovieImports, MovieWatching, Movies, Pause,
+    REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching, hash_password,
+    import_completed, search_wanted,
 };
 use entertainarr_http::router;
-use entertainarr_library::DiskLibrary;
+use entertainarr_library::{DiskLibrary, DiskTags};
 use entertainarr_musicbrainz::MusicBrainz;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
@@ -190,13 +190,14 @@ fn spawn_search(
 fn spawn_imports(
     imports: EpisodeImports<Sqlite, QBittorrent, DiskLibrary>,
     movie_imports: MovieImports<Sqlite, QBittorrent, DiskLibrary>,
+    album_imports: AlbumImports<Sqlite, QBittorrent, DiskLibrary, DiskTags, MusicBrainz>,
 ) {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(Duration::from_secs(IMPORT_INTERVAL_SECS));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            for e in import_completed(&imports, &movie_imports).await {
+            for e in import_completed(&imports, &movie_imports, &album_imports).await {
                 eprintln!("import: {e}");
             }
         }
@@ -217,6 +218,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let qbittorrent = new_torrent(&config)?;
     let import_client = new_torrent(&config)?;
     let movie_import_client = new_torrent(&config)?;
+    let album_import_client = new_torrent(&config)?;
     let store = Sqlite::open(&config.database).await?;
     let movie_downloads = new_movie_downloads(&config, &store)?;
     let album_downloads = Arc::new(AlbumDownloads::new(
@@ -231,6 +233,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let tmdb_movies = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
+    let musicbrainz = MusicBrainz::new(&config.musicbrainz_base_url)?;
     let imports = EpisodeImports::new(
         store.clone(),
         import_client,
@@ -240,6 +243,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
         movie_import_client,
         DiskLibrary::new(config.library_movies),
+    );
+    let album_imports = AlbumImports::new(
+        store.clone(),
+        album_import_client,
+        DiskLibrary::new(config.library_music),
+        DiskTags,
+        musicbrainz.clone(),
     );
     let downloads = Arc::new(Downloads::new(
         store.clone(),
@@ -266,10 +276,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&movie_downloads),
         now,
     ));
-    let artists = Arc::new(Artists::new(
-        MusicBrainz::new(&config.musicbrainz_base_url)?,
-        store.clone(),
-    ));
+    let artists = Arc::new(Artists::new(musicbrainz, store.clone()));
     let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
     spawn_search(
         Arc::clone(&schedule),
@@ -279,7 +286,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         (config.search_interval, Spacing(config.search_spacing)),
     );
     spawn_schedules(schedule, &subscriptions, &movies, &artists);
-    spawn_imports(imports, movie_imports);
+    spawn_imports(imports, movie_imports, album_imports);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(
