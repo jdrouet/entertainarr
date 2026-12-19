@@ -17,10 +17,11 @@ use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, AlbumState, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads,
     EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MovieStatus, MovieStore,
-    MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId, MusicMetadata, Pause,
-    PersonStore, PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore,
-    ShowSummary, Subscribed, Subscriptions, TmdbId, TorrentClient, User, UserId, UserStore,
-    WatchedStore, Watching,
+    MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId, MusicMetadata, NotMigrated,
+    Pause, PersonStore, PersonSummary, Principal, SESSION_TTL_SECS, SeasonNumber, SessionStore,
+    ShowStore, ShowSummary, SonarrMigration, SonarrMigrationReport, SonarrMigrationStore,
+    SonarrRequest, SonarrSource, Subscribed, Subscriptions, TmdbId, TorrentClient, TvdbLookup,
+    User, UserId, UserStore, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -49,6 +50,74 @@ impl From<&User> for UserBody {
         Self {
             id: user.id.get(),
             username: user.username.as_str().to_owned(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SonarrForm {
+    url: String,
+    api_key: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
+}
+
+#[derive(Serialize)]
+struct SonarrMigrationBody {
+    migrated: usize,
+    not_migrated: Vec<NotMigratedBody>,
+    unmatched: Vec<UnmatchedBody>,
+}
+
+#[derive(Serialize)]
+struct NotMigratedBody {
+    title: String,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct UnmatchedBody {
+    title: String,
+    episodes: Vec<EpisodeNumberBody>,
+}
+
+#[derive(Serialize)]
+struct EpisodeNumberBody {
+    season: u16,
+    number: u16,
+}
+
+impl From<SonarrMigrationReport> for SonarrMigrationBody {
+    fn from(report: SonarrMigrationReport) -> Self {
+        Self {
+            migrated: report.migrated,
+            not_migrated: report
+                .not_migrated
+                .into_iter()
+                .map(|(title, reason)| NotMigratedBody {
+                    title,
+                    reason: match reason {
+                        NotMigrated::NoTmdbShow => "no_tmdb_show",
+                        NotMigrated::OutsideLibrary => "outside_library",
+                    },
+                })
+                .collect(),
+            unmatched: report
+                .unmatched
+                .into_iter()
+                .map(|(title, numbers)| UnmatchedBody {
+                    title,
+                    episodes: numbers
+                        .into_iter()
+                        .map(|(season, number)| EpisodeNumberBody {
+                            season: season.get(),
+                            number: number.get(),
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -284,18 +353,20 @@ fn internal_error() -> Response {
 fn user_error(e: &Error) -> Response {
     match e {
         Error::Forbidden | Error::NotAUser => error(StatusCode::FORBIDDEN, &e.to_string()),
-        Error::EmptyUsername | Error::EmptyPassword => {
-            error(StatusCode::BAD_REQUEST, &e.to_string())
-        }
         Error::UsernameTaken | Error::NotMarkable => error(StatusCode::CONFLICT, &e.to_string()),
-        Error::EmptyQuery => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Error::EmptyUsername
+        | Error::EmptyPassword
+        | Error::EmptyQuery
+        | Error::InvalidSonarr
+        | Error::SonarrRefused
+        | Error::PathMapping => error(StatusCode::BAD_REQUEST, &e.to_string()),
         Error::UnknownUser
         | Error::UnknownShow
         | Error::UnknownMovie
         | Error::UnknownPerson
         | Error::UnknownArtist
         | Error::UnknownEpisode => error(StatusCode::NOT_FOUND, &e.to_string()),
-        Error::Metadata => error(StatusCode::BAD_GATEWAY, &e.to_string()),
+        Error::Metadata | Error::Sonarr => error(StatusCode::BAD_GATEWAY, &e.to_string()),
         _ => internal_error(),
     }
 }
@@ -307,8 +378,8 @@ fn user_error(e: &Error) -> Response {
 )]
 pub fn router<
     S: SessionStore + UserStore,
-    M: Metadata,
-    T: ShowStore,
+    M: Metadata + TvdbLookup,
+    T: ShowStore + SonarrMigrationStore,
     V: MovieStore + PersonStore,
     W: WatchedStore,
     I: Indexer,
@@ -316,6 +387,7 @@ pub fn router<
     P: Pause + Clone,
     A: MusicMetadata,
     R: ArtistStore,
+    K: SonarrSource,
 >(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
@@ -324,6 +396,7 @@ pub fn router<
     movie_watching: Arc<MovieWatching<V, W, I, C>>,
     downloads: Arc<Downloads<T, I, C>>,
     watching: Arc<Watching<T, W, I, C>>,
+    sonarr_migration: Arc<SonarrMigration<M, T, K>>,
     web_dir: &Path,
 ) -> Router {
     let api = Router::new()
@@ -385,13 +458,15 @@ pub fn router<
             "/artist-subscriptions/{mbid}/albums",
             get(list_artist_albums::<A, R>),
         )
+        .route("/sonarr-migration", post(migrate_from_sonarr::<M, T, K>))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
         .layer(Extension(artists))
         .layer(Extension(movie_watching))
         .layer(Extension(downloads))
-        .layer(Extension(watching));
+        .layer(Extension(watching))
+        .layer(Extension(sonarr_migration));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
@@ -479,7 +554,7 @@ async fn require_session<S: SessionStore + UserStore>(
             (StatusCode::SEE_OTHER, [(LOCATION, "/sign-in")]).into_response()
         };
     };
-    if users_api && let Err(e) = principal.authorize_user_management() {
+    if users_api && let Err(e) = principal.authorize_admin() {
         return user_error(&e);
     }
     // Forms cannot send JSON and cross-origin JSON needs a CORS preflight, which is never granted.
@@ -492,7 +567,7 @@ async fn require_session<S: SessionStore + UserStore>(
             "content type must be application/json",
         );
     }
-    let forbidden_page = users_page && principal.authorize_user_management().is_err();
+    let forbidden_page = users_page && principal.authorize_admin().is_err();
     req.extensions_mut().insert(principal);
     let mut res = next.run(req).await;
     if forbidden_page {
@@ -715,6 +790,24 @@ async fn unsubscribe_person<
 type SharedArtists<A, R> = Arc<Artists<A, R>>;
 
 /// Lists the Artists a search finds, in the source's order.
+// The form is never logged or stored: its URL and API key serve this one run.
+async fn migrate_from_sonarr<M: Metadata + TvdbLookup, T: SonarrMigrationStore, K: SonarrSource>(
+    Extension(migration): Extension<Arc<SonarrMigration<M, T, K>>>,
+    Extension(principal): Extension<Principal>,
+    Json(form): Json<SonarrForm>,
+) -> Response {
+    let request = SonarrRequest {
+        url: &form.url,
+        api_key: &form.api_key,
+        from: &form.from,
+        to: &form.to,
+    };
+    match migration.run(&principal, &request).await {
+        Ok(report) => Json(SonarrMigrationBody::from(report)).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
 async fn search_artists<A: MusicMetadata, R: ArtistStore>(
     Extension(artists): Extension<SharedArtists<A, R>>,
     Query(search): Query<Search>,
@@ -992,6 +1085,7 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::io::{Read, Write};
     use std::net::TcpStream;
+    use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
@@ -1000,7 +1094,8 @@ mod tests {
         AddError, Admin, Album, AlbumQuery, Artist, CountryCode, DownloadLink, DownloadedFile,
         Episode, EpisodeQuery, InfoHash, LastSearch, Movie, MovieDownloads, MovieQuery, MovieStore,
         MovieSummary, PasswordHash, Person, PersonSummary, Release, ReleaseRules, SearchOutcome,
-        SeasonNumber, Session, Show, Torrent, User, UserId, Username, hash_password,
+        SeasonNumber, Session, Show, SonarrFile, SonarrShow, Torrent, TvdbId, User, UserId,
+        Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -1498,6 +1593,79 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl TvdbLookup for FakeMetadata {
+        async fn show_by_tvdb(&self, id: TvdbId) -> Result<Option<TmdbId>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Metadata);
+            }
+            // Only TVDB 73244 is known: The Office, TMDB 1.
+            Ok((id.get() == 73244).then(|| TmdbId::new(1).expect("id")))
+        }
+    }
+
+    impl SonarrMigrationStore for FakeShows {
+        async fn migrate_show(
+            &self,
+            show: &Show,
+            files: &[(SeasonNumber, EpisodeNumber, String)],
+        ) -> Result<(), Error> {
+            self.insert_show(show).await?;
+            for (season, number, _) in files {
+                self.mark_in_library(show.summary.id.get(), season.get(), number.get());
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSonarr {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl SonarrSource for FakeSonarr {
+        async fn shows(&self, _url: &str, api_key: &str) -> Result<Vec<SonarrShow>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match api_key {
+                "refused-key" => return Err(Error::SonarrRefused),
+                "broken-key" => return Err(Error::Sonarr),
+                _ => {}
+            }
+            let file = |season, number, path: &str| SonarrFile {
+                season: SeasonNumber::new(season),
+                number: EpisodeNumber::new(number),
+                path: Some(path.to_owned()),
+            };
+            Ok(vec![
+                SonarrShow {
+                    title: "The Office".to_owned(),
+                    tvdb_id: TvdbId::new(73244),
+                    files: vec![
+                        file(1, 1, "/data/tv/office/s01e01.mkv"),
+                        file(1, 9, "/data/tv/office/s01e09.mkv"),
+                    ],
+                },
+                SonarrShow {
+                    title: "Unknown Show".to_owned(),
+                    tvdb_id: TvdbId::new(5),
+                    files: vec![],
+                },
+                SonarrShow {
+                    title: "Elsewhere".to_owned(),
+                    tvdb_id: TvdbId::new(73244),
+                    files: vec![file(1, 2, "/downloads/elsewhere.mkv")],
+                },
+            ])
+        }
+    }
+
     struct FakeMusic {
         found: Vec<ArtistSummary>,
         artists: Vec<(MusicBrainzId, Artist)>,
@@ -1867,12 +2035,32 @@ mod tests {
         movies: FakeMovies,
         movie_searches: Arc<AtomicUsize>,
         metadata_down: Arc<AtomicBool>,
-        web_dir: std::path::PathBuf,
+        sonarr_calls: Arc<AtomicUsize>,
+        web_dir: PathBuf,
         _dir: tempfile::TempDir,
     }
 
     static COUNTER: AtomicU8 = AtomicU8::new(0);
 
+    fn sonarr_migration(
+        shows: &FakeShows,
+        metadata_down: &Arc<AtomicBool>,
+        calls: &Arc<AtomicUsize>,
+    ) -> SonarrMigration<FakeMetadata, FakeShows, FakeSonarr> {
+        let metadata = FakeMetadata {
+            shows: catalogue(),
+            movies: Vec::new(),
+            people: Vec::new(),
+            persons: Vec::new(),
+            down: Arc::clone(metadata_down),
+        };
+        let sonarr = FakeSonarr {
+            calls: Arc::clone(calls),
+        };
+        SonarrMigration::new(metadata, shows.clone(), sonarr, PathBuf::from("/tv"))
+    }
+
+    #[expect(clippy::too_many_lines, reason = "the fixture wires every fake once")]
     async fn fixture() -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_dir = dir.path().join("web");
@@ -1948,6 +2136,8 @@ mod tests {
             Arc::clone(&downloads),
             || 1_000_000,
         );
+        let sonarr_calls = Arc::default();
+        let sonarr_migration = sonarr_migration(&shows, &metadata_down, &sonarr_calls);
         Fixture {
             app: router(
                 Arc::new(auth),
@@ -1962,6 +2152,7 @@ mod tests {
                 )),
                 downloads,
                 Arc::new(watching),
+                Arc::new(sonarr_migration),
                 &web_dir,
             ),
             rows,
@@ -1969,6 +2160,7 @@ mod tests {
             movies: fake_movies,
             movie_searches,
             metadata_down,
+            sonarr_calls,
             web_dir,
             _dir: dir,
         }
@@ -2166,6 +2358,7 @@ mod tests {
             "/api/people",
             "/api/person-subscriptions",
             "/api/person-subscriptions/21",
+            "/api/sonarr-migration",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -2553,7 +2746,7 @@ mod tests {
             let r = send(&fx.app, method, path, &headers, body).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path} {body}");
             assert_eq!(
-                r.body, r#"{"error":"only the Admin may manage Users"}"#,
+                r.body, r#"{"error":"only the Admin may do this"}"#,
                 "{method} {path} {body}"
             );
         }
@@ -2572,6 +2765,142 @@ mod tests {
         let r = send(&fx.app, "GET", "/users", &[("cookie", &admin)], "").await;
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(r.body, app);
+    }
+
+    const SONARR_RUN: &str =
+        r#"{"url":"http://sonarr:8989","api_key":"sonarr-key","from":"/data/tv","to":"/tv"}"#;
+
+    #[tokio::test]
+    async fn admin_migration_reports_each_list() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sonarr-migration",
+            &headers,
+            SONARR_RUN,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.body,
+            r#"{"migrated":1,"not_migrated":[{"title":"Elsewhere","reason":"outside_library"},{"title":"Unknown Show","reason":"no_tmdb_show"}],"unmatched":[{"title":"The Office","episodes":[{"season":1,"number":9}]}]}"#
+        );
+        let cookie_header = [("cookie", cookie.as_str())];
+        let r = send(&fx.app, "GET", "/api/subscriptions", &cookie_header, "").await;
+        assert_eq!(r.body, format!("[{OFFICE}]"));
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/subscriptions/1/episodes",
+            &cookie_header,
+            "",
+        )
+        .await;
+        assert!(
+            r.body.starts_with(
+                r#"[{"season":1,"number":1,"title":"Pilot","air_date":"1970-01-01","status":"library","#
+            ),
+            "{}",
+            r.body
+        );
+        assert!(
+            r.body
+                .contains(r#""title":"Diversity Day","air_date":"1970-01-05","status":"wanted""#),
+            "{}",
+            r.body
+        );
+    }
+
+    #[tokio::test]
+    async fn user_cannot_run_the_migration() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let body = r#"{"url":"http://sonarr:8989","api_key":"sonarr-key"}"#;
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sonarr-migration",
+            &json_headers(&cookie),
+            body,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.body, r#"{"error":"only the Admin may do this"}"#);
+        assert_eq!(fx.sonarr_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn migration_errors_map_to_statuses() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let rows = [
+            (
+                r#"{"url":"http://sonarr:8989","api_key":"sonarr-key","from":"/data/tv"}"#,
+                StatusCode::BAD_REQUEST,
+                "a path mapping needs two absolute paths without ..",
+            ),
+            (
+                r#"{"url":"http://sonarr:8989","api_key":"refused-key"}"#,
+                StatusCode::BAD_REQUEST,
+                "sonarr refused the API key",
+            ),
+            (
+                r#"{"url":" ","api_key":"sonarr-key"}"#,
+                StatusCode::BAD_REQUEST,
+                "sonarr needs an http(s) URL with a host and an API key",
+            ),
+            (
+                r#"{"url":"http://sonarr:8989","api_key":"broken-key"}"#,
+                StatusCode::BAD_GATEWAY,
+                "sonarr failed",
+            ),
+        ];
+        for (body, status, message) in rows {
+            let r = send(&fx.app, "POST", "/api/sonarr-migration", &headers, body).await;
+            assert_eq!(r.status, status, "{body}");
+            assert_eq!(r.body, format!(r#"{{"error":"{message}"}}"#), "{body}");
+        }
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sonarr-migration",
+            &headers,
+            SONARR_RUN,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(r.body, r#"{"error":"metadata source failed"}"#);
+    }
+
+    #[tokio::test]
+    async fn migration_needs_json() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = [("cookie", cookie.as_str())];
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/sonarr-migration",
+            &headers,
+            "url=http://sonarr:8989&api_key=sonarr-key",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/sonarr-migration?url=http://sonarr:8989&api_key=sonarr-key",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(fx.sonarr_calls.load(Ordering::Relaxed), 0);
     }
 
     const OFFICE: &str = r#"{"tmdb_id":1,"title":"The Office","first_air_year":2005,"poster_url":"https://img/office.jpg"}"#;

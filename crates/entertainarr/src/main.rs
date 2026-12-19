@@ -13,14 +13,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use entertainarr_core::{
     Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports, Error,
     IMPORT_INTERVAL_SECS, Job, MovieDownloads, MovieImports, MovieWatching, Movies, Pause,
-    REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, Subscriptions, Watching, hash_password,
-    import_completed, search_wanted,
+    REFRESH_INTERVAL_SECS, Schedule, ScheduleStore, SonarrMigration, Subscriptions, Watching,
+    hash_password, import_completed, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::{DiskLibrary, DiskTags};
 use entertainarr_musicbrainz::MusicBrainz;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
+use entertainarr_sonarr::Sonarr;
 use entertainarr_sqlite::Sqlite;
 use entertainarr_tmdb::Tmdb;
 use tokio::time::MissedTickBehavior;
@@ -208,6 +209,10 @@ fn spawn_imports(
     clippy::print_stderr,
     reason = "the listen address is the binary's only log line outside the passes"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the composition root wires every adapter once"
+)]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
         return print_password_hash();
@@ -234,6 +239,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let tmdb_movies = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let musicbrainz = MusicBrainz::new(&config.musicbrainz_base_url)?;
+    let sonarr_migration = Arc::new(SonarrMigration::new(
+        Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?,
+        store.clone(),
+        Sonarr::new()?,
+        config.library_tv.clone(),
+    ));
     let imports = EpisodeImports::new(
         store.clone(),
         import_client,
@@ -299,6 +310,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             movie_watching,
             downloads,
             watching,
+            sonarr_migration,
             &config.web_dir,
         ),
     )
