@@ -110,7 +110,13 @@ function overflow(page: Page) {
 test('every User sees Artists on home right after Movies', async ({ page }, testInfo) => {
   const links = page.getByRole('link')
   await signInAsAdmin(page)
-  await expect(links).toHaveText(['Shows', 'Movies', 'Artists', 'Manage Users'])
+  await expect(links).toHaveText([
+    'Shows',
+    'Movies',
+    'Artists',
+    'Manage Users',
+    'Migrate from sonarr',
+  ])
   await page.context().clearCookies()
   await signInAsNewUser(page, testInfo)
   await expect(links).toHaveText(['Shows', 'Movies', 'Artists'])
