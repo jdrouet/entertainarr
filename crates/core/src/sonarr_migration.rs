@@ -73,6 +73,8 @@ pub enum NotMigrated {
     NoTmdbShow,
     /// It has no TMDB id, or TMDB has no Movie with it.
     NoTmdbMovie,
+    /// It has no `MusicBrainz` id, or `MusicBrainz` has no Artist with it.
+    NoMusicBrainzArtist,
     /// A file of it (a non-special one, for a Show) has no path, or a path outside its Library
     /// after the path mapping.
     OutsideLibrary,

@@ -135,6 +135,7 @@ fn not_migrated_bodies(list: Vec<(String, NotMigrated)>) -> Vec<NotMigratedBody>
             reason: match reason {
                 NotMigrated::NoTmdbShow => "no_tmdb_show",
                 NotMigrated::NoTmdbMovie => "no_tmdb_movie",
+                NotMigrated::NoMusicBrainzArtist => "no_musicbrainz_artist",
                 NotMigrated::OutsideLibrary => "outside_library",
             },
         })
@@ -3147,6 +3148,16 @@ mod tests {
         )
         .await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn artist_without_a_musicbrainz_artist_is_reported_by_its_reason() {
+        let bodies = not_migrated_bodies(vec![(
+            "Mystery".to_owned(),
+            NotMigrated::NoMusicBrainzArtist,
+        )]);
+        let reasons: Vec<_> = bodies.iter().map(|b| b.reason).collect();
+        assert_eq!(reasons, ["no_musicbrainz_artist"]);
     }
 
     // The inherent const shadows the trait's only when the form is Debug.
