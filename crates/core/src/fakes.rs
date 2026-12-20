@@ -986,9 +986,17 @@ impl MusicMetadata for FakeMusicMetadata {
     }
 }
 
-type MigratedArtists = Arc<Mutex<Vec<(MusicBrainzId, Vec<MusicBrainzId>)>>>;
+type MigratedArtists = Arc<
+    Mutex<
+        Vec<(
+            MusicBrainzId,
+            Vec<MusicBrainzId>,
+            Vec<(MusicBrainzId, String)>,
+        )>,
+    >,
+>;
 
-/// Records each Artist's id and Album ids; `fail_id` fails that Artist with nothing recorded.
+/// Records each Artist's id, Album ids and Album folders; `fail_id` fails that Artist with nothing recorded.
 #[derive(Clone, Default)]
 pub(crate) struct FakeArtistMigrationStore {
     pub(crate) migrated: MigratedArtists,
@@ -999,16 +1007,17 @@ impl LidarrMigrationStore for FakeArtistMigrationStore {
     async fn migrate_artist(
         &self,
         artist: &Artist,
-        _folders: &[(MusicBrainzId, String)],
+        folders: &[(MusicBrainzId, String)],
     ) -> Result<(), Error> {
         if self.fail_id.as_ref() == Some(&artist.summary.id) {
             return Err(Error::Store);
         }
         let albums = artist.albums.iter().map(|a| a.id.clone()).collect();
-        self.migrated
-            .lock()
-            .expect("lock")
-            .push((artist.summary.id.clone(), albums));
+        self.migrated.lock().expect("lock").push((
+            artist.summary.id.clone(),
+            albums,
+            folders.to_vec(),
+        ));
         Ok(())
     }
 }
