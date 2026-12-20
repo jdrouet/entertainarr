@@ -16,7 +16,8 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AirDate, AlbumState, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads,
-    EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, Metadata, MigrationRequest,
+    EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, LidarrMigration,
+    LidarrMigrationReport, LidarrMigrationStore, LidarrSource, Metadata, MigrationRequest,
     MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId,
     MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary, Principal, RadarrMigration,
     RadarrMigrationReport, RadarrMigrationStore, RadarrSource, SESSION_TTL_SECS, SeasonNumber,
@@ -79,6 +80,19 @@ struct RadarrMigrationBody {
 }
 
 #[derive(Serialize)]
+struct LidarrMigrationBody {
+    migrated: usize,
+    not_migrated: Vec<NotMigratedBody>,
+    unmatched: Vec<UnmatchedAlbumsBody>,
+}
+
+#[derive(Serialize)]
+struct UnmatchedAlbumsBody {
+    title: String,
+    albums: Vec<String>,
+}
+
+#[derive(Serialize)]
 struct NotMigratedBody {
     title: String,
     reason: &'static str,
@@ -124,6 +138,20 @@ impl From<RadarrMigrationReport> for RadarrMigrationBody {
         Self {
             migrated: report.migrated,
             not_migrated: not_migrated_bodies(report.not_migrated),
+        }
+    }
+}
+
+impl From<LidarrMigrationReport> for LidarrMigrationBody {
+    fn from(report: LidarrMigrationReport) -> Self {
+        Self {
+            migrated: report.migrated,
+            not_migrated: not_migrated_bodies(report.not_migrated),
+            unmatched: report
+                .unmatched
+                .into_iter()
+                .map(|(title, albums)| UnmatchedAlbumsBody { title, albums })
+                .collect(),
         }
     }
 }
@@ -381,6 +409,8 @@ fn user_error(e: &Error) -> Response {
         | Error::SonarrRefused
         | Error::InvalidRadarr
         | Error::RadarrRefused
+        | Error::InvalidLidarr
+        | Error::LidarrRefused
         | Error::PathMapping => error(StatusCode::BAD_REQUEST, &e.to_string()),
         Error::UnknownUser
         | Error::UnknownShow
@@ -388,7 +418,7 @@ fn user_error(e: &Error) -> Response {
         | Error::UnknownPerson
         | Error::UnknownArtist
         | Error::UnknownEpisode => error(StatusCode::NOT_FOUND, &e.to_string()),
-        Error::Metadata | Error::Sonarr | Error::Radarr => {
+        Error::Metadata | Error::Sonarr | Error::Radarr | Error::Lidarr => {
             error(StatusCode::BAD_GATEWAY, &e.to_string())
         }
         _ => internal_error(),
@@ -410,9 +440,10 @@ pub fn router<
     C: TorrentClient,
     P: Pause + Clone,
     A: MusicMetadata,
-    R: ArtistStore,
+    R: ArtistStore + LidarrMigrationStore,
     K: SonarrSource,
     D: RadarrSource,
+    L: LidarrSource,
 >(
     auth: Arc<Auth<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
@@ -423,6 +454,7 @@ pub fn router<
     watching: Arc<Watching<T, W, I, C>>,
     sonarr_migration: Arc<SonarrMigration<M, T, K>>,
     radarr_migration: Arc<RadarrMigration<M, V, D>>,
+    lidarr_migration: Arc<LidarrMigration<A, R, L>>,
     web_dir: &Path,
 ) -> Router {
     let api = Router::new()
@@ -486,6 +518,7 @@ pub fn router<
         )
         .route("/sonarr-migration", post(migrate_from_sonarr::<M, T, K>))
         .route("/radarr-migration", post(migrate_from_radarr::<M, V, D>))
+        .route("/lidarr-migration", post(migrate_from_lidarr::<A, R, L>))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
@@ -494,7 +527,8 @@ pub fn router<
         .layer(Extension(downloads))
         .layer(Extension(watching))
         .layer(Extension(sonarr_migration))
-        .layer(Extension(radarr_migration));
+        .layer(Extension(radarr_migration))
+        .layer(Extension(lidarr_migration));
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
@@ -565,8 +599,10 @@ async fn require_session<S: SessionStore + UserStore>(
         return next.run(req).await;
     }
     let is_api = path == "/api" || path.starts_with("/api/");
-    let admin_api =
-        path == "/api/users" || path.starts_with("/api/users/") || path == "/api/radarr-migration";
+    let admin_api = path == "/api/users"
+        || path.starts_with("/api/users/")
+        || path == "/api/radarr-migration"
+        || path == "/api/lidarr-migration";
     let users_page = path == "/users";
     let token = session_token(req.headers()).map(str::to_owned);
     let principal = match token {
@@ -848,6 +884,28 @@ async fn migrate_from_radarr<M: Metadata, V: RadarrMigrationStore, D: RadarrSour
     };
     match migration.run(&principal, &request).await {
         Ok(report) => Json(RadarrMigrationBody::from(report)).into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+/// Runs a lidarr Migration; the form's URL and API key serve this one run and are never logged or stored.
+async fn migrate_from_lidarr<
+    A: MusicMetadata,
+    R: ArtistStore + LidarrMigrationStore,
+    L: LidarrSource,
+>(
+    Extension(migration): Extension<Arc<LidarrMigration<A, R, L>>>,
+    Extension(principal): Extension<Principal>,
+    Json(form): Json<MigrationForm>,
+) -> Response {
+    let request = MigrationRequest {
+        url: &form.url,
+        api_key: &form.api_key,
+        from: &form.from,
+        to: &form.to,
+    };
+    match migration.run(&principal, &request).await {
+        Ok(report) => Json(LidarrMigrationBody::from(report)).into_response(),
         Err(e) => user_error(&e),
     }
 }
@@ -1139,10 +1197,10 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use entertainarr_core::{
         AddError, Admin, Album, AlbumQuery, Artist, CountryCode, DownloadLink, DownloadedFile,
-        Episode, EpisodeQuery, InfoHash, LastSearch, Movie, MovieDownloads, MovieQuery, MovieStore,
-        MovieSummary, PasswordHash, Person, PersonSummary, RadarrMovie, Release, ReleaseRules,
-        SearchOutcome, SeasonNumber, Session, Show, SonarrFile, SonarrShow, Torrent, TvdbId, User,
-        UserId, Username, hash_password,
+        Episode, EpisodeQuery, InfoHash, LastSearch, LidarrAlbum, LidarrArtist, Movie,
+        MovieDownloads, MovieQuery, MovieStore, MovieSummary, PasswordHash, Person, PersonSummary,
+        RadarrMovie, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, SonarrFile,
+        SonarrShow, Torrent, TvdbId, User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -1839,6 +1897,73 @@ mod tests {
         }
     }
 
+    impl LidarrMigrationStore for FakeArtistStore {
+        async fn migrate_artist(
+            &self,
+            artist: &Artist,
+            folders: &[(MusicBrainzId, String)],
+        ) -> Result<(), Error> {
+            self.insert_artist(artist).await?;
+            let mut states = self.states.lock().expect("lock");
+            for (id, _) in folders {
+                if !states.iter().any(|(m, _)| m == id) {
+                    states.push((id.clone(), AlbumState::InLibrary { needs_check: false }));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeLidarr {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl LidarrSource for FakeLidarr {
+        async fn artists(&self, _url: &str, api_key: &str) -> Result<Vec<LidarrArtist>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match api_key {
+                "refused-key" => return Err(Error::LidarrRefused),
+                "broken-key" => return Err(Error::Lidarr),
+                _ => {}
+            }
+            let album = |title: &str, id, path: &str| LidarrAlbum {
+                title: title.to_owned(),
+                id: Some(mbid(id)),
+                files: vec![Some(path.to_owned())],
+            };
+            let artist = |name: &str, id, albums| LidarrArtist {
+                name: name.to_owned(),
+                id,
+                albums,
+            };
+            Ok(vec![
+                artist(
+                    "Alpha Solo",
+                    Some(mbid(31)),
+                    vec![
+                        album(
+                            "Fourth Album",
+                            44,
+                            "/data/music/Alpha Solo/Fourth Album/01.flac",
+                        ),
+                        album("Live EP", 49, "/data/music/Alpha Solo/Live EP/01.flac"),
+                    ],
+                ),
+                artist("No Id Artist", None, vec![]),
+                artist(
+                    "Unknown Artist",
+                    Some(mbid(39)),
+                    vec![album("X", 48, "/data/music/Unknown Artist/X/01.flac")],
+                ),
+            ])
+        }
+    }
+
     #[derive(Default)]
     struct FakeIndexer {
         movie_searches: Arc<AtomicUsize>,
@@ -2087,11 +2212,7 @@ mod tests {
         }
     }
 
-    fn artists(down: &Arc<AtomicBool>) -> Arc<Artists<FakeMusic, FakeArtistStore>> {
-        let music = FakeMusic {
-            down: Arc::clone(down),
-            ..artist_catalogue()
-        };
+    fn artist_store() -> FakeArtistStore {
         // Album 44 has no entry, so it is Wanted with no import error.
         let states = vec![
             (mbid(42), AlbumState::InLibrary { needs_check: true }),
@@ -2103,11 +2224,21 @@ mod tests {
             ),
             (mbid(43), AlbumState::InLibrary { needs_check: false }),
         ];
-        let store = FakeArtistStore {
+        FakeArtistStore {
             states: Arc::new(Mutex::new(states)),
             ..FakeArtistStore::default()
+        }
+    }
+
+    fn artists(
+        down: &Arc<AtomicBool>,
+        store: &FakeArtistStore,
+    ) -> Arc<Artists<FakeMusic, FakeArtistStore>> {
+        let music = FakeMusic {
+            down: Arc::clone(down),
+            ..artist_catalogue()
         };
-        Arc::new(Artists::new(music, store))
+        Arc::new(Artists::new(music, store.clone()))
     }
 
     struct Reply {
@@ -2125,6 +2256,7 @@ mod tests {
         metadata_down: Arc<AtomicBool>,
         sonarr_calls: Arc<AtomicUsize>,
         radarr_calls: Arc<AtomicUsize>,
+        lidarr_calls: Arc<AtomicUsize>,
         web_dir: PathBuf,
         _dir: tempfile::TempDir,
     }
@@ -2165,6 +2297,21 @@ mod tests {
             calls: Arc::clone(calls),
         };
         RadarrMigration::new(metadata, movies.clone(), radarr, PathBuf::from("/movies"))
+    }
+
+    fn lidarr_migration(
+        store: &FakeArtistStore,
+        metadata_down: &Arc<AtomicBool>,
+        calls: &Arc<AtomicUsize>,
+    ) -> LidarrMigration<FakeMusic, FakeArtistStore, FakeLidarr> {
+        let music = FakeMusic {
+            down: Arc::clone(metadata_down),
+            ..artist_catalogue()
+        };
+        let lidarr = FakeLidarr {
+            calls: Arc::clone(calls),
+        };
+        LidarrMigration::new(music, store.clone(), lidarr, PathBuf::from("/music"))
     }
 
     #[expect(clippy::too_many_lines, reason = "the fixture wires every fake once")]
@@ -2247,12 +2394,15 @@ mod tests {
         let sonarr_migration = sonarr_migration(&shows, &metadata_down, &sonarr_calls);
         let radarr_calls = Arc::default();
         let radarr_migration = radarr_migration(&fake_movies, &metadata_down, &radarr_calls);
+        let lidarr_calls = Arc::default();
+        let artist_store = artist_store();
+        let lidarr_migration = lidarr_migration(&artist_store, &metadata_down, &lidarr_calls);
         Fixture {
             app: router(
                 Arc::new(auth),
                 Arc::new(subscriptions),
                 Arc::new(movies),
-                artists(&metadata_down),
+                artists(&metadata_down, &artist_store),
                 Arc::new(MovieWatching::new(
                     fake_movies.clone(),
                     FakeWatched::default(),
@@ -2263,6 +2413,7 @@ mod tests {
                 Arc::new(watching),
                 Arc::new(sonarr_migration),
                 Arc::new(radarr_migration),
+                Arc::new(lidarr_migration),
                 &web_dir,
             ),
             rows,
@@ -2272,6 +2423,7 @@ mod tests {
             metadata_down,
             sonarr_calls,
             radarr_calls,
+            lidarr_calls,
             web_dir,
             _dir: dir,
         }
@@ -2471,6 +2623,7 @@ mod tests {
             "/api/person-subscriptions/21",
             "/api/sonarr-migration",
             "/api/radarr-migration",
+            "/api/lidarr-migration",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -2870,6 +3023,25 @@ mod tests {
                 r#"{"url":1}"#,
             ),
             ("POST", "/api/radarr-migration", vec![], "x=1"),
+            (
+                "POST",
+                "/api/lidarr-migration",
+                vec![("content-type", JSON)],
+                LIDARR_RUN,
+            ),
+            (
+                "POST",
+                "/api/lidarr-migration",
+                vec![("content-type", JSON)],
+                "not json",
+            ),
+            (
+                "POST",
+                "/api/lidarr-migration",
+                vec![("content-type", JSON)],
+                r#"{"url":1}"#,
+            ),
+            ("POST", "/api/lidarr-migration", vec![], "x=1"),
         ];
         for (method, path, extra, body) in cases {
             let mut headers = vec![("cookie", cookie)];
@@ -2881,6 +3053,8 @@ mod tests {
                 "{method} {path} {body}"
             );
             let calls = fx.radarr_calls.load(Ordering::Relaxed);
+            assert_eq!(calls, 0, "{method} {path} {body}");
+            let calls = fx.lidarr_calls.load(Ordering::Relaxed);
             assert_eq!(calls, 0, "{method} {path} {body}");
         }
     }
@@ -3148,6 +3322,110 @@ mod tests {
         )
         .await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    const LIDARR_RUN: &str =
+        r#"{"url":"http://lidarr:8686","api_key":"lidarr-key","from":"/data/music","to":"/music"}"#;
+
+    #[tokio::test]
+    async fn admin_lidarr_migration_reports_what_it_did_not_migrate() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/lidarr-migration",
+            &headers,
+            LIDARR_RUN,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.body,
+            r#"{"migrated":1,"not_migrated":[{"title":"No Id Artist","reason":"no_musicbrainz_artist"},{"title":"Unknown Artist","reason":"no_musicbrainz_artist"}],"unmatched":[{"title":"Alpha Solo","albums":["Live EP"]}]}"#
+        );
+        let cookie_header = [("cookie", cookie.as_str())];
+        let path = "/api/artist-subscriptions/00000000-0000-4000-8000-000000000031/albums";
+        let r = send(&fx.app, "GET", path, &cookie_header, "").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(
+            r.body
+                .contains(r#""title":"Fourth Album","year":2004,"in_library":true"#),
+            "{}",
+            r.body
+        );
+    }
+
+    #[tokio::test]
+    async fn lidarr_migration_errors_map_to_statuses() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let rows = [
+            (
+                r#"{"url":"http://lidarr:8686","api_key":"lidarr-key","from":"/data/music"}"#,
+                StatusCode::BAD_REQUEST,
+                "a path mapping needs two absolute paths without ..",
+            ),
+            (
+                r#"{"url":"http://lidarr:8686","api_key":"refused-key"}"#,
+                StatusCode::BAD_REQUEST,
+                "lidarr refused the API key",
+            ),
+            (
+                r#"{"url":" ","api_key":"lidarr-key"}"#,
+                StatusCode::BAD_REQUEST,
+                "lidarr needs an http(s) URL with a host and an API key",
+            ),
+            (
+                r#"{"url":"http://lidarr:8686","api_key":"broken-key"}"#,
+                StatusCode::BAD_GATEWAY,
+                "lidarr failed",
+            ),
+        ];
+        for (body, status, message) in rows {
+            let r = send(&fx.app, "POST", "/api/lidarr-migration", &headers, body).await;
+            assert_eq!(r.status, status, "{body}");
+            assert_eq!(r.body, format!(r#"{{"error":"{message}"}}"#), "{body}");
+        }
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/lidarr-migration",
+            &headers,
+            LIDARR_RUN,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(r.body, r#"{"error":"metadata source failed"}"#);
+    }
+
+    #[tokio::test]
+    async fn lidarr_migration_needs_json() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = [("cookie", cookie.as_str())];
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/lidarr-migration",
+            &headers,
+            "url=http://lidarr:8686&api_key=lidarr-key",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/lidarr-migration?url=http://lidarr:8686&api_key=lidarr-key",
+            &headers,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(fx.lidarr_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]

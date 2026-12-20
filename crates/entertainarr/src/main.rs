@@ -12,12 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
     Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports, Error,
-    IMPORT_INTERVAL_SECS, Job, MovieDownloads, MovieImports, MovieWatching, Movies, Pause,
-    REFRESH_INTERVAL_SECS, RadarrMigration, Schedule, ScheduleStore, SonarrMigration,
-    Subscriptions, Watching, hash_password, import_completed, search_wanted,
+    IMPORT_INTERVAL_SECS, Job, LidarrMigration, MovieDownloads, MovieImports, MovieWatching,
+    Movies, Pause, REFRESH_INTERVAL_SECS, RadarrMigration, Schedule, ScheduleStore,
+    SonarrMigration, Subscriptions, Watching, hash_password, import_completed, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::{DiskLibrary, DiskTags};
+use entertainarr_lidarr::Lidarr;
 use entertainarr_musicbrainz::MusicBrainz;
 use entertainarr_prowlarr::Prowlarr;
 use entertainarr_qbittorrent::QBittorrent;
@@ -252,6 +253,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Radarr::new()?,
         config.library_movies.clone(),
     ));
+    let lidarr_migration = Arc::new(LidarrMigration::new(
+        musicbrainz.clone(),
+        store.clone(),
+        Lidarr::new()?,
+        config.library_music.clone(),
+    ));
     let imports = EpisodeImports::new(
         store.clone(),
         import_client,
@@ -319,6 +326,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             watching,
             sonarr_migration,
             radarr_migration,
+            lidarr_migration,
             &config.web_dir,
         ),
     )
