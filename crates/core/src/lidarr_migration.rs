@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Artist, Error, MigrationRequest, MusicBrainzId, MusicMetadata, NotMigrated, PathMapping,
-    Principal, library_file,
+    Artist, ArtistStore, Error, MigrationRequest, MusicBrainzId, MusicMetadata, NotMigrated,
+    PathMapping, Principal, library_file,
 };
 
 /// A lidarr album with track files; a file's path is `None` when lidarr gives none.
@@ -71,7 +71,9 @@ pub struct LidarrMigration<M, S, K> {
     library: PathBuf,
 }
 
-impl<M: MusicMetadata, S: LidarrMigrationStore, K: LidarrSource> LidarrMigration<M, S, K> {
+impl<M: MusicMetadata, S: ArtistStore + LidarrMigrationStore, K: LidarrSource>
+    LidarrMigration<M, S, K>
+{
     /// `library` is `library.music`: every Album folder must be strictly inside it.
     #[must_use]
     pub fn new(metadata: M, store: S, source: K, library: PathBuf) -> Self {
@@ -85,6 +87,8 @@ impl<M: MusicMetadata, S: LidarrMigrationStore, K: LidarrSource> LidarrMigration
 
     /// Subscribes to each lidarr artist whose `MusicBrainz` id finds a `MusicBrainz` Artist, under
     /// the id `MusicBrainz` gives now, one Artist at a time.
+    ///
+    /// An Artist already subscribed is not looked up again; its stored Albums are used.
     ///
     /// # Errors
     /// `Forbidden` for a User, then `PathMapping`, then `InvalidLidarr` for a blank URL or key,
@@ -101,7 +105,9 @@ impl<M: MusicMetadata, S: LidarrMigrationStore, K: LidarrSource> LidarrMigration
             return Err(Error::InvalidLidarr);
         }
         let mut report = LidarrMigrationReport::default();
-        for artist in self.source.artists(request.url, request.api_key).await? {
+        let artists = self.source.artists(request.url, request.api_key).await?;
+        let subscribed = self.store.artists().await?;
+        for artist in artists {
             let Some(id) = artist.id else {
                 report
                     .not_migrated
@@ -119,7 +125,21 @@ impl<M: MusicMetadata, S: LidarrMigrationStore, K: LidarrSource> LidarrMigration
                     .push((artist.name, NotMigrated::OutsideLibrary));
                 continue;
             };
-            let Some(found) = self.metadata.artist(&id).await? else {
+            let found = match subscribed.iter().find(|s| s.id == id) {
+                Some(summary) => Some(Artist {
+                    summary: summary.clone(),
+                    albums: self
+                        .store
+                        .albums(&id)
+                        .await?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(album, _)| album)
+                        .collect(),
+                }),
+                None => self.metadata.artist(&id).await?,
+            };
+            let Some(found) = found else {
                 report
                     .not_migrated
                     .push((artist.name, NotMigrated::NoMusicBrainzArtist));
@@ -390,10 +410,61 @@ mod tests {
     }
 
     #[test]
+    fn a_subscribed_artist_is_not_asked_again() {
+        let lidarr = lidarr_with(vec![
+            (
+                "Abba",
+                Some(1),
+                vec![album("A", Some(11), &[Some("/music/Abba/A/1.flac")])],
+            ),
+            ("Zed", Some(2), vec![]),
+        ]);
+        let music = music(&[(1, 1, "Abba", &[]), (2, 2, "Zed", &[21])]);
+        let album = |n: u32, title: &str| Album {
+            id: mb(n),
+            title: title.to_owned(),
+            year: None,
+        };
+        let store = FakeArtistMigrationStore {
+            subscribed: vec![Artist {
+                summary: ArtistSummary {
+                    id: mb(1),
+                    name: "ABBA".to_owned(),
+                    kind: None,
+                    country: None,
+                    disambiguation: None,
+                },
+                albums: vec![album(11, "A"), album(12, "B")],
+            }],
+            ..FakeArtistMigrationStore::default()
+        };
+
+        let report = migrate(&lidarr, &music, &store).expect("run");
+
+        assert_eq!(
+            report,
+            LidarrMigrationReport {
+                migrated: 2,
+                not_migrated: vec![],
+                unmatched: vec![],
+            }
+        );
+        assert_eq!(asked(&music), [mb(2)], "the subscribed Artist is not asked");
+        assert_eq!(
+            stored(&store),
+            [(mb(1), vec![mb(11), mb(12)]), (mb(2), vec![mb(21)])]
+        );
+        assert_eq!(
+            stored_folders(&store),
+            [vec![folders(11, "/music/Abba/A")], vec![]]
+        );
+    }
+
+    #[test]
     fn a_failure_stops_the_lidarr_migration_and_keeps_earlier_artists() {
         type Setup = fn(&mut FakeLidarr, &mut FakeMusicMetadata, &mut FakeArtistMigrationStore);
         type Row = (&'static str, Error, Vec<u32>, Vec<u32>, Setup);
-        let rows: [Row; 3] = [
+        let rows: [Row; 5] = [
             ("lidarr", Error::Lidarr, vec![], vec![], |l, _, _| {
                 l.fail = true;
             }),
@@ -408,6 +479,22 @@ mod tests {
             ),
             ("store", Error::Store, vec![1], vec![1, 2], |_, _, s| {
                 s.fail_id = Some(mb(2));
+            }),
+            ("store artists", Error::Store, vec![], vec![], |_, _, s| {
+                s.fail_artists = true;
+            }),
+            ("store albums", Error::Store, vec![1], vec![1], |_, _, s| {
+                s.subscribed = vec![Artist {
+                    summary: ArtistSummary {
+                        id: mb(2),
+                        name: "Brazil".to_owned(),
+                        kind: None,
+                        country: None,
+                        disambiguation: None,
+                    },
+                    albums: vec![],
+                }];
+                s.fail_albums = true;
             }),
         ];
         for (label, want, want_stored, want_asked, setup) in rows {
