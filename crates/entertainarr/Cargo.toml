@@ -16,6 +16,7 @@ entertainarr-qbittorrent.workspace = true
 entertainarr-library.workspace = true
 entertainarr-sonarr.workspace = true
 entertainarr-radarr.workspace = true
+entertainarr-lidarr.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["time"] }
 serde.workspace = true

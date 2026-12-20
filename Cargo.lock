@@ -310,6 +310,7 @@ dependencies = [
  "entertainarr-core",
  "entertainarr-http",
  "entertainarr-library",
+ "entertainarr-lidarr",
  "entertainarr-musicbrainz",
  "entertainarr-prowlarr",
  "entertainarr-qbittorrent",
