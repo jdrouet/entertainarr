@@ -531,7 +531,10 @@ mod tests {
     use super::*;
     use crate::block_on;
     use crate::downloads::NoPause;
-    use crate::fakes::{FakeAlbumStore, FakeClient, FakeIndexer, FakeLibrary, FakeTagReader, hash};
+    use crate::fakes::{
+        FakeAlbumStore, FakeClient, FakeIndexer, FakeLibrary, FakeMusicMetadata, FakeTagReader,
+        hash,
+    };
     use crate::imports::IMPORT_ERROR_MAX_CHARS;
     use crate::{AddError, AudioFormat, DownloadLink, DownloadedFile, Release, TrackTags};
 
@@ -561,54 +564,6 @@ mod tests {
         Artist {
             summary: summary(n, name),
             albums,
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct FakeMusicMetadata {
-        found: Vec<ArtistSummary>,
-        artists: Vec<(MusicBrainzId, Artist)>,
-        queries: Arc<Mutex<Vec<String>>>,
-        fail: bool,
-        failing: Vec<MusicBrainzId>,
-        asked: Arc<Mutex<Vec<MusicBrainzId>>>,
-        counted: Arc<Mutex<Vec<MusicBrainzId>>>,
-        counts: Vec<(MusicBrainzId, Vec<u32>)>,
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "fakes keep the async signature of the port"
-    )]
-    impl MusicMetadata for FakeMusicMetadata {
-        async fn search_artists(&self, query: &str) -> Result<Vec<ArtistSummary>, Error> {
-            self.queries.lock().expect("lock").push(query.to_owned());
-            if self.fail {
-                return Err(Error::Metadata);
-            }
-            Ok(self.found.clone())
-        }
-        async fn artist(&self, id: &MusicBrainzId) -> Result<Option<Artist>, Error> {
-            self.asked.lock().expect("lock").push(id.clone());
-            if self.fail || self.failing.contains(id) {
-                return Err(Error::Metadata);
-            }
-            Ok(self
-                .artists
-                .iter()
-                .find(|(asked, _)| asked == id)
-                .map(|(_, artist)| artist.clone()))
-        }
-        async fn track_counts(&self, album: &MusicBrainzId) -> Result<Vec<u32>, Error> {
-            self.counted.lock().expect("lock").push(album.clone());
-            if self.fail || self.failing.contains(album) {
-                return Err(Error::Metadata);
-            }
-            Ok(self
-                .counts
-                .iter()
-                .find(|(asked, _)| asked == album)
-                .map_or_else(Vec::new, |(_, totals)| totals.clone()))
         }
     }
 

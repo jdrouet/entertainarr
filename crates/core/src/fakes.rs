@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
-    AddError, Album, AlbumQuery, AlbumStore, DownloadLink, DownloadedFile, Episode, EpisodeNumber,
-    EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, Metadata, Movie,
-    MovieQuery, MovieSummary, MusicBrainzId, Person, PersonSummary, Principal,
+    AddError, Album, AlbumQuery, AlbumStore, Artist, ArtistSummary, DownloadLink, DownloadedFile,
+    Episode, EpisodeNumber, EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library,
+    LibraryPath, LidarrArtist, LidarrMigrationStore, LidarrSource, Metadata, Movie, MovieQuery,
+    MovieSummary, MusicBrainzId, MusicMetadata, Person, PersonSummary, Principal,
     RadarrMigrationStore, RadarrMovie, RadarrSource, Release, ScheduleStore, SearchOutcome,
     SeasonNumber, Show, ShowStore, ShowSummary, SonarrMigrationStore, SonarrShow, SonarrSource,
     TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, TvdbId, TvdbLookup, User,
@@ -915,6 +916,99 @@ impl RadarrMigrationStore for FakeMovieMigrationStore {
             .lock()
             .expect("lock")
             .push((movie.summary.id, path.map(str::to_owned)));
+        Ok(())
+    }
+}
+
+/// lidarr port fake: canned artists, the url and key of each call, and a failure switch.
+#[derive(Clone, Default)]
+pub(crate) struct FakeLidarr {
+    pub(crate) artists: Vec<LidarrArtist>,
+    pub(crate) requests: Arc<Mutex<Vec<(String, String)>>>,
+    pub(crate) fail: bool,
+}
+
+impl LidarrSource for FakeLidarr {
+    async fn artists(&self, url: &str, api_key: &str) -> Result<Vec<LidarrArtist>, Error> {
+        self.requests
+            .lock()
+            .expect("lock")
+            .push((url.to_owned(), api_key.to_owned()));
+        if self.fail {
+            return Err(Error::Lidarr);
+        }
+        Ok(self.artists.clone())
+    }
+}
+
+/// `MusicBrainz` port fake: canned results, recorded queries and ids, and failure switches.
+#[derive(Clone, Default)]
+pub(crate) struct FakeMusicMetadata {
+    pub(crate) found: Vec<ArtistSummary>,
+    pub(crate) artists: Vec<(MusicBrainzId, Artist)>,
+    pub(crate) queries: Arc<Mutex<Vec<String>>>,
+    pub(crate) fail: bool,
+    pub(crate) failing: Vec<MusicBrainzId>,
+    pub(crate) asked: Arc<Mutex<Vec<MusicBrainzId>>>,
+    pub(crate) counted: Arc<Mutex<Vec<MusicBrainzId>>>,
+    pub(crate) counts: Vec<(MusicBrainzId, Vec<u32>)>,
+}
+
+impl MusicMetadata for FakeMusicMetadata {
+    async fn search_artists(&self, query: &str) -> Result<Vec<ArtistSummary>, Error> {
+        self.queries.lock().expect("lock").push(query.to_owned());
+        if self.fail {
+            return Err(Error::Metadata);
+        }
+        Ok(self.found.clone())
+    }
+    async fn artist(&self, id: &MusicBrainzId) -> Result<Option<Artist>, Error> {
+        self.asked.lock().expect("lock").push(id.clone());
+        if self.fail || self.failing.contains(id) {
+            return Err(Error::Metadata);
+        }
+        Ok(self
+            .artists
+            .iter()
+            .find(|(asked, _)| asked == id)
+            .map(|(_, artist)| artist.clone()))
+    }
+    async fn track_counts(&self, album: &MusicBrainzId) -> Result<Vec<u32>, Error> {
+        self.counted.lock().expect("lock").push(album.clone());
+        if self.fail || self.failing.contains(album) {
+            return Err(Error::Metadata);
+        }
+        Ok(self
+            .counts
+            .iter()
+            .find(|(asked, _)| asked == album)
+            .map_or_else(Vec::new, |(_, totals)| totals.clone()))
+    }
+}
+
+type MigratedArtists = Arc<Mutex<Vec<(MusicBrainzId, Vec<MusicBrainzId>)>>>;
+
+/// Records each Artist's id and Album ids; `fail_id` fails that Artist with nothing recorded.
+#[derive(Clone, Default)]
+pub(crate) struct FakeArtistMigrationStore {
+    pub(crate) migrated: MigratedArtists,
+    pub(crate) fail_id: Option<MusicBrainzId>,
+}
+
+impl LidarrMigrationStore for FakeArtistMigrationStore {
+    async fn migrate_artist(
+        &self,
+        artist: &Artist,
+        _folders: &[(MusicBrainzId, String)],
+    ) -> Result<(), Error> {
+        if self.fail_id.as_ref() == Some(&artist.summary.id) {
+            return Err(Error::Store);
+        }
+        let albums = artist.albums.iter().map(|a| a.id.clone()).collect();
+        self.migrated
+            .lock()
+            .expect("lock")
+            .push((artist.summary.id.clone(), albums));
         Ok(())
     }
 }
