@@ -2,6 +2,7 @@
   import Albums from './Albums.svelte'
   import Artists from './Artists.svelte'
   import Episodes from './Episodes.svelte'
+  import LidarrMigration from './LidarrMigration.svelte'
   import Movies from './Movies.svelte'
   import Shows from './Shows.svelte'
   import RadarrMigration from './RadarrMigration.svelte'
@@ -12,6 +13,7 @@
   const users = location.pathname === '/users'
   const sonarr = location.pathname === '/sonarr'
   const radarr = location.pathname === '/radarr'
+  const lidarr = location.pathname === '/lidarr'
   const shows = location.pathname === '/shows'
   const movies = location.pathname === '/movies'
   const artists = location.pathname === '/artists'
@@ -112,6 +114,13 @@
       <h1>Only the Admin can migrate from radarr.</h1>
       <a href="/">Back to home</a>
     {/if}
+  {:else if me !== null && lidarr}
+    {#if me.admin}
+      <LidarrMigration />
+    {:else}
+      <h1>Only the Admin can migrate from lidarr.</h1>
+      <a href="/">Back to home</a>
+    {/if}
   {:else if me !== null && shows}
     <Shows />
   {:else if me !== null && movies}
@@ -132,6 +141,7 @@
       <a href="/users">Manage Users</a>
       <a href="/sonarr">Migrate from sonarr</a>
       <a href="/radarr">Migrate from radarr</a>
+      <a href="/lidarr">Migrate from lidarr</a>
     {/if}
     <button type="button" onclick={signOut}>Sign out</button>
   {/if}
