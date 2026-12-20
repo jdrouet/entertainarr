@@ -76,7 +76,8 @@ pub enum NotMigrated {
     /// It has no `MusicBrainz` id, or `MusicBrainz` has no Artist with it.
     NoMusicBrainzArtist,
     /// A file of it (a non-special one, for a Show) has no path, or a path outside its Library
-    /// after the path mapping.
+    /// after the path mapping; for an Artist, also an Album whose files share no folder strictly
+    /// inside it.
     OutsideLibrary,
 }
 
