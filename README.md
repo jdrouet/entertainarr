@@ -112,6 +112,16 @@ Each migrated Movie that radarr has no file for, including Movies radarr did not
 
 The run is one request with at most one TMDB call per movie, so it can take minutes with many movies. A reverse proxy with a short timeout may cut it, and running it again resumes.
 
+## Migrating from lidarr
+
+The Admin opens **Migrate from lidarr** on the home page and enters lidarr's URL and API key. The key is used for that one run and never stored. When lidarr's container sees the Library at another path, also give lidarr's path prefix and the entertainarr prefix for the same folder, inside `library.music`.
+
+Every lidarr artist that MusicBrainz knows by its MusicBrainz id becomes an Artist Subscription, with the Albums MusicBrainz lists for it. Each of those Albums that lidarr has files for is marked in the Library with the folder that holds its files, and is not searched. Artists with no MusicBrainz id or one MusicBrainz does not know are listed and not migrated, and so are Artists with a file that has no path, or with an album whose files share no folder inside `library.music`. lidarr albums with files that are not among the Artist's Albums, such as EPs, singles, live albums and compilations, are listed and not marked.
+
+Every other Album of a migrated Artist, including Albums lidarr did not monitor, is Wanted unless it is already in the Library. A Wanted Album with a known release year is searched like any Subscription once that year has come. Running the migration again duplicates nothing and adds only what is new. An Artist already subscribed keeps the Albums stored for it, so a lidarr album that MusicBrainz listed only after the Artist's last refresh is listed as not marked until a later refresh adds it and a further run marks it.
+
+The run asks MusicBrainz about each Artist that has a MusicBrainz id, is not yet subscribed under that id, and is not listed above for its file paths or folders, at most one request a second: one request for an id MusicBrainz does not know, and two or more for an Artist it knows. A reverse proxy with a short timeout may cut a long run; running it again resumes. An Artist that MusicBrainz stores under another id is asked about again on every run.
+
 ## Docker
 
 CI publishes `ghcr.io/jdrouet/entertainarr` for `linux/amd64` and `linux/arm64` on every push to `main`, with the tags `latest` and the commit SHA. Both tags point to one multi-arch manifest, so `docker pull` takes the native image. The image reads `/config/entertainarr.toml`, listens on port 8080 and keeps the SQLite database in `/data`. `/data` must be a local disk, never the rclone mount (ADR-0004).

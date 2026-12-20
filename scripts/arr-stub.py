@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-only sonarr/radarr stand-in: serves the fixtures in argv[2] only when the key in argv[1] comes in the X-Api-Key header."""
+"""Test-only sonarr/radarr/lidarr stand-in: serves the fixtures in argv[2] only when the key in argv[1] comes in the X-Api-Key header."""
 import http.server
 import re
 import sys
