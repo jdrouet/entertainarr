@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= spid= dpid= tpid= xpid= mpid= opid= rpid= log= addr= base=
+n=0 pid= spid= dpid= tpid= xpid= mpid= opid= rpid= lpid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
@@ -12,6 +12,7 @@ cleanup() {
   [ -z "${mpid:-}" ] || kill "$mpid" 2>/dev/null || true
   [ -z "${opid:-}" ] || kill "$opid" 2>/dev/null || true
   [ -z "${rpid:-}" ] || kill "$rpid" 2>/dev/null || true
+  [ -z "${lpid:-}" ] || kill "$lpid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -1056,6 +1057,101 @@ stop
 status=0
 grep -rqaF -e "$radarr_key" -e "$wrong_radarr_key" "$dir" || status=$?
 [ "$status" = 1 ] || fail "a file under the e2e directory holds a radarr key (grep exit $status)"
+config=
+
+# The lidarr Migration runs on its own database, with the same key checks as the radarr one. Stub Artist's
+# Albums are matched or not by MusicBrainz's list; Zed Artist, last in lidarr's order, is a second Artist to migrate.
+lidarr_key=e2e-lidarr-key
+wrong_lidarr_key=e2e-wrong-lidarr-key
+python3 scripts/arr-stub.py "$lidarr_key" scripts/lidarr-fixtures 2>"$dir/lidarr-stub.log" >"$dir/lidarr-stub.out" &
+lpid=$!
+lstub=$(listen_addr "$dir/lidarr-stub.out" "$lpid" "lidarr stub")
+s=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -H "X-Api-Key: $lidarr_key" "http://$lstub/api/v1/artist?apikey=probe") || fail "lidarr stub: key in the query request"
+expect_status 400 "$s" "lidarr stub with a key in the query"
+# Exit 1 is "no match": a missing file (exit 2) must not pass as clean.
+no_lidarr_key() {
+  local status=0
+  grep -qaF -e "$lidarr_key" -e "$wrong_lidarr_key" "$dir/h" "$dir/b" || status=$?
+  [ "$status" = 1 ] || fail "$1: a response holds a lidarr key (grep exit $status)"
+}
+zed=5e2e0000-0000-4000-8000-000000000007
+outside=5e2e0000-0000-4000-8000-000000000006
+unknown=5e2e0000-0000-4000-8000-000000000099
+stub_artist=5e2e0000-0000-4000-8000-000000000001
+stub_album=5e2e0000-0000-4000-8000-000000000002
+new_album=5e2e0000-0000-4000-8000-000000000005
+echo "{\"id\":\"$zed\",\"name\":\"Zed Artist\",\"type\":\"Group\",\"country\":\"GB\",\"disambiguation\":\"e2e zed\"}" >"$dir/musicbrainz/ws_2_artist_$zed.json"
+mb_artist_lookups() { grep -cF '"GET /ws/2/artist/' "$dir/musicbrainz-stub.log" || true; }
+sed "s|^database = .*|database = \"$dir/lidarr.sqlite\"|" "$dir/config.toml" >"$dir/lidarr.toml"
+config="$dir/lidarr.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "lidarr sign-in request"
+expect_status 204 "$s" "lidarr sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the lidarr run"
+s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d '{"username":"erin","password":"erin pw"}') || fail "lidarr: create erin request"
+expect_status 201 "$s" "lidarr: create erin"
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"erin","password":"erin pw"}') || fail "lidarr: erin sign-in request"
+expect_status 204 "$s" "lidarr: erin sign-in"
+erin_cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$erin_cookie" ] || fail "no session cookie for erin in the lidarr run"
+run="{\"url\":\"http://$lstub\",\"api_key\":\"$lidarr_key\",\"from\":\"/lidarr/music\",\"to\":\"$dir/music\"}"
+# A User is refused before the body is read, so a body that is not JSON gets the same 403.
+for body in "$run" 'not json'; do
+  s=$(req POST /api/lidarr-migration -H "cookie: $erin_cookie" -H "$json" -d "$body") || fail "erin lidarr migration request"
+  no_lidarr_key "erin lidarr migration"
+  expect_status 403 "$s" "erin lidarr migration"
+  [ "$(cat "$dir/b")" = '{"error":"only the Admin may do this"}' ] || fail "erin lidarr migration: unexpected body: $(cat "$dir/b")"
+done
+s=$(req POST /api/lidarr-migration -H "cookie: $cookie" -H "$json" -d "${run/$lidarr_key/$wrong_lidarr_key}") || fail "wrong key lidarr migration request"
+no_lidarr_key "wrong key lidarr migration"
+expect_status 400 "$s" "wrong key lidarr migration"
+[ "$(cat "$dir/b")" = '{"error":"lidarr refused the API key"}' ] || fail "wrong key lidarr migration: unexpected body: $(cat "$dir/b")"
+# Stub Album's files sit in two folders under one Album folder; Stub Live is not among MusicBrainz's Albums;
+# Elsewhere Artist's file is outside the Library and is never looked up; Unknown Artist is looked up each run.
+report='{"migrated":2,"not_migrated":[{"title":"Elsewhere Artist","reason":"outside_library"},{"title":"No Id Artist","reason":"no_musicbrainz_artist"},{"title":"Unknown Artist","reason":"no_musicbrainz_artist"}],"unmatched":[{"title":"Stub Artist","albums":["Stub Live"]}]}'
+albums="[{\"mbid\":\"$stub_album\",\"title\":\"Stub Album\",\"year\":2020,\"in_library\":true,\"needs_check\":false,\"import_error\":null},{\"mbid\":\"$new_album\",\"title\":\"New Album\",\"year\":2021,\"in_library\":false,\"needs_check\":false,\"import_error\":null},{\"mbid\":\"5e2e0000-0000-4000-8000-000000000003\",\"title\":\"Undated Album\",\"year\":null,\"in_library\":false,\"needs_check\":false,\"import_error\":null}]"
+for round in first second; do
+  lookups=$(mb_artist_lookups)
+  # The throttle spaces MusicBrainz requests a second apart, so the first round takes several seconds.
+  s=$(req POST /api/lidarr-migration -H "cookie: $cookie" -H "$json" -d "$run" --max-time 30) || fail "$round lidarr migration request"
+  no_lidarr_key "$round lidarr migration"
+  expect_status 200 "$s" "$round lidarr migration"
+  [ "$(cat "$dir/b")" = "$report" ] || fail "$round lidarr migration: unexpected body: $(cat "$dir/b")"
+  s=$(req GET "/api/artist-subscriptions/$stub_artist/albums" -H "cookie: $cookie") || fail "$round lidarr migration: albums request"
+  expect_status 200 "$s" "$round lidarr migration: albums"
+  [ "$(cat "$dir/b")" = "$albums" ] || fail "$round lidarr migration: unexpected albums: $(cat "$dir/b")"
+  # The first round asks about Unknown, Stub and Zed; the second only about Unknown, whose id MusicBrainz does not know.
+  want=$([ "$round" = first ] && echo 3 || echo 1)
+  [ "$(($(mb_artist_lookups) - lookups))" = "$want" ] || fail "$round lidarr migration: want $want MusicBrainz Artist lookups, got $(($(mb_artist_lookups) - lookups))"
+done
+[ "$(grep -cF "\"GET /ws/2/artist/$unknown?" "$dir/musicbrainz-stub.log" || true)" = 2 ] || fail "MusicBrainz was not asked about Unknown Artist once a run"
+status=0
+grep -qF "$outside" "$dir/musicbrainz-stub.log" || status=$?
+[ "$status" = 1 ] || fail "MusicBrainz was asked about the Artist outside the Library (grep exit $status)"
+stop
+paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{m}={p}" for m, p in sqlite3.connect(sys.argv[1]).execute("SELECT mbid, library_path FROM albums WHERE library_path IS NOT NULL ORDER BY mbid")))' "$dir/lidarr.sqlite") || fail "album library_path query"
+[ "$paths" = "$stub_album=$dir/music/Stub Artist/Stub Album (2020)" ] || fail "unexpected album library_path rows: $paths"
+# An overdue search runs once at start. The download stub offers Stub Album, so searching it would change the
+# stub's adds; New Album, searched after it, shows the pass ran.
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/lidarr.sqlite" search || fail "the lidarr start did not record the search schedule"
+adds=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the lidarr search"
+searched_at() { python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT searched_at FROM albums WHERE mbid = ?", (sys.argv[2],)).fetchone()[0])' "$dir/lidarr.sqlite" "$1"; }
+start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
+seen=None
+for _ in $(seq 100); do
+  seen=$(searched_at "$new_album") || fail "lidarr search: searched_at query"
+  [ "$seen" = None ] || break
+  sleep 0.1
+done
+[ "$seen" != None ] || fail "lidarr search: New Album was not searched"
+[ "$(searched_at "$stub_album")" = None ] || fail "the lidarr search searched a migrated Album"
+[ "$(curl -s --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "the lidarr search sent a migrated Album"
+stop
+# Responses, the app's stderr and stdout, the stubs' logs and the database files all live under $dir.
+status=0
+grep -rqaF -e "$lidarr_key" -e "$wrong_lidarr_key" "$dir" || status=$?
+[ "$status" = 1 ] || fail "a file under the e2e directory holds a lidarr key (grep exit $status)"
 config=
 
 echo "e2e: ok"
