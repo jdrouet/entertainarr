@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
-    AddError, Album, AlbumQuery, AlbumStore, Artist, ArtistSummary, DownloadLink, DownloadedFile,
-    Episode, EpisodeNumber, EpisodeQuery, Error, Indexer, InfoHash, Job, LastSearch, Library,
-    LibraryPath, LidarrArtist, LidarrMigrationStore, LidarrSource, Metadata, Movie, MovieQuery,
-    MovieSummary, MusicBrainzId, MusicMetadata, Person, PersonSummary, Principal,
-    RadarrMigrationStore, RadarrMovie, RadarrSource, Release, ScheduleStore, SearchOutcome,
-    SeasonNumber, Show, ShowStore, ShowSummary, SonarrMigrationStore, SonarrShow, SonarrSource,
-    TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, TvdbId, TvdbLookup, User,
-    UserId, Username, WatchedStore,
+    AddError, Album, AlbumQuery, AlbumState, AlbumStore, Artist, ArtistStore, ArtistSummary,
+    DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer, InfoHash,
+    Job, LastSearch, Library, LibraryPath, LidarrArtist, LidarrMigrationStore, LidarrSource,
+    Metadata, Movie, MovieQuery, MovieSummary, MusicBrainzId, MusicMetadata, Person, PersonSummary,
+    Principal, RadarrMigrationStore, RadarrMovie, RadarrSource, Release, ScheduleStore,
+    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, SonarrMigrationStore, SonarrShow,
+    SonarrSource, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, TvdbId,
+    TvdbLookup, User, UserId, Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -996,11 +996,48 @@ type MigratedArtists = Arc<
     >,
 >;
 
-/// Records each Artist's id, Album ids and Album folders; `fail_id` fails that Artist with nothing recorded.
+/// Records each Artist's id, Album ids and Album folders; `fail_id` fails that Artist with nothing
+/// recorded. `subscribed` Artists are read back; `fail_artists` and `fail_albums` fail those reads.
 #[derive(Clone, Default)]
 pub(crate) struct FakeArtistMigrationStore {
     pub(crate) migrated: MigratedArtists,
     pub(crate) fail_id: Option<MusicBrainzId>,
+    pub(crate) subscribed: Vec<Artist>,
+    pub(crate) fail_artists: bool,
+    pub(crate) fail_albums: bool,
+}
+
+impl ArtistStore for FakeArtistMigrationStore {
+    async fn insert_artist(&self, _artist: &Artist) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    async fn cover_albums(&self, _id: &MusicBrainzId, _albums: &[Album]) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    async fn artists(&self) -> Result<Vec<ArtistSummary>, Error> {
+        if self.fail_artists {
+            return Err(Error::Store);
+        }
+        Ok(self.subscribed.iter().map(|a| a.summary.clone()).collect())
+    }
+
+    async fn albums(&self, id: &MusicBrainzId) -> Result<Option<Vec<(Album, AlbumState)>>, Error> {
+        if self.fail_albums {
+            return Err(Error::Store);
+        }
+        Ok(self
+            .subscribed
+            .iter()
+            .find(|a| a.summary.id == *id)
+            .map(|a| {
+                a.albums
+                    .iter()
+                    .map(|album| (album.clone(), AlbumState::InLibrary { needs_check: false }))
+                    .collect()
+            }))
+    }
 }
 
 impl LidarrMigrationStore for FakeArtistMigrationStore {
