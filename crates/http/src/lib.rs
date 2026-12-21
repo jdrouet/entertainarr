@@ -566,7 +566,7 @@ pub fn router<
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
-        .route("/mcp", any(mcp::mcp::<S, M, T, V, W, I, C>))
+        .route("/mcp", any(mcp::mcp::<S, M, T, V, W, I, C, A, R>))
         .fallback_service(web)
         .layer(Extension(access_tokens))
         .layer(Extension(subscriptions))
@@ -5183,7 +5183,7 @@ mod tests {
         let reply = rpc_call(&fx, &secret, "tools/list", serde_json::json!({})).await;
         let tools = reply["result"]["tools"].as_array().expect("tools");
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, [Some("watched")]);
+        assert_eq!(names, [Some("watched"), Some("library")]);
         for tool in tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
         }
@@ -5266,6 +5266,73 @@ mod tests {
         )
         .await;
         assert_eq!(rpc_error_of(&reply).0, -32602);
+    }
+
+    #[tokio::test]
+    async fn assistant_lists_the_library_by_artist_show_and_movie() {
+        let fx = fixture().await;
+        let secret = assistant_token(&fx, ALICE).await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        assert_eq!(
+            subscribe_to(&fx, &headers, 1).await.status,
+            StatusCode::CREATED
+        );
+        for id in [11, 12] {
+            let r = subscribe_to_movie_id(&fx, &headers, id).await;
+            assert_eq!(r.status, StatusCode::CREATED);
+        }
+        let r = subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        fx.shows.mark_in_library(1, 1, 1);
+        fx.movies
+            .library
+            .lock()
+            .expect("lock")
+            .push(TmdbId::new(11).expect("id"));
+        let zeta = serde_json::json!({"kind":"album","artist":"Alpha Solo","mbid":"00000000-0000-4000-8000-000000000042","title":"Zeta Album","year":null});
+        let third = serde_json::json!({"kind":"album","artist":"Alpha Solo","mbid":"00000000-0000-4000-8000-000000000043","title":"Third Album","year":2003});
+        let pilot = serde_json::json!({"kind":"episode","show_tmdb_id":1,"show":"The Office","season":1,"number":1,"title":"Pilot"});
+        let zulu =
+            serde_json::json!({"kind":"movie","tmdb_id":11,"title":"Zulu Movie","year":2021});
+        assert_eq!(
+            call_tool(&fx, &secret, "library", None).await,
+            serde_json::json!({"items":[zeta, third, pilot, zulu]})
+        );
+    }
+
+    #[tokio::test]
+    async fn assistant_pages_a_large_library() {
+        let fx = fixture().await;
+        let secret = assistant_token(&fx, ALICE).await;
+        let episodes = (1..=250)
+            .map(|n| episode(1, n, "E", Some("1970-01-01")))
+            .collect();
+        assert!(
+            fx.shows
+                .insert_show(&show(9, "Long Show", None, episodes))
+                .await
+                .expect("seed Show")
+        );
+        for n in 1..=250 {
+            fx.shows.mark_in_library(9, 1, n);
+        }
+        let numbers = |page: &serde_json::Value| -> Vec<u64> {
+            page["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|i| i["number"].as_u64().expect("number"))
+                .collect()
+        };
+        let first = call_tool(&fx, &secret, "library", None).await;
+        assert_eq!(numbers(&first), (1..=200).collect::<Vec<_>>());
+        assert_eq!(first["next_cursor"], "200");
+        let second = call_tool(&fx, &secret, "library", Some("200")).await;
+        assert_eq!(numbers(&second), (201..=250).collect::<Vec<_>>());
+        assert!(second.get("next_cursor").is_none());
+        let past = call_tool(&fx, &secret, "library", Some("1000")).await;
+        assert_eq!(past, serde_json::json!({"items":[]}));
     }
 
     #[tokio::test]
