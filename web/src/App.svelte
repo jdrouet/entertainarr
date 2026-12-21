@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AccessTokens from './AccessTokens.svelte'
   import Albums from './Albums.svelte'
   import Artists from './Artists.svelte'
   import Episodes from './Episodes.svelte'
@@ -11,6 +12,7 @@
 
   const signIn = location.pathname === '/sign-in'
   const users = location.pathname === '/users'
+  const accessTokens = location.pathname === '/access-tokens'
   const sonarr = location.pathname === '/sonarr'
   const radarr = location.pathname === '/radarr'
   const lidarr = location.pathname === '/lidarr'
@@ -100,6 +102,13 @@
       <h1>Only the Admin can manage Users.</h1>
       <a href="/">Back to home</a>
     {/if}
+  {:else if me !== null && accessTokens}
+    {#if !me.admin}
+      <AccessTokens />
+    {:else}
+      <h1>Only a User has access tokens.</h1>
+      <a href="/">Back to home</a>
+    {/if}
   {:else if me !== null && sonarr}
     {#if me.admin}
       <SonarrMigration />
@@ -137,6 +146,7 @@
     <a href="/shows">Shows</a>
     <a href="/movies">Movies</a>
     <a href="/artists">Artists</a>
+    {#if !me.admin}<a href="/access-tokens">Access tokens</a>{/if}
     {#if me.admin}
       <a href="/users">Manage Users</a>
       <a href="/sonarr">Migrate from sonarr</a>

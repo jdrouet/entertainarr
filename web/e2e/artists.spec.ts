@@ -121,7 +121,7 @@ test('every User sees Artists on home right after Movies', async ({ page }, test
   ])
   await page.context().clearCookies()
   await signInAsNewUser(page, testInfo)
-  await expect(links).toHaveText(['Shows', 'Movies', 'Artists'])
+  await expect(links).toHaveText(['Shows', 'Movies', 'Artists', 'Access tokens'])
 })
 
 test('search results read name, kind, country and comment in API order', async ({
