@@ -8,8 +8,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use entertainarr_core::{
-    AccessTokenStore, AccessTokens, Error, Indexer, Metadata, MovieStore, MovieWatching, Principal,
-    ShowStore, Subscriptions, TorrentClient, WatchedStore, Watching,
+    AccessTokenStore, AccessTokens, AlbumState, ArtistStore, Artists, EpisodeStatus, Error,
+    Indexer, Metadata, MovieStatus, MovieStore, MovieWatching, MusicMetadata, Principal, ShowStore,
+    Subscriptions, TorrentClient, WatchedStore, Watching,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -32,6 +33,10 @@ enum Message {
 }
 
 /// Auth runs first, and the body is read last, so a refused caller learns nothing about the rest.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one Arc per use case, as in the router"
+)]
 pub(crate) async fn mcp<
     S: AccessTokenStore,
     M: Metadata,
@@ -40,11 +45,14 @@ pub(crate) async fn mcp<
     W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
+    A: MusicMetadata,
+    R: ArtistStore,
 >(
     Extension(tokens): Extension<Arc<AccessTokens<S>>>,
     Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
     Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
     Extension(movie_watching): Extension<Arc<MovieWatching<V, W, I, C>>>,
+    Extension(artists): Extension<Arc<Artists<A, R>>>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -87,6 +95,7 @@ pub(crate) async fn mcp<
                         &subscriptions,
                         &watching,
                         &movie_watching,
+                        &artists,
                     )
                     .await
                 }
@@ -114,16 +123,22 @@ fn initialize(params: &Value) -> Value {
 }
 
 fn tools_list() -> Value {
-    json!({"tools": [{
-        "name": "watched",
-        "description": "The Episodes and Movies the signed-in User marked as Watched.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"cursor": {"type": "string"}},
-            "additionalProperties": false,
-        },
-        "annotations": {"readOnlyHint": true},
-    }]})
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {"cursor": {"type": "string"}},
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": true},
+        })
+    };
+    json!({"tools": [
+        tool("watched", "The Episodes and Movies the signed-in User marked as Watched."),
+        tool("library", "The Albums, Episodes and Movies in the Library."),
+    ]})
 }
 
 async fn call_tool<
@@ -133,15 +148,19 @@ async fn call_tool<
     W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
+    A: MusicMetadata,
+    R: ArtistStore,
 >(
     params: &Value,
     principal: &Principal,
     subscriptions: &Subscriptions<M, T, I, C>,
     watching: &Watching<T, W, I, C>,
     movie_watching: &MovieWatching<V, W, I, C>,
+    artists: &Artists<A, R>,
 ) -> Result<Value, RpcError> {
     const INTERNAL: RpcError = (-32603, "internal error");
-    if params.get("name").and_then(Value::as_str) != Some("watched") {
+    let name = params.get("name").and_then(Value::as_str);
+    if !matches!(name, Some("watched" | "library")) {
         return Err((-32602, "unknown tool"));
     }
     let arguments = match params.get("arguments") {
@@ -156,9 +175,12 @@ async fn call_tool<
         }
         Some(_) => return Err((-32602, "invalid cursor")),
     };
-    let items = watched(principal, subscriptions, watching, movie_watching)
-        .await
-        .map_err(|_| INTERNAL)?;
+    let items = if name == Some("library") {
+        library(principal, subscriptions, watching, movie_watching, artists).await
+    } else {
+        watched(principal, subscriptions, watching, movie_watching).await
+    }
+    .map_err(|_| INTERNAL)?;
     let page = page(items, start, PAGE_SIZE);
     let text = serde_json::to_string(&page).map_err(|_| INTERNAL)?;
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
@@ -213,9 +235,85 @@ async fn watched<
     Ok(items)
 }
 
+async fn library<
+    M: Metadata,
+    T: ShowStore,
+    V: MovieStore,
+    W: WatchedStore,
+    I: Indexer,
+    C: TorrentClient,
+    A: MusicMetadata,
+    R: ArtistStore,
+>(
+    principal: &Principal,
+    subscriptions: &Subscriptions<M, T, I, C>,
+    watching: &Watching<T, W, I, C>,
+    movie_watching: &MovieWatching<V, W, I, C>,
+    artists: &Artists<A, R>,
+) -> Result<Vec<Item>, Error> {
+    let mut items = Vec::new();
+    for artist in artists.list().await? {
+        match artists.albums(&artist.id).await {
+            Ok(albums) => {
+                items.extend(
+                    albums
+                        .into_iter()
+                        .filter(|(_, state)| matches!(state, AlbumState::InLibrary { .. }))
+                        .map(|(album, _)| Item::Album {
+                            artist: artist.name.clone(),
+                            mbid: album.id.as_str().to_owned(),
+                            title: album.title,
+                            year: album.year,
+                        }),
+                );
+            }
+            Err(Error::UnknownArtist) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for show in subscriptions.list().await? {
+        match watching.episodes(principal, show.id).await {
+            Ok(rows) => {
+                items.extend(
+                    rows.into_iter()
+                        .filter(|r| r.status == EpisodeStatus::Library)
+                        .map(|r| Item::Episode {
+                            show_tmdb_id: show.id.get(),
+                            show: show.title.clone(),
+                            season: r.episode.season.get(),
+                            number: r.episode.number.get(),
+                            title: r.episode.title,
+                        }),
+                );
+            }
+            Err(Error::UnknownShow) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    items.extend(
+        movie_watching
+            .movies(principal)
+            .await?
+            .into_iter()
+            .filter(|m| m.status == MovieStatus::InLibrary)
+            .map(|m| Item::Movie {
+                tmdb_id: m.movie.summary.id.get(),
+                year: m.movie.year(),
+                title: m.movie.summary.title,
+            }),
+    );
+    Ok(items)
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Item {
+    Album {
+        artist: String,
+        mbid: String,
+        title: String,
+        year: Option<u16>,
+    },
     Episode {
         show_tmdb_id: u32,
         show: String,
