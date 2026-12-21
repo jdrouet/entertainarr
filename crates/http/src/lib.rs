@@ -1,8 +1,10 @@
-//! HTTP adapter: JSON sign-in, Users and Subscriptions API, the session gate and the static web UI.
+//! HTTP adapter: JSON sign-in, Users and Subscriptions API, the session gate, the assistant endpoint and the static web UI.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
+
+mod mcp;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOK
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AccessToken, AccessTokenId, AccessTokenStore, AccessTokens, AirDate, AlbumState, ArtistStore,
@@ -560,7 +562,12 @@ pub fn router<
         .route("/sonarr-migration", post(migrate_from_sonarr::<M, T, K>))
         .route("/radarr-migration", post(migrate_from_radarr::<M, V, D>))
         .route("/lidarr-migration", post(migrate_from_lidarr::<A, R, L>))
-        .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") });
+    let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
+    Router::new()
+        .nest("/api", api)
+        .route("/mcp", any(mcp::mcp::<S>))
+        .fallback_service(web)
         .layer(Extension(access_tokens))
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
@@ -570,11 +577,7 @@ pub fn router<
         .layer(Extension(watching))
         .layer(Extension(sonarr_migration))
         .layer(Extension(radarr_migration))
-        .layer(Extension(lidarr_migration));
-    let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
-    Router::new()
-        .nest("/api", api)
-        .fallback_service(web)
+        .layer(Extension(lidarr_migration))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&auth),
             require_session::<S>,
@@ -637,7 +640,11 @@ async fn require_session<S: SessionStore + UserStore>(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if path == "/api/sign-in" || path == "/sign-in" || path.starts_with("/assets/") {
+    if path == "/api/sign-in"
+        || path == "/sign-in"
+        || path == "/mcp"
+        || path.starts_with("/assets/")
+    {
         return next.run(req).await;
     }
     let is_api = path == "/api" || path.starts_with("/api/");
@@ -4891,6 +4898,210 @@ mod tests {
         let forged = format!("entertainarr_session={secret}");
         let r = send(&fx.app, "GET", "/api/me", &[("cookie", &forged)], "").await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+
+    const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    async fn assistant_token(fx: &Fixture, login: &str) -> String {
+        let cookie = sign_in_with(fx, login).await;
+        secret_of(&create_token(fx, &json_headers(&cookie), "assistant").await)
+    }
+
+    fn bearer(secret: &str) -> String {
+        format!("Bearer {secret}")
+    }
+
+    async fn rpc(fx: &Fixture, method: &str, headers: &[(&str, &str)], body: &str) -> Reply {
+        send(&fx.app, method, "/mcp", headers, body).await
+    }
+
+    fn as_json(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn assistant_endpoint_refuses_every_request_without_a_valid_token() {
+        let fx = fixture().await;
+        let secret = assistant_token(&fx, ALICE).await;
+        let good = bearer(&secret);
+        let r = rpc(&fx, "POST", &[("authorization", &good)], PING).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let r = send(
+            &fx.app,
+            "DELETE",
+            "/api/access-tokens/1",
+            &json_headers(&cookie),
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let wrong = bearer(&"0".repeat(64));
+        let basic = format!("Basic {secret}");
+        let credentials: [Vec<(&str, &str)>; 6] = [
+            vec![],
+            vec![("authorization", &wrong)],
+            vec![("authorization", &basic)],
+            vec![("authorization", &good)],
+            vec![("cookie", &cookie)],
+            vec![("origin", "https://evil.example")],
+        ];
+        let oversized = "x".repeat(3 * 1024 * 1024);
+        let mut first: Option<HeaderMap> = None;
+        for headers in &credentials {
+            for method in ["POST", "GET", "DELETE"] {
+                for body in ["{not json", PING, oversized.as_str()] {
+                    let r = rpc(&fx, method, headers, body).await;
+                    let what = format!("{method} {headers:?} {} bytes", body.len());
+                    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{what}");
+                    assert_eq!(r.body, r#"{"error":"invalid access token"}"#, "{what}");
+                    assert_eq!(r.headers["www-authenticate"], "Bearer", "{what}");
+                    assert_eq!(r.headers, *first.get_or_insert(r.headers.clone()), "{what}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_endpoint_refuses_any_origin() {
+        let fx = fixture().await;
+        let auth = bearer(&assistant_token(&fx, ALICE).await);
+        let origin = [
+            ("authorization", auth.as_str()),
+            ("origin", "https://evil.example"),
+        ];
+        let r = rpc(&fx, "POST", &origin, PING).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.body, r#"{"error":"origin not allowed"}"#);
+        let r = rpc(&fx, "POST", &origin[..1], PING).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            as_json(&r.body),
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})
+        );
+    }
+
+    #[tokio::test]
+    async fn assistant_endpoint_rejects_an_unsupported_protocol_version() {
+        let fx = fixture().await;
+        let auth = bearer(&assistant_token(&fx, ALICE).await);
+        let a = auth.as_str();
+        let r = rpc(
+            &fx,
+            "POST",
+            &[("authorization", a), ("mcp-protocol-version", "1999-01-01")],
+            PING,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.body, r#"{"error":"unsupported protocol version"}"#);
+        for version in ["2025-06-18", "2025-03-26"] {
+            let r = rpc(
+                &fx,
+                "POST",
+                &[("authorization", a), ("mcp-protocol-version", version)],
+                PING,
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::OK, "{version}");
+        }
+        let r = rpc(&fx, "POST", &[("authorization", &auth)], PING).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn assistant_endpoint_allows_only_post() {
+        let fx = fixture().await;
+        let auth = bearer(&assistant_token(&fx, ALICE).await);
+        for method in ["GET", "DELETE"] {
+            let r = rpc(&fx, method, &[("authorization", &auth)], "").await;
+            assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+            assert_eq!(r.headers["allow"], "POST", "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_endpoint_validates_json_rpc_messages() {
+        let fx = fixture().await;
+        let auth = bearer(&assistant_token(&fx, ALICE).await);
+        let envelope = |code: i64, message: &str| serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":code,"message":message}});
+        let invalid = envelope(-32600, "invalid request");
+        let ok = |id: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}});
+        let table = [
+            ("{not json", 400, Some(envelope(-32700, "parse error"))),
+            ("[]", 400, Some(invalid.clone())),
+            ("{}", 400, Some(invalid.clone())),
+            (
+                r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                400,
+                Some(invalid.clone()),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":7}"#,
+                400,
+                Some(invalid.clone()),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+                400,
+                Some(invalid.clone()),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":3}"#,
+                400,
+                Some(invalid.clone()),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+                400,
+                Some(invalid),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+                200,
+                Some(ok(serde_json::json!(null))),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#,
+                200,
+                Some(ok(serde_json::json!("a"))),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+                200,
+                Some(ok(serde_json::json!(7))),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                202,
+                None,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#,
+                200,
+                Some(
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}),
+                ),
+            ),
+        ];
+        for (body, status, expected) in table {
+            let r = rpc(&fx, "POST", &[("authorization", &auth)], body).await;
+            assert_eq!(r.status.as_u16(), status, "{body}");
+            match expected {
+                Some(value) => assert_eq!(as_json(&r.body), value, "{body}"),
+                None => assert_eq!(r.body, "", "{body}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_endpoint_refuses_an_oversized_body_after_auth() {
+        let fx = fixture().await;
+        let auth = bearer(&assistant_token(&fx, ALICE).await);
+        let body = "x".repeat(64 * 1024 + 1);
+        let r = rpc(&fx, "POST", &[("authorization", &auth)], &body).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(r.body, r#"{"error":"request too large"}"#);
     }
 
     #[tokio::test]

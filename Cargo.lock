@@ -341,6 +341,7 @@ dependencies = [
  "axum",
  "entertainarr-core",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tower",
