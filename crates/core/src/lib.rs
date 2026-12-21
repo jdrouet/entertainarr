@@ -4,6 +4,7 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+mod access_tokens;
 mod downloads;
 #[cfg(test)]
 mod fakes;
@@ -27,6 +28,10 @@ use argon2::password_hash::{
 };
 use sha2::{Digest, Sha256};
 
+pub use access_tokens::{
+    AccessToken, AccessTokenId, AccessTokenSecret, AccessTokenStore, AccessTokens,
+    TOKEN_NAME_MAX_CHARS, TokenName,
+};
 pub use downloads::{Download, Downloads, Pause};
 pub use imports::{
     DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, album_tracks,
@@ -175,6 +180,18 @@ pub enum Error {
     /// lidarr failed or answered something unreadable.
     #[error("lidarr failed")]
     Lidarr,
+    /// An access token name is empty after trimming.
+    #[error("token name must not be empty")]
+    EmptyTokenName,
+    /// An access token name is longer than [`TOKEN_NAME_MAX_CHARS`] characters.
+    #[error("token name must be at most 100 characters")]
+    TokenNameTooLong,
+    /// The Admin is not a User and has no access tokens.
+    #[error("only a User has access tokens")]
+    AdminHasNoAccessTokens,
+    /// The User has no access token with this id.
+    #[error("unknown access token")]
+    UnknownAccessToken,
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
@@ -227,7 +244,7 @@ pub trait UserStore: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the store cannot be read.
     fn list_users(&self) -> impl Future<Output = Result<Vec<User>, Error>> + Send;
-    /// Returns `false` for an unknown id. The User's sessions and Watched marks are removed with them.
+    /// Returns `false` for an unknown id. The User's sessions, access tokens and Watched marks are removed with them.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -463,9 +480,7 @@ impl<S: SessionStore + UserStore> Auth<S> {
                 _ => return Ok(None),
             }
         };
-        let mut bytes = [0u8; 32];
-        (self.fill_random)(&mut bytes)?;
-        let token = hex(&bytes);
+        let token = new_token(self.fill_random)?;
         let now = (self.now)();
         // Purge first so a purge failure never leaves an orphan new session.
         self.store.delete_expired(now).await?;
@@ -545,6 +560,13 @@ impl<S: SessionStore + UserStore> Auth<S> {
     pub async fn sign_out(&self, token: &str) -> Result<(), Error> {
         self.store.delete(&digest(token)).await
     }
+}
+
+/// A fresh 256-bit token, hex-encoded.
+fn new_token(fill_random: FillRandom) -> Result<String, Error> {
+    let mut bytes = [0u8; 32];
+    fill_random(&mut bytes)?;
+    Ok(hex(&bytes))
 }
 
 fn digest(token: &str) -> [u8; 32] {
