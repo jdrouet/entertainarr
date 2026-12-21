@@ -566,7 +566,7 @@ pub fn router<
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
-        .route("/mcp", any(mcp::mcp::<S>))
+        .route("/mcp", any(mcp::mcp::<S, M, T, V, W, I, C>))
         .fallback_service(web)
         .layer(Extension(access_tokens))
         .layer(Extension(subscriptions))
@@ -1467,6 +1467,7 @@ mod tests {
     struct FakeShows {
         rows: Arc<Mutex<Stored>>,
         searches: Arc<Mutex<StoredSearches>>,
+        down: Arc<AtomicBool>,
     }
 
     impl FakeShows {
@@ -1512,6 +1513,9 @@ mod tests {
             Ok(false)
         }
         async fn list_shows(&self) -> Result<Vec<ShowSummary>, Error> {
+            if self.down.load(Ordering::Relaxed) {
+                return Err(Error::Store);
+            }
             let rows = self.rows.lock().expect("lock");
             let mut shows: Vec<_> = rows.iter().map(|(s, _)| s.clone()).collect();
             shows.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id)));
@@ -5102,6 +5106,195 @@ mod tests {
         let r = rpc(&fx, "POST", &[("authorization", &auth)], &body).await;
         assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(r.body, r#"{"error":"request too large"}"#);
+    }
+
+    async fn rpc_call(
+        fx: &Fixture,
+        secret: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let auth = bearer(secret);
+        let r = rpc(fx, "POST", &[("authorization", &auth)], &body.to_string()).await;
+        assert_eq!(r.status, StatusCode::OK);
+        as_json(&r.body)
+    }
+
+    fn rpc_error_of(reply: &serde_json::Value) -> (i64, &str) {
+        let error = &reply["error"];
+        (
+            error["code"].as_i64().expect("code"),
+            error["message"].as_str().expect("message"),
+        )
+    }
+
+    async fn call_tool(
+        fx: &Fixture,
+        secret: &str,
+        name: &str,
+        cursor: Option<&str>,
+    ) -> serde_json::Value {
+        let arguments = cursor.map_or_else(
+            || serde_json::json!({}),
+            |c| serde_json::json!({"cursor": c}),
+        );
+        let reply = rpc_call(
+            fx,
+            secret,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+        )
+        .await;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        assert_eq!(
+            reply["result"],
+            serde_json::json!({"content":[{"type":"text","text":text}],"isError":false})
+        );
+        as_json(text)
+    }
+
+    #[tokio::test]
+    async fn assistant_initializes_with_a_valid_token() {
+        let fx = fixture().await;
+        let secret = assistant_token(&fx, ALICE).await;
+        for (asked, answered) in [("2025-03-26", "2025-03-26"), ("1999-01-01", "2025-06-18")] {
+            let reply = rpc_call(
+                &fx,
+                &secret,
+                "initialize",
+                serde_json::json!({"protocolVersion":asked,"capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+            )
+            .await;
+            assert_eq!(
+                reply,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":answered,"capabilities":{"tools":{}},"serverInfo":{"name":"entertainarr","version":env!("CARGO_PKG_VERSION")}}}),
+                "{asked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_lists_only_read_only_tools() {
+        let fx = fixture().await;
+        let secret = assistant_token(&fx, ALICE).await;
+        let reply = rpc_call(&fx, &secret, "tools/list", serde_json::json!({})).await;
+        let tools = reply["result"]["tools"].as_array().expect("tools");
+        let names: Vec<_> = tools.iter().map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, [Some("watched")]);
+        for tool in tools {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        }
+        let reply = rpc_call(
+            &fx,
+            &secret,
+            "tools/call",
+            serde_json::json!({"name":"subscribe","arguments":{"tmdb_id":1}}),
+        )
+        .await;
+        assert_eq!(rpc_error_of(&reply).0, -32602);
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let r = send(
+            &fx.app,
+            "GET",
+            "/api/subscriptions",
+            &json_headers(&cookie),
+            "",
+        )
+        .await;
+        assert_eq!(r.body, "[]");
+    }
+
+    #[tokio::test]
+    async fn assistant_sees_only_its_users_watched_marks() {
+        let fx = fixture().await;
+        let admin = sign_in(&fx).await;
+        let bob_login = r#"{"username":"bob","password":"bob pw"}"#;
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/users",
+            &json_headers(&admin),
+            bob_login,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let alice_secret = assistant_token(&fx, ALICE).await;
+        let bob_secret = assistant_token(&fx, bob_login).await;
+        let alice = sign_in_with(&fx, ALICE).await;
+        let alice = json_headers(&alice);
+        let bob = sign_in_with(&fx, bob_login).await;
+        let bob = json_headers(&bob);
+        assert_eq!(
+            subscribe_to(&fx, &alice, 1).await.status,
+            StatusCode::CREATED
+        );
+        let r = subscribe_to_movie_id(&fx, &alice, 11).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = put_or_delete(&fx, "PUT", &alice, "1/episodes/1/1/watched").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let r = send(
+            &fx.app,
+            "PUT",
+            "/api/movie-subscriptions/11/watched",
+            &alice,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let r = put_or_delete(&fx, "PUT", &bob, "1/episodes/1/2/watched").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let pilot = serde_json::json!({"kind":"episode","show_tmdb_id":1,"show":"The Office","season":1,"number":1,"title":"Pilot"});
+        let diversity = serde_json::json!({"kind":"episode","show_tmdb_id":1,"show":"The Office","season":1,"number":2,"title":"Diversity Day"});
+        let zulu =
+            serde_json::json!({"kind":"movie","tmdb_id":11,"title":"Zulu Movie","year":2021});
+        assert_eq!(
+            call_tool(&fx, &alice_secret, "watched", None).await,
+            serde_json::json!({"items":[pilot, zulu]})
+        );
+        assert_eq!(
+            call_tool(&fx, &bob_secret, "watched", None).await,
+            serde_json::json!({"items":[diversity]})
+        );
+        let reply = rpc_call(
+            &fx,
+            &alice_secret,
+            "tools/call",
+            serde_json::json!({"name":"watched","arguments":{"cursor":"x"}}),
+        )
+        .await;
+        assert_eq!(rpc_error_of(&reply).0, -32602);
+    }
+
+    #[tokio::test]
+    async fn assistant_validates_arguments_before_reading_and_hides_store_errors() {
+        let fx = fixture().await;
+        let secret = assistant_token(&fx, ALICE).await;
+        fx.shows.down.store(true, Ordering::Relaxed);
+        let call = |arguments: serde_json::Value| {
+            rpc_call(
+                &fx,
+                &secret,
+                "tools/call",
+                serde_json::json!({"name":"watched","arguments":arguments}),
+            )
+        };
+        for (arguments, message) in [
+            (serde_json::json!({"cursor":"x"}), "invalid cursor"),
+            (serde_json::json!({"cursor":7}), "invalid cursor"),
+            (serde_json::json!([]), "invalid arguments"),
+        ] {
+            let reply = call(arguments.clone()).await;
+            assert_eq!(rpc_error_of(&reply), (-32602, message), "{arguments}");
+        }
+        let reply = call(serde_json::json!({})).await;
+        assert_eq!(rpc_error_of(&reply), (-32603, "internal error"));
+        assert_eq!(
+            reply,
+            serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}})
+        );
     }
 
     #[tokio::test]
