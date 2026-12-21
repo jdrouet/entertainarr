@@ -14,6 +14,10 @@ _Avoid_: root, owner, superuser
 A household member with their own sign-in, created by the Admin.
 _Avoid_: account, member, profile
 
+**Access token**:
+A secret a User creates so their AI assistant can act as them at the assistant endpoint.
+_Avoid_: API key, PAT
+
 ### Catalogue
 
 **Show**:
