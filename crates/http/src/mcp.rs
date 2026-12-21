@@ -8,14 +8,14 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use entertainarr_core::{
-    AccessTokenStore, AccessTokens, AlbumState, ArtistStore, Artists, EpisodeStatus, Error,
-    Indexer, Metadata, MovieStatus, MovieStore, MovieWatching, MusicMetadata, Principal, ShowStore,
-    Subscriptions, TorrentClient, WatchedStore, Watching,
+    AccessTokenStore, AccessTokens, AirDate, AlbumState, ArtistStore, Artists, EpisodeStatus,
+    Error, Indexer, Metadata, MovieStatus, MovieStore, MovieWatching, Movies, MusicMetadata, Pause,
+    PersonStore, Principal, ShowStore, Subscriptions, TorrentClient, WatchedStore, Watching,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{error, internal_error};
+use super::{SharedMovies, error, internal_error};
 
 const BODY_LIMIT: usize = 64 * 1024;
 const SUPPORTED_VERSIONS: [&str; 2] = ["2025-06-18", "2025-03-26"];
@@ -41,18 +41,20 @@ pub(crate) async fn mcp<
     S: AccessTokenStore,
     M: Metadata,
     T: ShowStore,
-    V: MovieStore,
+    V: MovieStore + PersonStore,
     W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
     A: MusicMetadata,
     R: ArtistStore,
+    P: Pause + Clone,
 >(
     Extension(tokens): Extension<Arc<AccessTokens<S>>>,
     Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
     Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
     Extension(movie_watching): Extension<Arc<MovieWatching<V, W, I, C>>>,
     Extension(artists): Extension<Arc<Artists<A, R>>>,
+    Extension(movies): Extension<SharedMovies<M, V, I, C, P>>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -96,6 +98,7 @@ pub(crate) async fn mcp<
                         &watching,
                         &movie_watching,
                         &artists,
+                        &movies,
                     )
                     .await
                 }
@@ -136,6 +139,7 @@ fn tools_list() -> Value {
         })
     };
     json!({"tools": [
+        tool("subscriptions", "The household's Subscriptions: Shows, Movies, People and Artists."),
         tool("watched", "The Episodes and Movies the signed-in User marked as Watched."),
         tool("library", "The Albums, Episodes and Movies in the Library."),
     ]})
@@ -144,12 +148,13 @@ fn tools_list() -> Value {
 async fn call_tool<
     M: Metadata,
     T: ShowStore,
-    V: MovieStore,
+    V: MovieStore + PersonStore,
     W: WatchedStore,
     I: Indexer,
     C: TorrentClient,
     A: MusicMetadata,
     R: ArtistStore,
+    P: Pause + Clone,
 >(
     params: &Value,
     principal: &Principal,
@@ -157,10 +162,11 @@ async fn call_tool<
     watching: &Watching<T, W, I, C>,
     movie_watching: &MovieWatching<V, W, I, C>,
     artists: &Artists<A, R>,
+    movies: &Movies<M, V, I, C, P>,
 ) -> Result<Value, RpcError> {
     const INTERNAL: RpcError = (-32603, "internal error");
     let name = params.get("name").and_then(Value::as_str);
-    if !matches!(name, Some("watched" | "library")) {
+    if !matches!(name, Some("subscriptions" | "watched" | "library")) {
         return Err((-32602, "unknown tool"));
     }
     let arguments = match params.get("arguments") {
@@ -175,15 +181,74 @@ async fn call_tool<
         }
         Some(_) => return Err((-32602, "invalid cursor")),
     };
-    let items = if name == Some("library") {
-        library(principal, subscriptions, watching, movie_watching, artists).await
-    } else {
-        watched(principal, subscriptions, watching, movie_watching).await
+    let items = match name {
+        Some("subscriptions") => {
+            household_subscriptions(principal, subscriptions, movie_watching, artists, movies).await
+        }
+        Some("library") => {
+            library(principal, subscriptions, watching, movie_watching, artists).await
+        }
+        _ => watched(principal, subscriptions, watching, movie_watching).await,
     }
     .map_err(|_| INTERNAL)?;
     let page = page(items, start, PAGE_SIZE);
     let text = serde_json::to_string(&page).map_err(|_| INTERNAL)?;
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
+}
+
+async fn household_subscriptions<
+    M: Metadata,
+    T: ShowStore,
+    V: MovieStore + PersonStore,
+    W: WatchedStore,
+    I: Indexer,
+    C: TorrentClient,
+    A: MusicMetadata,
+    R: ArtistStore,
+    P: Pause + Clone,
+>(
+    principal: &Principal,
+    subscriptions: &Subscriptions<M, T, I, C>,
+    movie_watching: &MovieWatching<V, W, I, C>,
+    artists: &Artists<A, R>,
+    movies: &Movies<M, V, I, C, P>,
+) -> Result<Vec<Item>, Error> {
+    let mut items: Vec<Item> = subscriptions
+        .list()
+        .await?
+        .into_iter()
+        .map(|s| Item::Show {
+            tmdb_id: s.id.get(),
+            year: s.first_air_date.map(AirDate::year),
+            title: s.title,
+        })
+        .collect();
+    items.extend(
+        movie_watching
+            .movies(principal)
+            .await?
+            .into_iter()
+            .map(|m| Item::Movie {
+                tmdb_id: m.movie.summary.id.get(),
+                year: m.movie.year(),
+                title: m.movie.summary.title,
+            }),
+    );
+    items.extend(
+        movies
+            .subscribed_people()
+            .await?
+            .into_iter()
+            .map(|(id, name)| Item::Person {
+                tmdb_id: id.get(),
+                name,
+            }),
+    );
+    items.extend(artists.list().await?.into_iter().map(|a| Item::Artist {
+        mbid: a.id.as_str().to_owned(),
+        name: a.name,
+    }));
+    Ok(items)
 }
 
 // ponytail: full read per page; push offsets into the stores if a large Library makes it slow.
@@ -325,6 +390,19 @@ enum Item {
         tmdb_id: u32,
         title: String,
         year: Option<u16>,
+    },
+    Show {
+        tmdb_id: u32,
+        title: String,
+        year: Option<u16>,
+    },
+    Person {
+        tmdb_id: u32,
+        name: String,
+    },
+    Artist {
+        mbid: String,
+        name: String,
     },
 }
 

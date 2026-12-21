@@ -566,7 +566,7 @@ pub fn router<
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
         .nest("/api", api)
-        .route("/mcp", any(mcp::mcp::<S, M, T, V, W, I, C, A, R>))
+        .route("/mcp", any(mcp::mcp::<S, M, T, V, W, I, C, A, R, P>))
         .fallback_service(web)
         .layer(Extension(access_tokens))
         .layer(Extension(subscriptions))
@@ -5183,7 +5183,10 @@ mod tests {
         let reply = rpc_call(&fx, &secret, "tools/list", serde_json::json!({})).await;
         let tools = reply["result"]["tools"].as_array().expect("tools");
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, [Some("watched"), Some("library")]);
+        assert_eq!(
+            names,
+            [Some("subscriptions"), Some("watched"), Some("library")]
+        );
         for tool in tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
         }
@@ -5302,6 +5305,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assistant_lists_the_households_subscriptions_with_name_and_year() {
+        let fx = fixture().await;
+        let admin = sign_in(&fx).await;
+        let bob_login = r#"{"username":"bob","password":"bob pw"}"#;
+        let r = send(
+            &fx.app,
+            "POST",
+            "/api/users",
+            &json_headers(&admin),
+            bob_login,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let secret = assistant_token(&fx, ALICE).await;
+        let alice = sign_in_with(&fx, ALICE).await;
+        let alice = json_headers(&alice);
+        let bob = sign_in_with(&fx, bob_login).await;
+        let bob = json_headers(&bob);
+        assert_eq!(
+            subscribe_to(&fx, &alice, 1).await.status,
+            StatusCode::CREATED
+        );
+        let r = subscribe_to_movie_id(&fx, &alice, 11).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = subscribe_to_person_id(&fx, &alice, 21).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = subscribe_to_artist_id(&fx, &bob, mbid(31).as_str()).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let items = [
+            serde_json::json!({"kind":"show","tmdb_id":1,"title":"The Office","year":2005}),
+            serde_json::json!({"kind":"movie","tmdb_id":12,"title":"Alpha Movie","year":2098}),
+            serde_json::json!({"kind":"movie","tmdb_id":11,"title":"Zulu Movie","year":2021}),
+            serde_json::json!({"kind":"person","tmdb_id":21,"name":"Stub Director"}),
+            serde_json::json!({"kind":"artist","mbid":"00000000-0000-4000-8000-000000000031","name":"Alpha Solo"}),
+        ];
+        assert_eq!(
+            call_tool(&fx, &secret, "subscriptions", None).await,
+            serde_json::json!({"items":items})
+        );
+    }
+
+    #[tokio::test]
     async fn assistant_pages_a_large_library() {
         let fx = fixture().await;
         let secret = assistant_token(&fx, ALICE).await;
@@ -5340,12 +5385,12 @@ mod tests {
         let fx = fixture().await;
         let secret = assistant_token(&fx, ALICE).await;
         fx.shows.down.store(true, Ordering::Relaxed);
-        let call = |arguments: serde_json::Value| {
+        let call = |name: &str, arguments: serde_json::Value| {
             rpc_call(
                 &fx,
                 &secret,
                 "tools/call",
-                serde_json::json!({"name":"watched","arguments":arguments}),
+                serde_json::json!({"name":name,"arguments":arguments}),
             )
         };
         for (arguments, message) in [
@@ -5353,15 +5398,18 @@ mod tests {
             (serde_json::json!({"cursor":7}), "invalid cursor"),
             (serde_json::json!([]), "invalid arguments"),
         ] {
-            let reply = call(arguments.clone()).await;
+            let reply = call("watched", arguments.clone()).await;
             assert_eq!(rpc_error_of(&reply), (-32602, message), "{arguments}");
         }
-        let reply = call(serde_json::json!({})).await;
-        assert_eq!(rpc_error_of(&reply), (-32603, "internal error"));
-        assert_eq!(
-            reply,
-            serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}})
-        );
+        for name in ["subscriptions", "watched", "library"] {
+            let reply = call(name, serde_json::json!({})).await;
+            assert_eq!(rpc_error_of(&reply), (-32603, "internal error"), "{name}");
+            assert_eq!(
+                reply,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
