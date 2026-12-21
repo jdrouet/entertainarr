@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session, user, Show, sonarr Migration, Movie, Person, Artist, Watched and schedule ports.
+//! SQLite adapter for the core session, user, access token, Show, sonarr Migration, Movie, Person, Artist, Watched and schedule ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -7,12 +7,12 @@
 use std::path::Path;
 
 use entertainarr_core::{
-    AirDate, Album, AlbumState, AlbumStore, Artist, ArtistStore, ArtistSummary, CountryCode,
-    Episode, EpisodeNumber, Error as CoreError, InfoHash, Job, LastSearch, LidarrMigrationStore,
-    Movie, MovieStore, MovieSummary, MusicBrainzId, PasswordHash, PersonStore,
-    RadarrMigrationStore, ScheduleStore, SearchOutcome, SeasonNumber, Session, SessionStore, Show,
-    ShowStore, ShowSummary, SonarrMigrationStore, TmdbId, User, UserId, UserStore, Username,
-    WatchedStore,
+    AccessToken, AccessTokenId, AccessTokenStore, AirDate, Album, AlbumState, AlbumStore, Artist,
+    ArtistStore, ArtistSummary, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash,
+    Job, LastSearch, LidarrMigrationStore, Movie, MovieStore, MovieSummary, MusicBrainzId,
+    PasswordHash, PersonStore, RadarrMigrationStore, ScheduleStore, SearchOutcome, SeasonNumber,
+    Session, SessionStore, Show, ShowStore, ShowSummary, SonarrMigrationStore, TmdbId, TokenName,
+    User, UserId, UserStore, Username, WatchedStore,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -159,6 +159,75 @@ impl UserStore for Sqlite {
             .await
             .map(|result| result.rows_affected() > 0)
             .map_err(|_| CoreError::Store)
+    }
+}
+
+impl AccessTokenStore for Sqlite {
+    async fn insert_access_token(
+        &self,
+        user: UserId,
+        name: &TokenName,
+        token_hash: &[u8],
+        created_at: i64,
+    ) -> Result<AccessTokenId, CoreError> {
+        sqlx::query(
+            "INSERT INTO access_tokens (user_id, name, token_hash, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(user.get())
+        .bind(name.as_str())
+        .bind(token_hash)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map(|result| AccessTokenId::new(result.last_insert_rowid()))
+        .map_err(|_| CoreError::Store)
+    }
+
+    async fn access_tokens(&self, user: UserId) -> Result<Vec<AccessToken>, CoreError> {
+        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT id, name, created_at FROM access_tokens WHERE user_id = ?1 \
+             ORDER BY created_at, id",
+        )
+        .bind(user.get())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| CoreError::Store)?;
+        rows.into_iter()
+            .map(|(id, name, created_at)| {
+                Ok(AccessToken {
+                    id: AccessTokenId::new(id),
+                    name: TokenName::new(&name).map_err(|_| CoreError::Store)?,
+                    created_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_access_token(
+        &self,
+        user: UserId,
+        id: AccessTokenId,
+    ) -> Result<bool, CoreError> {
+        sqlx::query("DELETE FROM access_tokens WHERE id = ?1 AND user_id = ?2")
+            .bind(id.get())
+            .bind(user.get())
+            .execute(&self.pool)
+            .await
+            .map(|result| result.rows_affected() > 0)
+            .map_err(|_| CoreError::Store)
+    }
+
+    async fn find_access_token(&self, token_hash: &[u8]) -> Result<Option<User>, CoreError> {
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT u.id, u.username FROM access_tokens t \
+             JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| CoreError::Store)?;
+        row.map(|(id, name)| user_from(id, name)).transpose()
     }
 }
 
@@ -1506,8 +1575,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 18);
-        assert_eq!(succeeded, 18);
+        assert_eq!(applied, 19);
+        assert_eq!(succeeded, 19);
     }
 
     #[tokio::test]
@@ -1615,6 +1684,157 @@ mod tests {
             .await
             .expect("raw delete");
         assert_eq!(store.find(&[1; 32]).await.expect("lookup"), None);
+    }
+
+    fn token_name(name: &str) -> TokenName {
+        TokenName::new(name).expect("token name")
+    }
+
+    #[tokio::test]
+    async fn access_token_resolves_to_its_owner_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        let name = token_name("assistant");
+        for (user, hash) in [(bob, [2; 32]), (alice, [1; 32]), (alice, [4; 32])] {
+            store
+                .insert_access_token(user, &name, &hash, 10)
+                .await
+                .expect("insert");
+        }
+        let owner = |id, name| {
+            Some(User {
+                id,
+                username: username(name),
+            })
+        };
+        let found = store.find_access_token(&[1; 32]).await.expect("lookup");
+        assert_eq!(found, owner(alice, "alice"));
+        let found = store.find_access_token(&[2; 32]).await.expect("lookup");
+        assert_eq!(found, owner(bob, "bob"));
+        assert_eq!(
+            store.find_access_token(&[3; 32]).await.expect("lookup"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn tokens_are_listed_for_their_owner_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        let name = token_name("assistant");
+        let mut ids = Vec::new();
+        for (user, hash) in [(alice, [1; 32]), (bob, [2; 32]), (alice, [3; 32])] {
+            let id = store
+                .insert_access_token(user, &name, &hash, 10)
+                .await
+                .expect("insert");
+            ids.push(id);
+        }
+        let listed =
+            |tokens: Vec<AccessToken>| tokens.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let tokens = store.access_tokens(alice).await.expect("alice");
+        assert_eq!(listed(tokens), [ids[0], ids[2]]);
+        let tokens = store.access_tokens(bob).await.expect("bob");
+        assert_eq!(listed(tokens), [ids[1]]);
+    }
+
+    #[tokio::test]
+    async fn revoking_needs_the_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        let id = store
+            .insert_access_token(alice, &token_name("assistant"), &[1; 32], 10)
+            .await
+            .expect("insert");
+        assert!(!store.delete_access_token(bob, id).await.expect("bob"));
+        assert!(
+            store
+                .find_access_token(&[1; 32])
+                .await
+                .expect("lookup")
+                .is_some()
+        );
+        assert!(store.delete_access_token(alice, id).await.expect("alice"));
+        assert_eq!(
+            store.find_access_token(&[1; 32]).await.expect("lookup"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn same_name_tokens_are_stored_and_revoked_separately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let name = token_name("assistant");
+        let first = store
+            .insert_access_token(alice, &name, &[1; 32], 20)
+            .await
+            .expect("first");
+        let second = store
+            .insert_access_token(alice, &name, &[2; 32], 10)
+            .await
+            .expect("second");
+        let listed =
+            |tokens: Vec<AccessToken>| tokens.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let tokens = store.access_tokens(alice).await.expect("list");
+        assert_eq!(listed(tokens), [second, first]);
+        assert!(
+            store
+                .delete_access_token(alice, first)
+                .await
+                .expect("delete")
+        );
+        let tokens = store.access_tokens(alice).await.expect("list");
+        assert_eq!(listed(tokens), [second]);
+    }
+
+    #[tokio::test]
+    async fn removing_a_user_deletes_only_their_access_tokens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        let bob = add(&store, "bob").await;
+        for (user, hash) in [(alice, [1; 32]), (alice, [2; 32]), (bob, [3; 32])] {
+            store
+                .insert_access_token(user, &token_name("assistant"), &hash, 10)
+                .await
+                .expect("insert");
+        }
+        let total = "SELECT COUNT(*) FROM access_tokens";
+        assert_eq!(count(&path, total).await, 3);
+        assert!(store.delete_user(alice).await.expect("delete"));
+        assert_eq!(count(&path, total).await, 1);
+        assert!(
+            store
+                .find_access_token(&[3; 32])
+                .await
+                .expect("lookup")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn access_token_of_vanished_user_is_not_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let alice = add(&store, "alice").await;
+        store
+            .insert_access_token(alice, &token_name("assistant"), &[1; 32], 10)
+            .await
+            .expect("insert");
+        raw_exec(&dir.path().join("db.sqlite"), "DELETE FROM users").await;
+        assert_eq!(
+            store.find_access_token(&[1; 32]).await.expect("lookup"),
+            None
+        );
     }
 
     #[tokio::test]
