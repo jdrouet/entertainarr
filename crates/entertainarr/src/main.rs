@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
-    Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports, Error,
-    IMPORT_INTERVAL_SECS, Job, LidarrMigration, MovieDownloads, MovieImports, MovieWatching,
+    AccessTokens, Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports,
+    Error, IMPORT_INTERVAL_SECS, Job, LidarrMigration, MovieDownloads, MovieImports, MovieWatching,
     Movies, Pause, REFRESH_INTERVAL_SECS, RadarrMigration, Schedule, ScheduleStore,
     SonarrMigration, Subscriptions, Watching, hash_password, import_completed, search_wanted,
 };
@@ -238,6 +238,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let admin = Admin::new(config.admin_username, config.admin_password_hash);
     let schedule = Arc::new(Schedule::new(store.clone(), now));
     let auth = Arc::new(Auth::new(admin, store.clone(), fill_random, now));
+    let access_tokens = Arc::new(AccessTokens::new(store.clone(), fill_random, now));
     let tmdb = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let tmdb_movies = Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?;
     let musicbrainz = MusicBrainz::new(&config.musicbrainz_base_url)?;
@@ -318,6 +319,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         router(
             auth,
+            access_tokens,
             subscriptions,
             movies,
             artists,
