@@ -15,15 +15,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    AirDate, AlbumState, ArtistStore, ArtistSummary, Artists, Auth, Download, Downloads,
-    EpisodeNumber, EpisodeStatus, EpisodeView, Error, Indexer, LidarrMigration,
-    LidarrMigrationReport, LidarrMigrationStore, LidarrSource, Metadata, MigrationRequest,
-    MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching, Movies, MusicBrainzId,
-    MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary, Principal, RadarrMigration,
-    RadarrMigrationReport, RadarrMigrationStore, RadarrSource, SESSION_TTL_SECS, SeasonNumber,
-    SessionStore, ShowStore, ShowSummary, SonarrMigration, SonarrMigrationReport,
-    SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, TmdbId, TorrentClient,
-    TvdbLookup, User, UserId, UserStore, WatchedStore, Watching,
+    AccessToken, AccessTokenId, AccessTokenStore, AccessTokens, AirDate, AlbumState, ArtistStore,
+    ArtistSummary, Artists, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView,
+    Error, Indexer, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore, LidarrSource,
+    Metadata, MigrationRequest, MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching,
+    Movies, MusicBrainzId, MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary,
+    Principal, RadarrMigration, RadarrMigrationReport, RadarrMigrationStore, RadarrSource,
+    SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary, SonarrMigration,
+    SonarrMigrationReport, SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, TmdbId,
+    TorrentClient, TvdbLookup, User, UserId, UserStore, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -54,6 +54,36 @@ impl From<&User> for UserBody {
             username: user.username.as_str().to_owned(),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct TokenForm {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct AccessTokenBody {
+    id: i64,
+    name: String,
+    created_at: i64,
+}
+
+impl From<&AccessToken> for AccessTokenBody {
+    fn from(token: &AccessToken) -> Self {
+        Self {
+            id: token.id.get(),
+            name: token.name.as_str().to_owned(),
+            created_at: token.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CreatedAccessTokenBody<'a> {
+    id: i64,
+    name: &'a str,
+    created_at: i64,
+    token: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -400,7 +430,9 @@ fn internal_error() -> Response {
 
 fn user_error(e: &Error) -> Response {
     match e {
-        Error::Forbidden | Error::NotAUser => error(StatusCode::FORBIDDEN, &e.to_string()),
+        Error::Forbidden | Error::NotAUser | Error::AdminHasNoAccessTokens => {
+            error(StatusCode::FORBIDDEN, &e.to_string())
+        }
         Error::UsernameTaken | Error::NotMarkable => error(StatusCode::CONFLICT, &e.to_string()),
         Error::EmptyUsername
         | Error::EmptyPassword
@@ -411,8 +443,11 @@ fn user_error(e: &Error) -> Response {
         | Error::RadarrRefused
         | Error::InvalidLidarr
         | Error::LidarrRefused
+        | Error::EmptyTokenName
+        | Error::TokenNameTooLong
         | Error::PathMapping => error(StatusCode::BAD_REQUEST, &e.to_string()),
         Error::UnknownUser
+        | Error::UnknownAccessToken
         | Error::UnknownShow
         | Error::UnknownMovie
         | Error::UnknownPerson
@@ -431,7 +466,7 @@ fn user_error(e: &Error) -> Response {
     reason = "one Arc per use case; the binary wires it once"
 )]
 pub fn router<
-    S: SessionStore + UserStore,
+    S: SessionStore + UserStore + AccessTokenStore,
     M: Metadata + TvdbLookup,
     T: ShowStore + SonarrMigrationStore,
     V: MovieStore + PersonStore + RadarrMigrationStore,
@@ -446,6 +481,7 @@ pub fn router<
     L: LidarrSource,
 >(
     auth: Arc<Auth<S>>,
+    access_tokens: Arc<AccessTokens<S>>,
     subscriptions: Arc<Subscriptions<M, T, I, C>>,
     movies: Arc<Movies<M, V, I, C, P>>,
     artists: Arc<Artists<A, R>>,
@@ -463,6 +499,11 @@ pub fn router<
         .route("/me", get(me))
         .route("/users", get(list_users::<S>).post(create_user::<S>))
         .route("/users/{id}", delete(remove_user::<S>))
+        .route(
+            "/access-tokens",
+            get(list_access_tokens::<S>).post(create_access_token::<S>),
+        )
+        .route("/access-tokens/{id}", delete(revoke_access_token::<S>))
         .route("/shows", get(search_shows::<M, T, I, C>))
         .route(
             "/subscriptions",
@@ -520,6 +561,7 @@ pub fn router<
         .route("/radarr-migration", post(migrate_from_radarr::<M, V, D>))
         .route("/lidarr-migration", post(migrate_from_lidarr::<A, R, L>))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") })
+        .layer(Extension(access_tokens))
         .layer(Extension(subscriptions))
         .layer(Extension(movies))
         .layer(Extension(artists))
@@ -705,6 +747,52 @@ async fn remove_user<S: SessionStore + UserStore>(
     UrlPath(id): UrlPath<i64>,
 ) -> Response {
     match auth.remove_user(&principal, UserId::new(id)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn list_access_tokens<S: AccessTokenStore>(
+    Extension(access_tokens): Extension<Arc<AccessTokens<S>>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    match access_tokens.list(&principal).await {
+        Ok(tokens) => {
+            Json(tokens.iter().map(AccessTokenBody::from).collect::<Vec<_>>()).into_response()
+        }
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn create_access_token<S: AccessTokenStore>(
+    Extension(access_tokens): Extension<Arc<AccessTokens<S>>>,
+    Extension(principal): Extension<Principal>,
+    Json(form): Json<TokenForm>,
+) -> Response {
+    match access_tokens.create(&principal, &form.name).await {
+        Ok((token, secret)) => (
+            StatusCode::CREATED,
+            Json(CreatedAccessTokenBody {
+                id: token.id.get(),
+                name: token.name.as_str(),
+                created_at: token.created_at,
+                token: secret.as_str(),
+            }),
+        )
+            .into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn revoke_access_token<S: AccessTokenStore>(
+    Extension(access_tokens): Extension<Arc<AccessTokens<S>>>,
+    Extension(principal): Extension<Principal>,
+    UrlPath(id): UrlPath<i64>,
+) -> Response {
+    match access_tokens
+        .revoke(&principal, AccessTokenId::new(id))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => user_error(&e),
     }
@@ -1200,7 +1288,7 @@ mod tests {
         Episode, EpisodeQuery, InfoHash, LastSearch, LidarrAlbum, LidarrArtist, Movie,
         MovieDownloads, MovieQuery, MovieStore, MovieSummary, PasswordHash, Person, PersonSummary,
         RadarrMovie, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, SonarrFile,
-        SonarrShow, Torrent, TvdbId, User, UserId, Username, hash_password,
+        SonarrShow, TokenName, Torrent, TvdbId, User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -1211,11 +1299,66 @@ mod tests {
 
     type Rows = Arc<Mutex<HashMap<Vec<u8>, (i64, Option<UserId>)>>>;
     type Users = Arc<Mutex<Vec<(User, String)>>>;
+    type Tokens = Arc<Mutex<Vec<(AccessToken, UserId, Vec<u8>)>>>;
 
     #[derive(Clone, Default)]
     struct Fake {
         rows: Rows,
         users: Users,
+        tokens: Tokens,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "fakes keep the async signature of the port"
+    )]
+    impl AccessTokenStore for Fake {
+        async fn insert_access_token(
+            &self,
+            user: UserId,
+            name: &TokenName,
+            token_hash: &[u8],
+            created_at: i64,
+        ) -> Result<AccessTokenId, Error> {
+            let mut tokens = self.tokens.lock().expect("lock");
+            let id = AccessTokenId::new(tokens.last().map_or(1, |(t, _, _)| t.id.get() + 1));
+            let token = AccessToken {
+                id,
+                name: name.clone(),
+                created_at,
+            };
+            tokens.push((token, user, token_hash.to_vec()));
+            Ok(id)
+        }
+        async fn access_tokens(&self, user: UserId) -> Result<Vec<AccessToken>, Error> {
+            let tokens = self.tokens.lock().expect("lock");
+            Ok(tokens
+                .iter()
+                .filter(|(_, owner, _)| *owner == user)
+                .map(|(t, _, _)| t.clone())
+                .collect())
+        }
+        async fn delete_access_token(
+            &self,
+            user: UserId,
+            id: AccessTokenId,
+        ) -> Result<bool, Error> {
+            let mut tokens = self.tokens.lock().expect("lock");
+            let before = tokens.len();
+            tokens.retain(|(t, owner, _)| !(*owner == user && t.id == id));
+            Ok(tokens.len() < before)
+        }
+        async fn find_access_token(&self, token_hash: &[u8]) -> Result<Option<User>, Error> {
+            let tokens = self.tokens.lock().expect("lock");
+            let Some((_, owner, _)) = tokens.iter().find(|(_, _, h)| h == token_hash) else {
+                return Ok(None);
+            };
+            let users = self.users.lock().expect("lock");
+            Ok(users
+                .iter()
+                .find(|(u, _)| u.id == *owner)
+                .map(|(u, _)| u.clone()))
+        }
     }
 
     #[expect(
@@ -2331,6 +2474,14 @@ mod tests {
             .await
             .expect("seed alice");
         let rows = Arc::clone(&store.rows);
+        let access_tokens = AccessTokens::new(
+            store.clone(),
+            |b| {
+                b.fill(COUNTER.fetch_add(1, Ordering::Relaxed));
+                Ok(())
+            },
+            || 1_000_000,
+        );
         let auth = Auth::new(
             admin,
             store,
@@ -2400,6 +2551,7 @@ mod tests {
         Fixture {
             app: router(
                 Arc::new(auth),
+                Arc::new(access_tokens),
                 Arc::new(subscriptions),
                 Arc::new(movies),
                 artists(&metadata_down, &artist_store),
@@ -2609,6 +2761,8 @@ mod tests {
             "/api/sign-in/extra",
             "/api/sign-out",
             "/api/users",
+            "/api/access-tokens",
+            "/api/access-tokens/1",
             "/api/shows",
             "/api/subscriptions",
             "/api/subscriptions/1",
@@ -2735,7 +2889,12 @@ mod tests {
         let fx = fixture().await;
         let cookie = sign_in(&fx).await;
         let unsafe_methods = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-        for path in ["/api/nope", "/api/sign-out", "/api/users"] {
+        for path in [
+            "/api/nope",
+            "/api/sign-out",
+            "/api/users",
+            "/api/access-tokens",
+        ] {
             for method in unsafe_methods {
                 for content_type in [
                     Some("application/x-www-form-urlencoded"),
@@ -4626,6 +4785,112 @@ mod tests {
         assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
         let r = subscribe_to_artist_id(&fx, &headers, mbid(31).as_str()).await;
         assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, down));
+    }
+
+    async fn create_token(fx: &Fixture, headers: &[(&str, &str)], name: &str) -> Reply {
+        let body = format!(r#"{{"name":"{name}"}}"#);
+        send(&fx.app, "POST", "/api/access-tokens", headers, &body).await
+    }
+
+    fn secret_of(r: &Reply) -> String {
+        let (_, rest) = r.body.split_once(r#""token":""#).expect("token field");
+        rest.split('"').next().expect("token").to_owned()
+    }
+
+    #[tokio::test]
+    async fn user_creates_lists_and_revokes_access_tokens() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        let r = create_token(&fx, &headers, "assistant").await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let secret = secret_of(&r);
+        assert!(
+            secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{secret}"
+        );
+        let listed = send(&fx.app, "GET", "/api/access-tokens", &headers, "").await;
+        assert_eq!(listed.status, StatusCode::OK);
+        assert_eq!(
+            listed.body,
+            r#"[{"id":1,"name":"assistant","created_at":1000000}]"#
+        );
+        assert!(!listed.body.contains(&secret));
+        let r = send(&fx.app, "DELETE", "/api/access-tokens/1", &headers, "").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let listed = send(&fx.app, "GET", "/api/access-tokens", &headers, "").await;
+        assert_eq!(listed.body, "[]");
+        let r = send(&fx.app, "DELETE", "/api/access-tokens/1", &headers, "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn user_cannot_revoke_another_users_token() {
+        let fx = fixture().await;
+        let admin = sign_in(&fx).await;
+        let body = r#"{"username":"bob","password":"bob pw"}"#;
+        let r = send(&fx.app, "POST", "/api/users", &json_headers(&admin), body).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let alice = sign_in_with(&fx, ALICE).await;
+        let alice = json_headers(&alice);
+        let bob = sign_in_with(&fx, body).await;
+        let bob = json_headers(&bob);
+        let r = create_token(&fx, &alice, "assistant").await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let r = send(&fx.app, "DELETE", "/api/access-tokens/1", &bob, "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        let listed = send(&fx.app, "GET", "/api/access-tokens", &alice, "").await;
+        assert!(
+            listed.body.contains(r#""name":"assistant""#),
+            "{}",
+            listed.body
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_has_no_access_tokens() {
+        let fx = fixture().await;
+        let cookie = sign_in(&fx).await;
+        let headers = json_headers(&cookie);
+        let denied = r#"{"error":"only a User has access tokens"}"#;
+        let r = send(&fx.app, "GET", "/api/access-tokens", &headers, "").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::FORBIDDEN, denied));
+        let r = create_token(&fx, &headers, "assistant").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::FORBIDDEN, denied));
+    }
+
+    #[tokio::test]
+    async fn token_name_must_be_1_to_100_chars() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        for name in [" ".to_owned(), "a".repeat(101)] {
+            let r = create_token(&fx, &headers, &name).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{} chars", name.len());
+        }
+        let r = create_token(&fx, &headers, &"a".repeat(100)).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn access_token_does_not_sign_in_to_api_or_pages() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let r = create_token(&fx, &json_headers(&cookie), "assistant").await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let secret = secret_of(&r);
+        let bearer = format!("Bearer {secret}");
+        let bearer = [("authorization", bearer.as_str())];
+        for path in ["/api/me", "/api/access-tokens"] {
+            let r = send(&fx.app, "GET", path, &bearer, "").await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let r = send(&fx.app, "GET", "/", &bearer, "").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        assert_eq!(r.headers[LOCATION], "/sign-in");
+        let forged = format!("entertainarr_session={secret}");
+        let r = send(&fx.app, "GET", "/api/me", &[("cookie", &forged)], "").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
