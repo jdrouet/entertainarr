@@ -122,6 +122,48 @@ Every other Album of a migrated Artist, including Albums lidarr did not monitor,
 
 The run asks MusicBrainz about each Artist that has a MusicBrainz id, is not yet subscribed under that id, and is not listed above for its file paths or folders, at most one request a second: one request for an id MusicBrainz does not know, and two or more for an Artist it knows. A reverse proxy with a short timeout may cut a long run; running it again resumes. An Artist that MusicBrainz stores under another id is asked about again on every run.
 
+## Switching over from sonarr, radarr and lidarr
+
+Switch over once the three migrations above have run and you have read each report of what was not migrated. Items in those lists stay in the *arr app only, so deal with them first or accept that they are not migrated.
+
+entertainarr imports only the downloads it sent itself. It ignores any download that sonarr, radarr or lidarr started, and the *arr apps do not import downloads once they stop.
+
+1. Wait until the sonarr, radarr and lidarr download queues are empty and each app has imported its files.
+2. Run each migration once more, while the *arr apps still run, because the migration reads from them. A re-run duplicates nothing and adds what each *arr app gained since the last run.
+3. Stop and remove the three containers. Do this before you edit the compose file, because compose cannot name a service that the file no longer lists.
+
+   ```sh
+   docker compose stop sonarr radarr lidarr
+   docker compose rm -f sonarr radarr lidarr
+   ```
+
+   Then remove the three services from the compose file. Keep a copy of their definitions for rollback.
+
+4. Archive each config and data folder. Keep the archives and never delete them. These steps assume bind-mounted folders, not named volumes. `<parent>` is the absolute path of the folder's parent directory, and `<name>` is the folder's name.
+
+   ```sh
+   tar -czf <archive>.tar.gz -C <parent> <name>
+   ```
+
+From then on, entertainarr finds new Episodes, Movies and Albums without the *arr apps. It refreshes them from TMDB and MusicBrainz once a day, and by default every 6 hours it searches each Wanted item that it has not already sent to the torrent client.
+
+Leave prowlarr, Jellyfin and samba running. entertainarr searches releases through prowlarr and refuses to start without `[prowlarr]`. You can remove or disable the sonarr, radarr and lidarr connections in prowlarr (Settings, Apps). Add them back if you roll back.
+
+### Rollback
+
+1. Extract each archive into the parent directory it came from. `<archive>` is an archive from step 4.
+
+   ```sh
+   tar -xzf <archive>.tar.gz -C <parent>
+   ```
+
+2. Put the three services back in the compose file with their original settings.
+3. Start them:
+
+   ```sh
+   docker compose up -d sonarr radarr lidarr
+   ```
+
 ## Docker
 
 CI publishes `ghcr.io/jdrouet/entertainarr` for `linux/amd64` and `linux/arm64` on every push to `main`, with the tags `latest` and the commit SHA. Both tags point to one multi-arch manifest, so `docker pull` takes the native image. The image reads `/config/entertainarr.toml`, listens on port 8080 and keeps the SQLite database in `/data`. `/data` must be a local disk, never the rclone mount (ADR-0004).
