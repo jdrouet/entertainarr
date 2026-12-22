@@ -111,14 +111,10 @@ impl QBittorrent {
     async fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
-        key: &str,
-        hash: &InfoHash,
+        query: &[(&str, &str)],
         cookie: Option<HeaderValue>,
     ) -> Result<T, CoreError> {
-        let request = self
-            .client
-            .get(self.url(path))
-            .query(&[(key, hash.as_str())]);
+        let request = self.client.get(self.url(path)).query(query);
         let response = with_cookie(request, cookie)
             .send()
             .await
@@ -135,6 +131,14 @@ fn with_cookie(request: RequestBuilder, cookie: Option<HeaderValue>) -> RequestB
         Some(cookie) => request.header(COOKIE, cookie),
         None => request,
     }
+}
+
+/// Whether a listed torrent is the wanted one. A hybrid's torrent ID is not its v1 hash, and older
+/// clients send no `infohash_v1`.
+fn is_torrent(infohash_v1: &str, id: &str, wanted: &InfoHash) -> bool {
+    [infohash_v1, id]
+        .iter()
+        .any(|hash| InfoHash::parse(hash).as_ref() == Some(wanted))
 }
 
 impl TorrentClient for QBittorrent {
@@ -173,46 +177,34 @@ impl TorrentClient for QBittorrent {
             return Ok(Vec::new());
         }
         let cookie = self.login().await.map_err(|()| CoreError::TorrentClient)?;
-        let wanted = hashes
-            .iter()
-            .map(InfoHash::as_str)
-            .collect::<Vec<_>>()
-            .join("|");
-        let request = self
-            .client
-            .get(self.url("api/v2/torrents/info"))
-            .query(&[("hashes", wanted)]);
-        let response = with_cookie(request, cookie)
-            .send()
-            .await
-            .map_err(|_| CoreError::TorrentClient)?;
-        if !response.status().is_success() {
-            return Err(CoreError::TorrentClient);
-        }
-        let entries: Vec<Entry> = response
-            .json()
-            .await
-            .map_err(|_| CoreError::TorrentClient)?;
+        // The `hashes` filter only matches torrent IDs, so it would omit hybrids.
+        // ponytail: lists every torrent; filter and fall back if a client holds thousands.
+        let entries: Vec<Entry> = self.get_json("api/v2/torrents/info", &[], cookie).await?;
         Ok(entries
             .into_iter()
-            .filter_map(Entry::into_progress)
-            .filter(|(hash, _)| hashes.contains(hash))
+            .filter_map(|entry| {
+                let hash = hashes
+                    .iter()
+                    .find(|hash| is_torrent(&entry.infohash_v1, &entry.hash, hash))?;
+                Some((hash.clone(), entry.percent()))
+            })
             .collect())
     }
 
     async fn files(&self, hash: &InfoHash) -> Result<Vec<DownloadedFile>, CoreError> {
         let cookie = self.login().await.map_err(|()| CoreError::TorrentClient)?;
         let torrents: Vec<InfoEntry> = self
-            .get_json("api/v2/torrents/info", "hashes", hash, cookie.clone())
+            .get_json("api/v2/torrents/info", &[], cookie.clone())
             .await?;
-        let save_path = torrents
+        let torrent = torrents
             .into_iter()
-            .find(|torrent| InfoHash::parse(&torrent.hash).as_ref() == Some(hash))
-            .map(|torrent| PathBuf::from(torrent.save_path))
+            .find(|torrent| is_torrent(&torrent.infohash_v1, &torrent.hash, hash))
+            .ok_or(CoreError::TorrentClient)?;
+        let save_path = Some(PathBuf::from(torrent.save_path))
             .filter(|path| path.is_absolute())
             .ok_or(CoreError::TorrentClient)?;
         let listed: Vec<ListedFile> = self
-            .get_json("api/v2/torrents/files", "hash", hash, cookie)
+            .get_json("api/v2/torrents/files", &[("hash", &torrent.hash)], cookie)
             .await?;
         listed
             .into_iter()
@@ -237,6 +229,8 @@ impl TorrentClient for QBittorrent {
 #[derive(Deserialize)]
 struct InfoEntry {
     hash: String,
+    #[serde(default)]
+    infohash_v1: String,
     save_path: String,
 }
 
@@ -250,18 +244,19 @@ struct ListedFile {
 #[derive(Deserialize)]
 struct Entry {
     hash: String,
+    #[serde(default)]
+    infohash_v1: String,
     progress: f64,
 }
 
 impl Entry {
-    fn into_progress(self) -> Option<(InfoHash, u8)> {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to 0..=100 first"
-        )]
-        let percent = (self.progress * 100.0).floor().clamp(0.0, 100.0) as u8;
-        Some((InfoHash::parse(&self.hash)?, percent))
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..=100 first"
+    )]
+    fn percent(&self) -> u8 {
+        (self.progress * 100.0).floor().clamp(0.0, 100.0) as u8
     }
 }
 
@@ -466,7 +461,7 @@ mod tests {
         let result = within(stub.client(None).progress(&hashes)).await;
         let seen = stub.finish();
         assert_eq!(seen.len(), 1);
-        assert!(seen[0].target().starts_with("/api/v2/torrents/info?"));
+        assert_eq!(seen[0].target(), "/api/v2/torrents/info");
         assert_eq!(seen[0].header("cookie"), None);
         result.expect("progress");
     }
@@ -570,13 +565,19 @@ mod tests {
         let expected = [(A, 42), (B, 99), (C, 100), (E, 0), (F, 100)]
             .map(|(hash, percent)| (InfoHash::parse(hash).expect("hash"), percent));
         assert_eq!(found, expected);
-        let seen = stub.finish();
-        let url = Url::parse(&format!("http://stub{}", seen[0].target())).expect("url");
-        let sent = url
-            .query_pairs()
-            .find(|(key, _)| key == "hashes")
-            .expect("hashes");
-        assert_eq!(sent.1, format!("{A}|{B}|{C}|{E}|{F}"));
+        stub.finish();
+    }
+
+    #[tokio::test]
+    async fn hybrid_torrent_is_reported_under_its_v1_hash() {
+        let reply = format!(r#"[{{"hash":"{B}","infohash_v1":"{A}","progress":0.5}}]"#);
+        let stub = stub(vec![ok(&reply)]).await;
+        let hashes = [InfoHash::parse(A).expect("hash")];
+        let found = within(stub.client(None).progress(&hashes))
+            .await
+            .expect("progress");
+        assert_eq!(found, [(InfoHash::parse(A).expect("hash"), 50)]);
+        assert_eq!(stub.finish()[0].target(), "/api/v2/torrents/info");
     }
 
     #[tokio::test]
@@ -671,10 +672,7 @@ mod tests {
         let seen = stub.finish();
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].target(), LOGIN);
-        assert_eq!(
-            seen[1].target(),
-            format!("/api/v2/torrents/info?hashes={A}")
-        );
+        assert_eq!(seen[1].target(), "/api/v2/torrents/info");
         assert_eq!(seen[2].target(), format!("/api/v2/torrents/files?hash={A}"));
         for request in &seen[1..] {
             assert_eq!(request.header("cookie"), Some("QBT_SID_8080=abc"));
@@ -685,6 +683,16 @@ mod tests {
             size,
         };
         assert_eq!(found, [file("show/ep.mkv", 7), file("ep.srt", 3)]);
+    }
+
+    #[tokio::test]
+    async fn files_of_a_hybrid_torrent_are_read_by_its_torrent_id() {
+        let reply = format!(r#"[{{"hash":"{B}","infohash_v1":"{A}","save_path":"/data/dl"}}]"#);
+        let stub = stub(vec![ok(&reply), listing(&[("a.mkv", 1, 1.0)])]).await;
+        let found = files_of(&stub, None).await.expect("files");
+        let seen = stub.finish();
+        assert_eq!(seen[1].target(), format!("/api/v2/torrents/files?hash={B}"));
+        assert_eq!(found.len(), 1);
     }
 
     #[tokio::test]
@@ -736,7 +744,7 @@ mod tests {
         let result = files_of(&stub, None).await;
         let seen = stub.finish();
         assert_eq!(seen.len(), 2);
-        assert!(seen[0].target().starts_with("/api/v2/torrents/info?"));
+        assert_eq!(seen[0].target(), "/api/v2/torrents/info");
         assert_eq!(seen[0].header("cookie"), None);
         assert_eq!(seen[1].header("cookie"), None);
         assert_eq!(result.expect("files"), Vec::new());

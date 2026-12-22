@@ -20,6 +20,8 @@ TORRENT = b"d8:announce10:http://t/a4:infod6:lengthi1e4:name1:aee"
 FILE_HASH = hashlib.sha1(TORRENT[TORRENT.index(b"4:info") + 6 : -1]).hexdigest()
 auth = "--auth" in sys.argv[1:]
 downloads = sys.argv[sys.argv.index("--downloads") + 1] if "--downloads" in sys.argv else None
+# A hybrid's torrent ID is its truncated v2 hash, not the v1 hash it was added with.
+HYBRID_IDS = {"e" * 40: "9" * 40}
 adds = []
 complete = False
 
@@ -43,6 +45,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def added(self):
         return [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds) if m]
+
+    def torrents(self):
+        """Added torrents, as torrent ID to v1 hash."""
+        return {HYBRID_IDS.get(h, h): h for h in self.added()}
 
     def releases(self, text, category):
         port = self.server.server_address[1]
@@ -86,13 +92,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if url.path == "/api/v2/torrents/info":
             if not self.authorised():
                 return self.reply(403, "Forbidden")
-            wanted = query.get("hashes", [""])[0].split("|")
-            found = [{"hash": h, "progress": 1.0 if complete else 0.42, "save_path": downloads} for h in wanted if h in self.added()]
+            wanted = query["hashes"][0].split("|") if "hashes" in query else None
+            found = [{"hash": i, "infohash_v1": h, "progress": 1.0 if complete else 0.42, "save_path": downloads} for i, h in self.torrents().items() if wanted is None or i in wanted]
             return self.reply(200, json.dumps(found))
         if url.path == "/api/v2/torrents/files":
             if not self.authorised():
                 return self.reply(403, "Forbidden")
-            if downloads is None or query.get("hash", [""])[0] not in self.added():
+            if downloads is None or query.get("hash", [""])[0] not in self.torrents():
                 return self.reply(200, "[]")
             tree = [os.path.join(d, f) for d, _, names in os.walk(downloads) for f in names]
             files = [{"name": os.path.relpath(f, downloads), "size": os.path.getsize(f), "progress": 1.0} for f in sorted(tree)]
