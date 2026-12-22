@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-n=0 pid= spid= dpid= tpid= xpid= mpid= opid= rpid= lpid= log= addr= base=
+n=0 pid= spid= dpid= tpid= xpid= mpid= opid= rpid= lpid= kpid= log= addr= base=
 dir=$(mktemp -d)
 cleanup() {
   [ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true
@@ -13,6 +13,7 @@ cleanup() {
   [ -z "${opid:-}" ] || kill "$opid" 2>/dev/null || true
   [ -z "${rpid:-}" ] || kill "$rpid" 2>/dev/null || true
   [ -z "${lpid:-}" ] || kill "$lpid" 2>/dev/null || true
+  [ -z "${kpid:-}" ] || kill "$kpid" 2>/dev/null || true
   rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -956,6 +957,92 @@ tail -n +"$((mb_lines + 1))" "$dir/musicbrainz-stub.log" | grep -qE '"GET /ws/2/
 [ -z "$(find "$dir" -name '.entertainarr-*')" ] || fail "Movie import left a temporary file"
 [ "$(sha256sum "$movie_release/Stub.Pending.2020.1080p.WEB.mkv")" = "$movie_sum" ] || fail "Movie import changed the source"
 stop
+
+# A download the torrent client stops listing is released after an hour and searched again. It runs
+# on its own database and stub, and time moves by editing the stored timestamps while the app is stopped.
+mkdir "$dir/recover-downloads"
+echo info >"$dir/recover-downloads/readme.nfo"
+python3 scripts/download-stub.py --auth --downloads "$dir/recover-downloads" 2>"$dir/recover-stub.log" >"$dir/recover-stub.out" &
+kpid=$!
+kstub=$(listen_addr "$dir/recover-stub.out" "$kpid" "lost download stub")
+sed -e "s|^database = .*|database = \"$dir/recover.sqlite\"|" \
+  -e "s|^prowlarr = .*|prowlarr = { url = \"http://$kstub\", api_key = \"e2e-prowlarr-key\" }|" \
+  -e "s|^torrent = .*|torrent = { url = \"http://$kstub\", username = \"e2e\", password = \"e2e-torrent-pw\" }|" \
+  "$dir/config.toml" >"$dir/recover.toml"
+config="$dir/recover.toml"
+# Runs the Python statements in $1 against the database, as the connection c, and commits.
+recover_db() { python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); exec(sys.argv[2]); c.commit()' "$dir/recover.sqlite" "$1"; }
+overdue_search() {
+  recover_db 'assert c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=\"search\"").rowcount == 1' || fail "lost downloads: no search schedule was recorded"
+  start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
+}
+wait_recover_adds() {
+  local seen=
+  for _ in $(seq 50); do
+    seen=$(curl -s --max-time 5 "http://$kstub/stub/adds") || fail "$1: adds request"
+    [ "$seen" != "$2" ] || return 0
+    sleep 0.1
+  done
+  fail "$1: unexpected adds: $seen, want $2"
+}
+a="\"magnet:?xt=urn:btih:$(printf 'a%.0s' $(seq 40))\""
+d="\"magnet:?xt=urn:btih:$(printf 'd%.0s' $(seq 40))\""
+seven="\"magnet:?xt=urn:btih:$(printf '7%.0s' $(seq 40))\""
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "lost downloads sign-in request"
+expect_status 204 "$s" "lost downloads sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the lost downloads run"
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":7}') || fail "lost downloads subscribe request"
+expect_status 201 "$s" "lost downloads subscribe"
+wait_recover_adds "lost downloads subscribe" "[$a]"
+s=$(req POST /api/movie-subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":10}') || fail "lost downloads movie subscribe request"
+expect_status 201 "$s" "lost downloads movie subscribe"
+wait_recover_adds "lost downloads movie subscribe" "[$a, $d]"
+s=$(req POST /api/artist-subscriptions -H "cookie: $cookie" -H "$json" -d '{"mbid":"5e2e0000-0000-4000-8000-000000000001"}') || fail "lost downloads artist subscribe request"
+expect_status 201 "$s" "lost downloads artist subscribe"
+stop
+overdue_search
+wait_recover_adds "lost downloads first search" "[$a, $d, $seven]"
+stop
+
+s=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X POST "http://$kstub/stub/forget") || fail "forget request"
+expect_status 200 "$s" "forget"
+start
+periods=
+for _ in $(seq 50); do
+  # Fails until the column exists and the pass has run.
+  periods=$(recover_db 'print(sum(c.execute(f"SELECT COUNT(missing_since) FROM {t}").fetchone()[0] for t in ("episodes","movies","albums")))' 2>/dev/null) || periods=
+  [ "$periods" != 3 ] || break
+  sleep 0.1
+done
+[ "$periods" = 3 ] || fail "lost downloads: no missing period was stored"
+stop
+
+recover_db 'assert [c.execute(f"UPDATE {t} SET missing_since=missing_since-3600 WHERE missing_since IS NOT NULL").rowcount for t in ("episodes","movies","albums")] == [1,1,1]' || fail "lost downloads: not one missing period per kind"
+start
+released=
+for _ in $(seq 50); do
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "lost downloads: episodes request"
+  expect_status 200 "$s" "lost downloads: episodes"
+  episodes=$(cat "$dir/b")
+  s=$(req GET /api/movie-subscriptions -H "cookie: $cookie") || fail "lost downloads: movie list request"
+  expect_status 200 "$s" "lost downloads: movie list"
+  album=$(recover_db 'print(c.execute("SELECT COUNT(*) FROM albums WHERE mbid=\"5e2e0000-0000-4000-8000-000000000002\" AND torrent_hash IS NULL").fetchone()[0])') || fail "lost downloads: album query"
+  if grep -qF '"title":"Pilot","air_date":"2020-05-01","status":"wanted","download":{"state":"failed"' <<<"$episodes" \
+    && grep -qF '"tmdb_id":10,"title":"Stub Credit","year":2021,"poster_url":null,"released":true,"in_library":false,"download":{"state":"failed"' "$dir/b" \
+    && [ "$album" = 1 ]; then released=1; break; fi
+  sleep 0.1
+done
+[ -n "$released" ] || fail "lost downloads: not all three were released: $episodes $(cat "$dir/b") unclaimed Stub Album: $album"
+stop
+
+overdue_search
+wait_recover_adds "lost downloads second search" "[$a, $d, $seven, $a, $d, $seven]"
+sleep 1
+wait_recover_adds "lost downloads second search, settled" "[$a, $d, $seven, $a, $d, $seven]"
+stop
+config=
 
 # The sonarr Migration runs on its own database. The stub serves fixtures only for the key in the X-Api-Key
 # header; every response, the app's logs and the database are checked for both keys.

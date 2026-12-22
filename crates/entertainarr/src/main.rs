@@ -12,9 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
     AccessTokens, Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports,
-    Error, IMPORT_INTERVAL_SECS, Job, LidarrMigration, MovieDownloads, MovieImports, MovieWatching,
-    Movies, Pause, REFRESH_INTERVAL_SECS, RadarrMigration, Schedule, ScheduleStore,
-    SonarrMigration, Subscriptions, Watching, hash_password, import_completed, search_wanted,
+    Error, IMPORT_INTERVAL_SECS, Job, LidarrMigration, LostDownloads, MovieDownloads, MovieImports,
+    MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS, RadarrMigration, Schedule, ScheduleStore,
+    SonarrMigration, Subscriptions, Watching, follow_downloads, hash_password, search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::{DiskLibrary, DiskTags};
@@ -191,6 +191,7 @@ fn spawn_search(
     reason = "failed import passes are logged, like the scheduled ones"
 )]
 fn spawn_imports(
+    lost: LostDownloads<Sqlite, QBittorrent>,
     imports: EpisodeImports<Sqlite, QBittorrent, DiskLibrary>,
     movie_imports: MovieImports<Sqlite, QBittorrent, DiskLibrary>,
     album_imports: AlbumImports<Sqlite, QBittorrent, DiskLibrary, DiskTags, MusicBrainz>,
@@ -200,7 +201,7 @@ fn spawn_imports(
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            for e in import_completed(&imports, &movie_imports, &album_imports).await {
+            for e in follow_downloads(&lost, &imports, &movie_imports, &album_imports).await {
                 eprintln!("import: {e}");
             }
         }
@@ -226,6 +227,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let import_client = new_torrent(&config)?;
     let movie_import_client = new_torrent(&config)?;
     let album_import_client = new_torrent(&config)?;
+    let lost_client = new_torrent(&config)?;
     let store = Sqlite::open(&config.database).await?;
     let movie_downloads = new_movie_downloads(&config, &store)?;
     let album_downloads = Arc::new(AlbumDownloads::new(
@@ -260,6 +262,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Lidarr::new()?,
         config.library_music.clone(),
     ));
+    let lost = LostDownloads::new(store.clone(), lost_client, now);
     let imports = EpisodeImports::new(
         store.clone(),
         import_client,
@@ -312,7 +315,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         (config.search_interval, Spacing(config.search_spacing)),
     );
     spawn_schedules(schedule, &subscriptions, &movies, &artists);
-    spawn_imports(imports, movie_imports, album_imports);
+    spawn_imports(lost, imports, movie_imports, album_imports);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(

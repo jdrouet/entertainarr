@@ -2,7 +2,7 @@
 """Test-only Prowlarr and qBittorrent stand-in; --auth makes qBittorrent require the e2e login.
 
 --downloads DIR gives every added torrent DIR as save_path, listing DIR's files; POST /stub/complete
-makes the torrents report progress 1.0.
+makes the torrents report progress 1.0, and POST /stub/forget stops listing the ones added so far.
 """
 import hashlib
 import http.server
@@ -23,6 +23,7 @@ downloads = sys.argv[sys.argv.index("--downloads") + 1] if "--downloads" in sys.
 # A hybrid's torrent ID is its truncated v2 hash, not the v1 hash it was added with.
 HYBRID_IDS = {"e" * 40: "9" * 40}
 adds = []
+forgotten = 0
 complete = False
 
 
@@ -44,7 +45,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return not auth or self.headers.get("Cookie") == COOKIE
 
     def added(self):
-        return [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds) if m]
+        return [m.group(1).lower() for m in map(re.compile(r"(?:btih:|^file:)(\w{40})").search, adds[forgotten:]) if m]
 
     def torrents(self):
         """Added torrents, as torrent ID to v1 hash."""
@@ -117,6 +118,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/stub/complete":
             global complete
             complete = True
+            return self.reply(200, "Ok.")
+        if path == "/stub/forget":
+            global forgotten
+            forgotten = len(adds)
             return self.reply(200, "Ok.")
         if path == "/api/v2/torrents/add":
             if not self.authorised():
