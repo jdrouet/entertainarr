@@ -327,9 +327,9 @@ impl<M: Metadata, S: MovieStore + PersonStore, I: Indexer, C: TorrentClient, P: 
         self.metadata.search_people(query).await
     }
 
-    /// Subscribes to a Person: stores the Movies of their Credits the source knows, without a
-    /// direct Subscription. The task searches each Released stored Movie in ascending id order,
-    /// awaiting the pause after each search that ran. A Movie no longer stored is skipped.
+    /// Subscribes to a Person, storing the Movies of their Credits without a direct Subscription.
+    /// Each Movie to search is searching on return. The task searches those still wanted at their
+    /// turn, in ascending id order, pausing after each, and ends with any store or clock error.
     ///
     /// # Errors
     /// `UnknownPerson` if the source has no such Person, a metadata error on the Person or any
@@ -363,16 +363,28 @@ impl<M: Metadata, S: MovieStore + PersonStore, I: Indexer, C: TorrentClient, P: 
         let downloads = Arc::clone(&self.downloads);
         let pause = self.pause.clone();
         let stored: Vec<TmdbId> = movies.iter().map(|m| m.summary.id).collect();
-        Ok(Subscribed::Created(Some(async move {
+        let marked = async {
+            let mut marked = Vec::new();
             for movie in stored {
-                let search = match downloads.search(movie).await {
-                    Ok(search) => search,
-                    Err(Error::UnknownMovie) => continue,
+                match downloads.mark(movie).await {
+                    Ok(Some((searching, _))) => marked.push(searching),
+                    Ok(None) | Err(Error::UnknownMovie) => {}
                     Err(error) => return Err(error),
-                };
-                if let Some(search) = search {
-                    search.await?;
-                    pause.pause().await;
+                }
+            }
+            Ok(marked)
+        }
+        .await;
+        Ok(Subscribed::Created(Some(async move {
+            for searching in marked? {
+                match downloads.wanted(searching.id).await {
+                    Ok(Some(movie)) => {
+                        downloads.send(&movie).await?;
+                        drop(searching);
+                        pause.pause().await;
+                    }
+                    Ok(None) | Err(Error::UnknownMovie) => {}
+                    Err(error) => return Err(error),
                 }
             }
             Ok(())
@@ -680,10 +692,8 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
             .collect())
     }
 
-    async fn mark(
-        self: &Arc<Self>,
-        id: TmdbId,
-    ) -> Result<Option<(Searching<S, I, C>, Movie)>, Error> {
+    /// The stored Movie if a search would cover it, whether or not one is running.
+    async fn wanted(&self, id: TmdbId) -> Result<Option<Movie>, Error> {
         let movie = self
             .store
             .list_movies()
@@ -697,9 +707,16 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
             .iter()
             .any(|(m, last)| *m == id && matches!(last.outcome, SearchOutcome::Sent(_)));
         let status = status_today(&movie, &self.store.library_movies().await?, today);
-        if status != MovieStatus::Released || sent {
+        Ok((status == MovieStatus::Released && !sent).then_some(movie))
+    }
+
+    async fn mark(
+        self: &Arc<Self>,
+        id: TmdbId,
+    ) -> Result<Option<(Searching<S, I, C>, Movie)>, Error> {
+        let Some(movie) = self.wanted(id).await? else {
             return Ok(None);
-        }
+        };
         if !self
             .searching
             .lock()
@@ -1862,12 +1879,16 @@ mod tests {
         assert_eq!(queries(&rig), Vec::new());
     }
 
-    /// Records how many Movie queries had run at each pause, and applies mid-pass changes.
+    type Listed = Vec<(u32, Option<Download>)>;
+
+    /// Records the Movie queries run and the list shown at each pause; applies mid-pass changes.
     #[derive(Clone)]
     struct MoviePause {
         indexer: FakeIndexer,
         store: FakeMovieStore,
         seen: Arc<Mutex<Vec<usize>>>,
+        downloads: Arc<MovieDownloads<FakeMovieStore, FakeIndexer, FakeClient>>,
+        shown: Arc<Mutex<Vec<Listed>>>,
         claim: Option<TmdbId>,
         drop: Option<TmdbId>,
     }
@@ -1876,6 +1897,9 @@ mod tests {
         fn pause(&self) -> impl Future<Output = ()> + Send {
             let count = self.indexer.movie_queries.lock().expect("lock").len();
             self.seen.lock().expect("lock").push(count);
+            let rows = block_on(self.downloads.movies()).unwrap_or_default();
+            let rows = rows.into_iter().map(|(m, _, d)| (m.summary.id.get(), d));
+            self.shown.lock().expect("lock").push(rows.collect());
             if let Some(id) = self.claim {
                 let sent = outcome(JUNE_1, SearchOutcome::Sent(hash(9)));
                 set(&mut self.store.searches.lock().expect("lock"), id, sent);
@@ -1896,6 +1920,8 @@ mod tests {
             indexer: rig.indexer.clone(),
             store: rig.store.clone(),
             seen: Arc::default(),
+            downloads: Arc::clone(&rig.downloads),
+            shown: Arc::default(),
             claim: None,
             drop: None,
         }
@@ -2191,6 +2217,72 @@ mod tests {
         };
         assert!(block_on(task).is_ok());
         assert_eq!(queried(&rig), [tmdb(15)]);
+    }
+
+    #[test]
+    fn a_persons_movies_are_searching_before_the_task_runs() {
+        let rig = person_rig();
+        let task =
+            block_on(movies_on(&credits_metadata(), &rig).subscribe_person(tmdb(21))).expect("ok");
+        let searching = Some(Download::Searching);
+        assert_eq!(
+            listed(&rig),
+            [(11, searching.clone()), (12, None), (15, searching)]
+        );
+        drop(task);
+        assert_eq!(listed(&rig), [(11, None), (12, None), (15, None)]);
+    }
+
+    #[test]
+    fn a_queued_movie_stays_searching_during_the_pause() {
+        let rig = person_rig();
+        let p = pause(&rig);
+        let movies = Movies::new(
+            credits_metadata(),
+            rig.store.clone(),
+            Arc::clone(&rig.downloads),
+            p.clone(),
+        );
+        let Ok(Subscribed::Created(Some(task))) = block_on(movies.subscribe_person(tmdb(21)))
+        else {
+            unreachable!("subscribing started a task");
+        };
+        block_on(task).expect("run");
+        let not_found = Some(Download::NotFound {
+            searched_at: JUNE_1,
+        });
+        assert_eq!(
+            p.shown.lock().expect("lock")[0],
+            [(11, not_found), (12, None), (15, Some(Download::Searching))]
+        );
+    }
+
+    #[test]
+    fn a_queued_movie_no_longer_wanted_is_not_searched() {
+        for case in ["removed", "in the Library"] {
+            let rig = person_rig();
+            let p = pause(&rig);
+            let movies = Movies::new(
+                credits_metadata(),
+                rig.store.clone(),
+                Arc::clone(&rig.downloads),
+                p.clone(),
+            );
+            let Ok(Subscribed::Created(Some(task))) = block_on(movies.subscribe_person(tmdb(21)))
+            else {
+                unreachable!("subscribing started a task");
+            };
+            if case == "removed" {
+                let mut rows = rig.store.rows.lock().expect("lock");
+                rows.retain(|m| m.summary.id != tmdb(11));
+            } else {
+                rig.store.library.lock().expect("lock").push(tmdb(11));
+            }
+            let result = block_on(task);
+            assert_eq!(queried(&rig), [tmdb(15)], "{case}");
+            assert_eq!(*p.seen.lock().expect("lock"), [1], "{case}");
+            assert!(result.is_ok(), "{case}");
+        }
     }
 
     fn refresh_rig(people: &[(u32, &[u32])], rows: Vec<Movie>, store: FakeMovieStore) -> Rig {
