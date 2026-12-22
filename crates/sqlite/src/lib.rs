@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session, user, access token, Show, sonarr Migration, Movie, Person, Artist, Watched and schedule ports.
+//! SQLite adapter for the core session, user, access token, Show, sonarr Migration, Movie, Person, Artist, Watched, schedule and sent download ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -11,11 +11,11 @@ use entertainarr_core::{
     ArtistStore, ArtistSummary, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash,
     Job, LastSearch, LidarrMigrationStore, Movie, MovieStore, MovieSummary, MusicBrainzId,
     PasswordHash, PersonStore, RadarrMigrationStore, ScheduleStore, SearchOutcome, SeasonNumber,
-    Session, SessionStore, Show, ShowStore, ShowSummary, SonarrMigrationStore, TmdbId, TokenName,
-    User, UserId, UserStore, Username, WatchedStore,
+    SentDownloadStore, Session, SessionStore, Show, ShowStore, ShowSummary, SonarrMigrationStore,
+    TmdbId, TokenName, User, UserId, UserStore, Username, WatchedStore,
 };
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{AssertSqlSafe, SqlitePool};
 
 /// The database could not be opened or its schema migrated.
 #[derive(Debug, thiserror::Error)]
@@ -425,7 +425,7 @@ impl ShowStore for Sqlite {
     ) -> Result<bool, CoreError> {
         sqlx::query(
             "UPDATE episodes SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
-             import_error = NULL \
+             import_error = NULL, missing_since = NULL \
              WHERE show_id = ?3 AND season = ?4 AND number = ?5 AND torrent_hash IS NULL",
         )
         .bind(hash.as_str())
@@ -449,7 +449,7 @@ impl ShowStore for Sqlite {
     ) -> Result<(), CoreError> {
         sqlx::query(
             "UPDATE episodes SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
-             import_error = NULL \
+             import_error = NULL, missing_since = NULL \
              WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND torrent_hash = ?5 \
              AND in_library = 0",
         )
@@ -734,7 +734,7 @@ impl MovieStore for Sqlite {
     ) -> Result<bool, CoreError> {
         sqlx::query(
             "UPDATE movies SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
-             import_error = NULL \
+             import_error = NULL, missing_since = NULL \
              WHERE tmdb_id = ?3 AND torrent_hash IS NULL",
         )
         .bind(hash.as_str())
@@ -759,7 +759,7 @@ impl MovieStore for Sqlite {
             .map_err(store_err)?;
         sqlx::query(
             "UPDATE movies SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
-             import_error = NULL \
+             import_error = NULL, missing_since = NULL \
              WHERE tmdb_id = ?2 AND torrent_hash = ?3 AND in_library = 0",
         )
         .bind(at)
@@ -1191,7 +1191,7 @@ impl AlbumStore for Sqlite {
     ) -> Result<bool, CoreError> {
         sqlx::query(
             "UPDATE albums SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
-             import_error = NULL \
+             import_error = NULL, missing_since = NULL \
              WHERE mbid = ?3 AND torrent_hash IS NULL",
         )
         .bind(hash.as_str())
@@ -1211,7 +1211,7 @@ impl AlbumStore for Sqlite {
     ) -> Result<(), CoreError> {
         sqlx::query(
             "UPDATE albums SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
-             import_error = NULL \
+             import_error = NULL, missing_since = NULL \
              WHERE mbid = ?2 AND torrent_hash = ?3 AND in_library = 0",
         )
         .bind(at)
@@ -1510,6 +1510,76 @@ fn user_from(id: i64, username: String) -> Result<User, CoreError> {
     })
 }
 
+impl SentDownloadStore for Sqlite {
+    async fn sent_downloads(&self) -> Result<Vec<InfoHash>, CoreError> {
+        let hashes: Vec<String> = sqlx::query_scalar(
+            "SELECT torrent_hash FROM episodes WHERE torrent_hash IS NOT NULL AND in_library = 0 \
+             UNION SELECT torrent_hash FROM movies WHERE torrent_hash IS NOT NULL AND in_library = 0 \
+             UNION SELECT torrent_hash FROM albums WHERE torrent_hash IS NOT NULL AND in_library = 0",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        hashes
+            .iter()
+            .map(|hash| InfoHash::parse(hash).ok_or(CoreError::Store))
+            .collect()
+    }
+
+    async fn record_missing(
+        &self,
+        missing: &[InfoHash],
+        at: i64,
+        lost_before: i64,
+    ) -> Result<(), CoreError> {
+        // `instr` finds whole hashes only: they are 40 hex digits and hold no comma.
+        let missing = missing
+            .iter()
+            .map(InfoHash::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        for table in ["episodes", "movies", "albums"] {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET missing_since = NULL \
+                 WHERE missing_since IS NOT NULL AND instr(?1, torrent_hash) = 0"
+            )))
+            .bind(&missing)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET missing_since = ?2 \
+                 WHERE missing_since IS NULL AND in_library = 0 AND instr(?1, torrent_hash) > 0"
+            )))
+            .bind(&missing)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET torrent_hash = NULL, search_failed = 1, searched_at = ?1, \
+                 import_error = NULL, missing_since = NULL \
+                 WHERE in_library = 0 AND missing_since <= ?2"
+            )))
+            .bind(at)
+            .bind(lost_before)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        sqlx::query(SWEEP)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        tx.commit().await.map_err(store_err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1575,8 +1645,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 19);
-        assert_eq!(succeeded, 19);
+        assert_eq!(applied, 20);
+        assert_eq!(succeeded, 20);
     }
 
     #[tokio::test]
@@ -1940,7 +2010,7 @@ mod tests {
     }
 
     async fn raw_exec(path: &Path, sql: &str) {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
             .execute(&mut raw(path).await)
             .await
             .expect("raw sql");
@@ -6169,5 +6239,239 @@ mod tests {
                 lrow(12, 1, Some("/z"))
             ]
         );
+    }
+
+    /// Episode `a`, Movie `b` and Album `c`, each claimed.
+    async fn claim_one_of_each(store: &Sqlite) {
+        assert!(
+            store
+                .insert_show(&show(1, "Show", vec![episode(1, 1, "a", None)]))
+                .await
+                .expect("show")
+        );
+        store
+            .insert_movie(&movie(2, "Movie", [None, None, None]))
+            .await
+            .expect("movie");
+        store
+            .insert_artist(&artist(1, "One", vec![album(1, "A", None)]))
+            .await
+            .expect("artist");
+        claim(store, 1, 1, 1, 'a').await;
+        assert!(claim_movie(store, 2, 'b', 10).await);
+        assert!(claim_album(store, 1, 'c', 10).await);
+    }
+
+    /// The Episode's, the Movie's and the Album's outcomes.
+    async fn outcomes_of_each(store: &Sqlite) -> Vec<SearchOutcome> {
+        let episodes = searches_of(store).await;
+        let movies = movie_searches_sorted(store).await;
+        let albums = album_searches_sorted(store).await;
+        let episodes = episodes.into_iter().map(|(_, _, last)| last);
+        let movies = movies.into_iter().map(|(_, last)| last);
+        let albums = albums.into_iter().map(|(_, last)| last);
+        episodes
+            .chain(movies)
+            .chain(albums)
+            .map(|last| last.outcome)
+            .collect()
+    }
+
+    fn all_sent() -> Vec<SearchOutcome> {
+        ['a', 'b', 'c']
+            .map(|c| SearchOutcome::Sent(infohash(c)))
+            .to_vec()
+    }
+
+    fn all_failed() -> Vec<SearchOutcome> {
+        vec![SearchOutcome::Failed; 3]
+    }
+
+    fn each_hash() -> [InfoHash; 3] {
+        ['a', 'b', 'c'].map(infohash)
+    }
+
+    #[tokio::test]
+    async fn download_missing_for_the_whole_period_is_failed_and_claimable_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        claim_one_of_each(&store).await;
+        assert!(
+            store
+                .insert_show(&show(2, "Kept", vec![episode(1, 1, "a", None)]))
+                .await
+                .expect("show")
+        );
+        claim(&store, 2, 1, 1, 'd').await;
+        let mut missing = each_hash().to_vec();
+        missing.push(infohash('d'));
+        store
+            .record_missing(&missing, 100, -3500)
+            .await
+            .expect("first");
+        store
+            .mark_imported(tmdb(2), s1(), e1(), &infohash('d'))
+            .await
+            .expect("import");
+        let mut sent = store.sent_downloads().await.expect("sent");
+        sent.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        drop(store);
+        let store = open_in(&dir).await;
+
+        store
+            .record_missing(&missing, 3700, 100)
+            .await
+            .expect("last");
+
+        assert_eq!(outcomes_of_each(&store).await, all_failed());
+        let kept = store.searches(tmdb(2)).await.expect("kept");
+        assert_eq!(kept[0].2.outcome, SearchOutcome::Sent(infohash('d')));
+        assert_eq!(sent, each_hash());
+        claim(&store, 1, 1, 1, 'a').await;
+        assert!(claim_movie(&store, 2, 'b', 20).await);
+        assert!(claim_album(&store, 1, 'c', 20).await);
+    }
+
+    #[tokio::test]
+    async fn download_left_out_of_the_missing_ones_starts_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        claim_one_of_each(&store).await;
+        store
+            .record_missing(&each_hash(), 0, -3600)
+            .await
+            .expect("missing");
+        store
+            .record_missing(&[], 1800, -1800)
+            .await
+            .expect("listed");
+        store
+            .record_missing(&each_hash(), 3600, 0)
+            .await
+            .expect("missing again");
+        assert_eq!(outcomes_of_each(&store).await, all_sent());
+
+        store
+            .record_missing(&each_hash(), 7200, 3600)
+            .await
+            .expect("an hour on");
+
+        assert_eq!(outcomes_of_each(&store).await, all_failed());
+    }
+
+    #[tokio::test]
+    async fn new_claim_under_the_same_hash_starts_a_new_period() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        claim_one_of_each(&store).await;
+        store
+            .record_missing(&each_hash(), 0, -3600)
+            .await
+            .expect("missing");
+        store
+            .release_download(tmdb(1), s1(), e1(), &infohash('a'), 10)
+            .await
+            .expect("release Episode");
+        store
+            .release_movie_download(tmdb(2), &infohash('b'), 10)
+            .await
+            .expect("release Movie");
+        store
+            .release_album_download(&mbid(1), &infohash('c'), 10)
+            .await
+            .expect("release Album");
+        claim(&store, 1, 1, 1, 'a').await;
+        assert!(claim_movie(&store, 2, 'b', 10).await);
+        assert!(claim_album(&store, 1, 'c', 10).await);
+
+        store
+            .record_missing(&each_hash(), 3600, 0)
+            .await
+            .expect("missing again");
+        assert_eq!(outcomes_of_each(&store).await, all_sent());
+        store
+            .record_missing(&each_hash(), 7200, 3600)
+            .await
+            .expect("an hour on");
+
+        assert_eq!(outcomes_of_each(&store).await, all_failed());
+    }
+
+    #[tokio::test]
+    async fn lost_movie_nobody_wants_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let wanted = movie(11, "Covered", [None, None, None]);
+        assert!(subscribe_person(&store, 1, &[wanted]).await);
+        assert!(claim_movie(&store, 11, 'a', 10).await);
+        assert!(store.delete_person(tmdb(1)).await.expect("remove"));
+        assert_eq!(movie_ids(&store).await, [11]);
+        store
+            .record_missing(&[infohash('a')], 0, -3600)
+            .await
+            .expect("missing");
+
+        store
+            .record_missing(&[infohash('a')], 3600, 0)
+            .await
+            .expect("lost");
+
+        assert_eq!(movie_ids(&store).await, Vec::<u32>::new());
+    }
+
+    #[tokio::test]
+    async fn failed_missing_record_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        claim_one_of_each(&store).await;
+        store
+            .record_missing(&each_hash(), 0, -3600)
+            .await
+            .expect("missing");
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "CREATE TRIGGER no_albums BEFORE UPDATE ON albums BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .await;
+
+        let result = store.record_missing(&each_hash(), 3600, 0).await;
+
+        assert!(matches!(result, Err(CoreError::Store)), "{result:?}");
+        assert_eq!(outcomes_of_each(&store).await, all_sent());
+    }
+
+    #[tokio::test]
+    async fn missing_downloads_migration_keeps_existing_claims() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0020").await;
+        raw_exec(
+            &path,
+            &format!(
+                "INSERT INTO shows (tmdb_id, title) VALUES (1, 'Show');
+                 INSERT INTO episodes (show_id, season, number, title, searched_at, torrent_hash) \
+                 VALUES (1, 1, 1, 'a', 10, '{a}');
+                 INSERT INTO movies (tmdb_id, title, searched_at, torrent_hash) \
+                 VALUES (2, 'Movie', 10, '{b}');
+                 INSERT INTO albums (mbid, title, searched_at, torrent_hash) \
+                 VALUES ('{album}', 'A', 10, '{c}');",
+                a = infohash('a').as_str(),
+                b = infohash('b').as_str(),
+                c = infohash('c').as_str(),
+                album = mbid(1).as_str(),
+            ),
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+
+        let unset = count(
+            &path,
+            "SELECT (SELECT COUNT(*) FROM episodes WHERE missing_since IS NULL) \
+             + (SELECT COUNT(*) FROM movies WHERE missing_since IS NULL) \
+             + (SELECT COUNT(*) FROM albums WHERE missing_since IS NULL)",
+        )
+        .await;
+        assert_eq!(unset, 3);
+        assert_eq!(outcomes_of_each(&store).await, all_sent());
     }
 }

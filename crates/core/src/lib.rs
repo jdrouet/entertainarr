@@ -10,6 +10,7 @@ mod downloads;
 mod fakes;
 mod imports;
 mod lidarr_migration;
+mod lost;
 mod movies;
 mod music;
 mod radarr_migration;
@@ -41,6 +42,7 @@ pub use lidarr_migration::{
     LidarrAlbum, LidarrArtist, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore,
     LidarrSource,
 };
+pub use lost::SentDownloadStore;
 pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
     MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
