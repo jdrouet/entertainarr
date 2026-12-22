@@ -310,7 +310,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         let Ok(releases) = self.indexer.search(&query).await else {
             return self.fail(id, season, number).await.map(|()| false);
         };
-        let release = self.rules.choose(name, season, number, &releases);
+        let ranked = self.rules.rank(name, season, number, &releases);
         let key = EpisodeKey {
             show: id,
             season,
@@ -322,7 +322,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             &self.client,
             self.now,
             key,
-            release,
+            &ranked,
         )
         .await
     }
@@ -398,17 +398,17 @@ impl<S: ShowStore> DownloadKey<S> for EpisodeKey {
     }
 }
 
-/// Sends the chosen Release, or records `NotFound` for `None`. Returns whether the ports are
-/// still usable for the next item.
+/// Sends the first of the ranked Releases, or records `NotFound` if there is none. Returns
+/// whether the ports are still usable for the next item.
 pub(crate) async fn send_release<S, K: DownloadKey<S>>(
     store: &S,
     indexer: &impl Indexer,
     client: &impl TorrentClient,
     now: fn() -> i64,
     key: K,
-    release: Option<&Release>,
+    releases: &[&Release],
 ) -> Result<bool, Error> {
-    let Some(release) = release else {
+    let Some(release) = releases.first() else {
         let search = LastSearch {
             at: now(),
             outcome: SearchOutcome::NotFound,
