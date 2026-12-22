@@ -302,7 +302,7 @@ impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
     async fn send(&self, album: &Album, artist: &str) -> Result<(), Error> {
         let key = AlbumKey(&album.id);
         let releases;
-        let release = match AlbumName::new(artist, &album.title) {
+        let ranked = match AlbumName::new(artist, &album.title) {
             Some(name) => {
                 let query = AlbumQuery {
                     album: &album.id,
@@ -313,9 +313,9 @@ impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
                     return record_failure(&self.store, self.now, key).await;
                 };
                 releases = found;
-                self.rules.choose(&name, &releases)
+                self.rules.rank(&name, &releases)
             }
-            None => None,
+            None => Vec::new(),
         };
         send_release(
             &self.store,
@@ -323,7 +323,7 @@ impl<S: AlbumStore, I: Indexer, C: TorrentClient> AlbumDownloads<S, I, C> {
             &self.client,
             self.now,
             key,
-            release,
+            &ranked,
         )
         .await
         .map(|_| ())

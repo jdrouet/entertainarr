@@ -1,5 +1,6 @@
-//! Releases found by an indexer, the rules that pick one, and the ports around them.
+//! Releases found by an indexer, the rules that rank them, and the ports around them.
 
+use std::cmp::Reverse;
 use std::fmt;
 
 use crate::Error;
@@ -336,46 +337,44 @@ impl Default for ReleaseRules {
 }
 
 impl ReleaseRules {
-    /// Picks the Release with the most seeders at the preferred resolution, else at the
-    /// fallback one. Ties keep the first. Releases of other Shows or Episodes, or too large,
-    /// never win.
+    /// Ranks the Episode's Releases at the preferred resolution, then the fallback one, most
+    /// seeders first. Ties keep the listing order. Other or too large Releases are left out.
     #[must_use]
-    pub fn choose<'a>(
+    pub fn rank<'a>(
         &self,
         show: &ShowName,
         season: SeasonNumber,
         number: EpisodeNumber,
         releases: &'a [Release],
-    ) -> Option<&'a Release> {
-        self.best(releases, |title| {
+    ) -> Vec<&'a Release> {
+        self.rank_matching(releases, |title| {
             show.matches(title) && matches_episode(title, season, number)
         })
     }
 
-    /// Like [`Self::choose`], for a Movie: the title carries the name, then the year.
+    /// Like [`Self::rank`], for a Movie: the title carries the name, then the year.
     #[must_use]
-    pub fn choose_movie<'a>(
-        &self,
-        movie: &MovieName,
-        releases: &'a [Release],
-    ) -> Option<&'a Release> {
-        self.best(releases, |title| movie.matches(title))
+    pub fn rank_movie<'a>(&self, movie: &MovieName, releases: &'a [Release]) -> Vec<&'a Release> {
+        self.rank_matching(releases, |title| movie.matches(title))
     }
 
-    fn best<'a>(
+    fn rank_matching<'a>(
         &self,
         releases: &'a [Release],
         matches: impl Fn(&str) -> bool,
-    ) -> Option<&'a Release> {
-        let best_at = |wanted: Resolution| {
-            releases
-                .iter()
-                .filter(|r| r.size <= self.max_size)
-                .filter(|r| matches(&r.title))
-                .filter(|r| Resolution::in_title(&r.title) == Some(wanted))
-                .reduce(|best, r| if r.seeders > best.seeders { r } else { best })
-        };
-        best_at(self.preferred).or_else(|| best_at(self.fallback))
+    ) -> Vec<&'a Release> {
+        let wanted = [Some(self.preferred), Some(self.fallback)];
+        let mut ranked: Vec<_> = releases
+            .iter()
+            .filter(|r| r.size <= self.max_size)
+            .filter(|r| matches(&r.title))
+            .filter(|r| wanted.contains(&Resolution::in_title(&r.title)))
+            .collect();
+        ranked.sort_by_cached_key(|r| {
+            let fallback = Resolution::in_title(&r.title) != Some(self.preferred);
+            (fallback, Reverse(r.seeders))
+        });
+        ranked
     }
 }
 
@@ -396,19 +395,21 @@ impl Default for AlbumRules {
 }
 
 impl AlbumRules {
-    /// Picks the Album's Release with the most seeders in the preferred format, else in the
-    /// fallback one. Ties keep the first. Releases of other Albums, or of no known format,
-    /// never win.
+    /// Ranks the Album's Releases in the preferred format, then the fallback one, most
+    /// seeders first. Ties keep the listing order. Other Albums and formats are left out.
     #[must_use]
-    pub fn choose<'a>(self, album: &AlbumName, releases: &'a [Release]) -> Option<&'a Release> {
-        let best_in = |format: AudioFormat| {
-            releases
-                .iter()
-                .filter(|r| album.matches(&r.title))
-                .filter(|r| AudioFormat::in_title(&r.title) == Some(format))
-                .reduce(|best, r| if r.seeders > best.seeders { r } else { best })
-        };
-        best_in(self.preferred).or_else(|| best_in(self.fallback))
+    pub fn rank<'a>(self, album: &AlbumName, releases: &'a [Release]) -> Vec<&'a Release> {
+        let wanted = [Some(self.preferred), Some(self.fallback)];
+        let mut ranked: Vec<_> = releases
+            .iter()
+            .filter(|r| album.matches(&r.title))
+            .filter(|r| wanted.contains(&AudioFormat::in_title(&r.title)))
+            .collect();
+        ranked.sort_by_cached_key(|r| {
+            let fallback = AudioFormat::in_title(&r.title) != Some(self.preferred);
+            (fallback, Reverse(r.seeders))
+        });
+        ranked
     }
 }
 
@@ -507,7 +508,8 @@ mod tests {
         releases: &'a [Release],
     ) -> Option<&'a str> {
         rules
-            .choose(show, SeasonNumber::new(1), EpisodeNumber::new(2), releases)
+            .rank(show, SeasonNumber::new(1), EpisodeNumber::new(2), releases)
+            .first()
             .map(|r| r.title.as_str())
     }
 
@@ -533,7 +535,8 @@ mod tests {
     ) -> Option<&'a str> {
         let name = MovieName::new(&movie(title, Some(year), None)).expect("year");
         rules
-            .choose_movie(&name, releases)
+            .rank_movie(&name, releases)
+            .first()
             .map(|r| r.title.as_str())
     }
 
@@ -597,8 +600,11 @@ mod tests {
             release("Dune.2022.1080p", 1, 9),
             release("Dune.2021.1080p", 1, 1),
         ];
-        let chosen = ReleaseRules::default().choose_movie(&physical, &rs);
-        assert_eq!(chosen.map(|r| r.title.as_str()), Some("Dune.2021.1080p"));
+        let ranked = ReleaseRules::default().rank_movie(&physical, &rs);
+        assert_eq!(
+            ranked.first().map(|r| r.title.as_str()),
+            Some("Dune.2021.1080p")
+        );
     }
 
     #[test]
@@ -853,7 +859,8 @@ mod tests {
 
     fn pick_album(rules: AlbumRules, releases: &[Release]) -> Option<&str> {
         rules
-            .choose(&album("Radiohead", "OK Computer"), releases)
+            .rank(&album("Radiohead", "OK Computer"), releases)
+            .first()
             .map(|r| r.title.as_str())
     }
 
@@ -1002,5 +1009,56 @@ mod tests {
             pick_album(rules, &rs),
             Some("Radiohead - OK Computer MP3 320")
         );
+    }
+
+    #[test]
+    fn releases_rank_by_resolution_then_seeders_then_listing_order() {
+        let listing = |prefix: &str, rows: [(&str, u32); 6]| {
+            rows.map(|(suffix, seeders)| release(&format!("{prefix} {suffix}"), 1, seeders))
+        };
+        let video = [
+            ("720p A", 900),
+            ("1080p B", 5),
+            ("2160p X", 999),
+            ("1080p C", 9),
+            ("1080p D", 9),
+            ("720p E", 1),
+        ];
+        let audio = [
+            ("MP3 320 A", 900),
+            ("FLAC B", 5),
+            ("MP3 V0 X", 999),
+            ("FLAC C", 9),
+            ("FLAC D", 9),
+            ("MP3 320 E", 1),
+        ];
+        let episodes = listing("Show S01E02", video);
+        let movies = listing("Dune 2021", video);
+        let albums = listing("Radiohead - OK Computer", audio);
+        let show = name("Show", None, None);
+        let dune = MovieName::new(&movie("Dune", Some("2021-10-22"), None)).expect("year");
+        let rules = ReleaseRules::default();
+        for (kind, ranked) in [
+            (
+                "episode",
+                rules.rank(
+                    &show,
+                    SeasonNumber::new(1),
+                    EpisodeNumber::new(2),
+                    &episodes,
+                ),
+            ),
+            ("movie", rules.rank_movie(&dune, &movies)),
+            (
+                "album",
+                AlbumRules::default().rank(&album("Radiohead", "OK Computer"), &albums),
+            ),
+        ] {
+            let order: Vec<_> = ranked
+                .iter()
+                .filter_map(|r| r.title.split(' ').next_back())
+                .collect();
+            assert_eq!(order, ["C", "D", "B", "A", "E"], "{kind}");
+        }
     }
 }

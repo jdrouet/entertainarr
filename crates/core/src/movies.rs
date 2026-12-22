@@ -720,7 +720,7 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
         let id = movie.summary.id;
         let key = MovieKey(id);
         let releases;
-        let release = match (MovieName::new(movie), movie.year()) {
+        let ranked = match (MovieName::new(movie), movie.year()) {
             (Some(name), Some(year)) => {
                 let query = MovieQuery {
                     movie: id,
@@ -733,9 +733,9 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
                         .map(|()| false);
                 };
                 releases = found;
-                self.rules.choose_movie(&name, &releases)
+                self.rules.rank_movie(&name, &releases)
             }
-            _ => None,
+            _ => Vec::new(),
         };
         send_release(
             &self.store,
@@ -743,7 +743,7 @@ impl<S: MovieStore, I: Indexer, C: TorrentClient> MovieDownloads<S, I, C> {
             &self.client,
             self.now,
             key,
-            release,
+            &ranked,
         )
         .await
     }
