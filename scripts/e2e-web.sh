@@ -28,11 +28,12 @@ cleanup() {
 trap cleanup EXIT
 
 bin=target/debug/entertainarr
+# The waits tolerate a missing file: a background command creates it only once its shell runs.
 python3 scripts/tmdb-stub.py 2>"$dir/stub.log" >"$dir/stub.out" &
 spid=$!
 stub=
 for _ in $(seq 50); do
-  stub=$(sed -n 's/^listening on //p' "$dir/stub.out")
+  stub=$(sed -n 's/^listening on //p' "$dir/stub.out" 2>/dev/null || true)
   [ -z "$stub" ] || break
   if ! kill -0 "$spid" 2>/dev/null; then
     echo "e2e-web: TMDB stub exited before listening" >&2
@@ -49,7 +50,7 @@ python3 scripts/download-stub.py 2>"$dir/download-stub.log" >"$dir/download-stub
 dpid=$!
 dstub=
 for _ in $(seq 50); do
-  dstub=$(sed -n 's/^listening on //p' "$dir/download-stub.out")
+  dstub=$(sed -n 's/^listening on //p' "$dir/download-stub.out" 2>/dev/null || true)
   [ -z "$dstub" ] || break
   if ! kill -0 "$dpid" 2>/dev/null; then
     echo "e2e-web: download stub exited before listening" >&2
@@ -66,7 +67,7 @@ python3 scripts/musicbrainz-stub.py 2>"$dir/musicbrainz-stub.log" >"$dir/musicbr
 mpid=$!
 mbstub=
 for _ in $(seq 50); do
-  mbstub=$(sed -n 's/^listening on //p' "$dir/musicbrainz-stub.out")
+  mbstub=$(sed -n 's/^listening on //p' "$dir/musicbrainz-stub.out" 2>/dev/null || true)
   [ -z "$mbstub" ] || break
   if ! kill -0 "$mpid" 2>/dev/null; then
     echo "e2e-web: MusicBrainz stub exited before listening" >&2
@@ -102,7 +103,7 @@ ENTERTAINARR_CONFIG="$dir/config.toml" ENTERTAINARR_MUSICBRAINZ_BASE_URL="http:/
 pid=$!
 addr=
 for _ in $(seq 50); do
-  addr=$(sed -n 's/^listening on //p' "$log")
+  addr=$(sed -n 's/^listening on //p' "$log" 2>/dev/null || true)
   [ -z "$addr" ] || break
   if ! kill -0 "$pid" 2>/dev/null; then
     echo "e2e-web: server exited before listening" >&2
