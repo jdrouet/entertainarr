@@ -42,10 +42,10 @@ pub use lidarr_migration::{
     LidarrAlbum, LidarrArtist, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore,
     LidarrSource,
 };
-pub use lost::SentDownloadStore;
+pub use lost::{LostDownloads, SentDownloadStore};
 pub use movies::{
     Movie, MovieDownloads, MovieImports, MovieStatus, MovieStore, MovieSummary, MovieView,
-    MovieWatching, Movies, Person, PersonStore, PersonSummary, import_completed, search_wanted,
+    MovieWatching, Movies, Person, PersonStore, PersonSummary, follow_downloads, search_wanted,
 };
 pub use music::{
     Album, AlbumDownloads, AlbumImports, AlbumState, AlbumStore, Artist, ArtistStore,
@@ -74,7 +74,7 @@ pub use watched::{EpisodeView, WatchedStore, Watching};
 /// Sessions last 30 days from sign-in; expiry does not slide.
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// Seconds between the import passes of [`import_completed`].
+/// Seconds between the import passes of [`follow_downloads`].
 pub const IMPORT_INTERVAL_SECS: u64 = 300;
 
 /// Seconds between Show metadata refreshes.

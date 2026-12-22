@@ -4,6 +4,7 @@
     reason = "fakes keep the async signature of the port"
 )]
 
+use std::cell::Cell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -17,15 +18,16 @@ use crate::{
     Job, LastSearch, Library, LibraryPath, LidarrArtist, LidarrMigrationStore, LidarrSource,
     Metadata, Movie, MovieQuery, MovieSummary, MusicBrainzId, MusicMetadata, Person, PersonSummary,
     Principal, RadarrMigrationStore, RadarrMovie, RadarrSource, Release, ScheduleStore,
-    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, SonarrMigrationStore, SonarrShow,
-    SonarrSource, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, TvdbId,
-    TvdbLookup, User, UserId, Username, WatchedStore,
+    SearchOutcome, SeasonNumber, SentDownloadStore, Show, ShowStore, ShowSummary,
+    SonarrMigrationStore, SonarrShow, SonarrSource, TagReader, TmdbId, Torrent, TorrentClient,
+    TorrentSource, TrackTags, TvdbId, TvdbLookup, User, UserId, Username, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
 type Searches = Arc<Mutex<BTreeMap<(u32, SeasonNumber, EpisodeNumber), LastSearch>>>;
 type Results = Arc<Mutex<BTreeMap<(u16, u16), Vec<Release>>>>;
 type Files = Arc<Mutex<Vec<(InfoHash, Vec<DownloadedFile>)>>>;
+type Claims = Arc<Mutex<Vec<(InfoHash, Option<i64>)>>>;
 type MovieQueries = Arc<Mutex<Vec<(TmdbId, String, u16)>>>;
 type AlbumQueries = Arc<Mutex<Vec<(MusicBrainzId, String, String)>>>;
 type Queries = Arc<Mutex<Vec<(TmdbId, String, SeasonNumber, EpisodeNumber)>>>;
@@ -35,6 +37,43 @@ pub(crate) type Log = Arc<Mutex<Vec<&'static str>>>;
 /// The hash the fakes give the torrent behind link `n`.
 pub(crate) fn hash(n: u32) -> InfoHash {
     InfoHash::parse(&format!("{n:040x}")).expect("hash")
+}
+
+thread_local!(static CLOCK: Cell<i64> = const { Cell::new(0) });
+
+/// Sets the time `clock` reads on this thread.
+pub(crate) fn set_clock(at: i64) {
+    CLOCK.set(at);
+}
+
+pub(crate) fn clock() -> i64 {
+    CLOCK.get()
+}
+
+/// Each claim with the start of its missing period; follows the port's rules.
+#[derive(Clone, Default)]
+pub(crate) struct FakeSentDownloads {
+    pub(crate) claims: Claims,
+}
+
+impl SentDownloadStore for FakeSentDownloads {
+    async fn sent_downloads(&self) -> Result<Vec<InfoHash>, Error> {
+        let claims = self.claims.lock().expect("lock");
+        Ok(claims.iter().map(|(hash, _)| hash.clone()).collect())
+    }
+    async fn record_missing(
+        &self,
+        missing: &[InfoHash],
+        at: i64,
+        lost_before: i64,
+    ) -> Result<(), Error> {
+        let mut claims = self.claims.lock().expect("lock");
+        for (hash, since) in claims.iter_mut() {
+            *since = missing.contains(hash).then(|| since.unwrap_or(at));
+        }
+        claims.retain(|(_, since)| since.is_none_or(|since| since > lost_before));
+        Ok(())
+    }
 }
 
 /// Seed Shows with `insert_show` and claims with `claim_download`, never into `searches` directly.

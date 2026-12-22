@@ -8,9 +8,9 @@ use crate::imports::{completed, import_download};
 use crate::watched::user_of;
 use crate::{
     AirDate, AlbumDownloads, AlbumImports, AlbumStore, Download, Downloads, EpisodeImports, Error,
-    Indexer, InfoHash, LastSearch, Library, LibraryPath, Metadata, MovieName, MovieQuery,
-    MusicMetadata, Pause, Principal, ReleaseRules, SearchOutcome, ShowStore, Subscribed, TagReader,
-    TmdbId, TorrentClient, WatchedStore,
+    Indexer, InfoHash, LastSearch, Library, LibraryPath, LostDownloads, Metadata, MovieName,
+    MovieQuery, MusicMetadata, Pause, Principal, ReleaseRules, SearchOutcome, SentDownloadStore,
+    ShowStore, Subscribed, TagReader, TmdbId, TorrentClient, WatchedStore,
 };
 
 /// What a search lists and a subscription shows for a Movie.
@@ -467,14 +467,16 @@ where
     errors
 }
 
-/// Runs the Episode import pass, the Movie import pass, then the Album import pass, each even if
+/// Runs the lost download pass, then the Episode, Movie and Album import passes, each even if
 /// an earlier one failed, and returns their errors in that order.
-pub async fn import_completed<S, T, U, C, L, R, M>(
+pub async fn follow_downloads<D, S, T, U, C, L, R, M>(
+    lost: &LostDownloads<D, C>,
     imports: &EpisodeImports<S, C, L>,
     movie_imports: &MovieImports<T, C, L>,
     album_imports: &AlbumImports<U, C, L, R, M>,
 ) -> Vec<Error>
 where
+    D: SentDownloadStore,
     S: ShowStore,
     T: MovieStore,
     U: AlbumStore,
@@ -484,6 +486,7 @@ where
     M: MusicMetadata,
 {
     let mut errors = Vec::new();
+    errors.extend(lost.run().await.err());
     errors.extend(imports.run().await.err());
     errors.extend(movie_imports.run().await.err());
     errors.extend(album_imports.run().await.err());
@@ -1552,7 +1555,7 @@ mod tests {
         assert!(metadata.asked.lock().expect("lock").is_empty());
     }
 
-    use crate::fakes::{FakeClient, FakeIndexer, FakeLibrary, FakeStore, hash};
+    use crate::fakes::{FakeClient, FakeIndexer, FakeLibrary, FakeSentDownloads, FakeStore, hash};
     use crate::{AddError, DownloadLink, Release};
 
     struct Rig {
@@ -2872,7 +2875,8 @@ mod tests {
         }
     }
 
-    fn import_both(rig: &ImportRig, albums: FakeAlbumStore) -> Vec<Error> {
+    fn import_both(rig: &ImportRig, lost: FakeClient, albums: FakeAlbumStore) -> Vec<Error> {
+        let lost = LostDownloads::new(FakeSentDownloads::default(), lost, clock);
         let failing = FakeStore {
             fail: true,
             ..FakeStore::default()
@@ -2887,7 +2891,12 @@ mod tests {
             FakeTagReader::default(),
             NoMetadata,
         );
-        block_on(import_completed(&imports, &movie_imports, &album_imports))
+        block_on(follow_downloads(
+            &lost,
+            &imports,
+            &movie_imports,
+            &album_imports,
+        ))
     }
 
     #[test]
@@ -2895,7 +2904,7 @@ mod tests {
         let rig = import_rig(&[stub(11)]);
         claim(&rig, 11, 1);
         complete(&rig, 1, 100, &[("a.mkv", 10)]);
-        let errors = import_both(&rig, FakeAlbumStore::default());
+        let errors = import_both(&rig, FakeClient::default(), FakeAlbumStore::default());
         assert!(matches!(errors.as_slice(), [Error::Store]));
         assert_eq!(in_library(&rig), [tmdb(11)]);
     }
@@ -2909,11 +2918,33 @@ mod tests {
             fail_searches: true,
             ..FakeAlbumStore::default()
         };
-        let errors = import_both(&rig, failing_albums);
+        let errors = import_both(&rig, FakeClient::default(), failing_albums);
         assert!(matches!(
             errors.as_slice(),
             [Error::Store, Error::TorrentClient, Error::Store]
         ));
+    }
+
+    #[test]
+    fn lost_downloads_are_followed_before_the_imports_and_a_failure_stops_neither() {
+        let rig = import_rig(&[stub(11)]);
+        claim(&rig, 11, 1);
+        complete(&rig, 1, 100, &[("a.mkv", 10)]);
+        let lost = FakeClient::default();
+        *lost.progress_down.lock().expect("lock") = true;
+        let failing_albums = FakeAlbumStore {
+            fail_searches: true,
+            ..FakeAlbumStore::default()
+        };
+        let errors = import_both(&rig, lost, failing_albums);
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [Error::TorrentClient, Error::Store, Error::Store]
+            ),
+            "{errors:?}"
+        );
+        assert_eq!(in_library(&rig), [tmdb(11)]);
     }
 
     fn error_of(rig: &ImportRig, id: u32) -> Option<String> {
