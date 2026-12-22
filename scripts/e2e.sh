@@ -42,13 +42,14 @@ app_env=(env -u ENTERTAINARR_TMDB_ACCESS_TOKEN -u ENTERTAINARR_TMDB_BASE_URL
   -u ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS -u ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS)
 
 # Extra arguments are env assignments for this start; $config picks the file.
+# The waits tolerate a missing file: a background command creates it only once its shell runs.
 start() {
   log="$dir/log.$((++n))"
   ENTERTAINARR_CONFIG="${config:-$dir/config.toml}" "${app_env[@]}" "$@" "$bin" 2>"$log" >"$log.out" &
   pid=$!
   addr=
   for _ in $(seq 50); do
-    addr=$(sed -n 's/^listening on //p' "$log")
+    addr=$(sed -n 's/^listening on //p' "$log" 2>/dev/null || true)
     [ -z "$addr" ] || break
     kill -0 "$pid" 2>/dev/null || fail "server exited before listening"
     sleep 0.1
@@ -67,7 +68,7 @@ stop() {
 listen_addr() {
   local found=
   for _ in $(seq 50); do
-    found=$(sed -n 's/^listening on //p' "$1")
+    found=$(sed -n 's/^listening on //p' "$1" 2>/dev/null || true)
     [ -z "$found" ] || { echo "$found"; return 0; }
     kill -0 "$2" 2>/dev/null || fail "$3 exited before listening"
     sleep 0.1
