@@ -346,6 +346,17 @@
 {#if error}<p role="alert">{error}</p>{/if}
 {#if review}
   <h2 tabindex="-1" bind:this={reviewHeading}>Review</h2>
+  <h3>To check</h3>
+  {#if review.toCheck.length === 0}
+    <p>None.</p>
+  {:else}
+    <p>These folders are not saved. The next scan lists them again.</p>
+    <ul>
+      {#each review.toCheck as { folder, files, to_check }, i (i)}
+        <li>{folder}: {files === null ? '' : `${fileCount(files)}. `}{checkText(to_check)}</li>
+      {/each}
+    </ul>
+  {/if}
   {#if review.matched.length === 0}
     <p>Nothing to save.</p>
   {:else}
@@ -405,17 +416,6 @@
           <p>{fileCount(files)}. No Episode to add.</p>
           {@render listedDetails(folder, match.listed)}
         </li>
-      {/each}
-    </ul>
-  {/if}
-  <h3>To check</h3>
-  {#if review.toCheck.length === 0}
-    <p>None.</p>
-  {:else}
-    <p>These folders are not saved.</p>
-    <ul>
-      {#each review.toCheck as { folder, files, to_check }, i (i)}
-        <li>{folder}: {files === null ? '' : `${fileCount(files)}. `}{checkText(to_check)}</li>
       {/each}
     </ul>
   {/if}
