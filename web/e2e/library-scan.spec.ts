@@ -151,9 +151,9 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'Zed_folder: This folder cannot be read.',
   ])
   await expect(rows(page, 'Matched')).toHaveText([
-    'Fallout (2024) from Fallout (2024) 1 file. Already subscribed. It keeps its choice: Everything.',
-    'Fallout (2024) from fallout_2024 10 files. Already subscribed. It keeps its choice: Everything.',
-    /^\s*Zulu from zulu\s+1 file\.\s+Episodes wanted\s+New Episodes only\s*Everything\s*$/,
+    'Fallout (2024) from Fallout (2024) 1 file. 3 Episodes will be added to the Library. Already subscribed. It keeps its choice: Everything.',
+    'Fallout (2024) from fallout_2024 10 files. 1 Episode will be added to the Library. Already subscribed. It keeps its choice: Everything.',
+    /^\s*Zulu from zulu\s+1 file\.\s+No Episode will be added to the Library\.\s+Episodes wanted\s+New Episodes only\s*Everything\s*$/,
   ])
   await expect(rows(page, 'Nothing to add')).toHaveText([
     'amber Tide (2001) from amber 2 files. No Episode to add.',
@@ -351,6 +351,7 @@ test('a failed scan shows one alert and the next scan works', async ({ page }) =
     ['TMDB down', status(502), 'TMDB is not responding. Try again later.'],
     ['unknown refusal', status(409), failed],
     ['inherited name', status(409, 'constructor'), failed],
+    ['save-only reason', status(409, 'fewer_files'), failed],
     ['refusal without a reason', (route) => route.fulfill({ status: 409, json: {} }), failed],
     ['refusal not JSON', (route) => route.fulfill({ status: 409, body: '<html>' }), failed],
     ['server error', status(500), failed],
@@ -554,7 +555,14 @@ test('each refused or unreadable save says why', async ({ page }) => {
     (route) =>
       route.fulfill({ status, body: text })
   const outcomes: [Answer, string][] = [
-    [refused('fewer_files'), 'fewer_files'],
+    [refused('folder_missing'), 'Its folder is no longer there. Scan again.'],
+    [
+      refused('match_changed'),
+      'Its folder changed since the scan and no longer matches this Show. Scan again.',
+    ],
+    [refused('folder_unreadable'), 'Its folder cannot be read. Scan again.'],
+    [refused('fewer_files'), 'Its folder has fewer files than at the scan. Scan again.'],
+    [refused('not_subscribed'), 'Someone unsubscribed from it since the scan. Scan again.'],
     [refused('constructor'), 'constructor'],
     [
       refused('missing'),
@@ -582,7 +590,7 @@ test('each refused or unreadable save says why', async ({ page }) => {
     outcomes.map(([, text], i) => `S${id(i)} (2001) from ${id(i)}: ${text}`),
   )
   await expect(page.getByText('None.', { exact: true })).toHaveCount(1)
-  await expect(page.getByRole('status')).toHaveText('Finished: 0 saved, 12 not saved.')
+  await expect(page.getByRole('status')).toHaveText('Finished: 0 saved, 16 not saved.')
 })
 
 test('a forbidden save stops the run and lists the rows not sent', async ({ page }) => {
