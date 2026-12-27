@@ -92,6 +92,24 @@ The optional `[schedule]` section sets how often the app searches Wanted Episode
 
 In a compose file, write each `$` in the hash as `$$`, because compose interpolates `$`.
 
+## Library scan
+
+The Admin opens **Library scan** on the home page to bring in the Shows already in `library.tv`. Check that the disk is mounted before a scan. The app refuses to scan a folder that is missing or empty, but it cannot tell that a mounted disk lacks some files.
+
+The scan reads each folder in `library.tv` as one Show and saves nothing. It then lists what it found. No file is moved, renamed, changed or deleted, by the scan or by a save.
+
+A folder is matched when the TVDB id in its `tvshow.nfo` finds a Show on TMDB. Otherwise it is matched when exactly one TMDB Show has the folder's title, ignoring case and punctuation, and its year, as in `Show Name (2020)` or `show_name_2020`. Any other folder is listed under **To check** and is not saved. The same holds for two folders of one Show that has no Subscription yet.
+
+The scan counts only files that end in `.mkv`, `.mp4`, `.avi`, `.m4v`, `.mov`, `.ts` or `.wmv`. Any other file is neither listed nor added. The scan also skips links, folders inside a Show folder whose name starts with a dot, and files whose name starts with `._`.
+
+Files are matched by the season and Episode numbers in their name only, such as `S01E01`, `S01E05-E12` or `S01E01E02`. A title in the file name is not compared with TMDB, so check Shows whose files are numbered differently from TMDB. Specials and files with no such number are listed and not added. A file is also listed when TMDB does not have one of its Episodes, or when another file is used for it. The other Episodes of that file are still added.
+
+Every matched Show that a save would change starts selected. For a Show with no Subscription, choose **New Episodes only**, the default, which leaves out the Episodes that aired before today and have no file, or **Everything**, which makes them Wanted. With **Everything**, an aired Episode is also Wanted when its only file was not added, unless it is a special. A Show already subscribed to keeps its choice. Wanted Episodes wait for the usual periodic search.
+
+**Save selected Shows** saves one folder after the other, then reports what was saved and what was not. Keep the page open until the report. Saving again is safe: it adds only new files, and keeps each Show's choice and the paths already recorded. An Episode stays in the Library when its file is gone. A folder is not saved when it has fewer files than at the scan, as when a disk drops.
+
+The scan is one request that answers only at the end. It can take minutes with many folders, and it cannot resume. A reverse proxy with a short timeout may cut it: nothing is saved, and a new scan starts from the beginning, so raise that timeout. Each folder is saved by its own request. If one of those is cut, the folder may have been saved: scan again to see.
+
 ## Migrating from sonarr
 
 The Admin opens **Migrate from sonarr** on the home page and enters sonarr's URL and API key. The key is used for that one run and never stored. When sonarr's container sees the Library at another path, also give sonarr's path prefix and the entertainarr prefix for the same folder, inside `library.tv`.
@@ -217,7 +235,7 @@ Every five minutes, and once at boot, the app copies each completed download int
 - **`library.tv` and `library.movies` are folders inside the rclone mount.** Do not set either to the mount point. The app never creates these folders, so create them on the mount before the first start. When the mount is down the folders are missing and imports fail and retry. With the mount point as the root, a dropped mount would send imports to the Pi's local disk.
 - **`library.music` is a folder on local disk, not inside the rclone mount.** It is shared by samba. Create it before the first start, writable by uid 1000. The app never creates it.
 - **Permissions.** The app runs as uid 1000. That user must be able to write in the TV, Movie and music folders and read the downloads.
-- **Existing folders.** An import looks for `Show Name (Year)`, `Movie Title (Year)` or `Artist/Album (Year)`. A folder with another name is not reused, and the app creates a second folder next to it. Rename existing folders to that pattern first.
+- **Existing folders.** An import looks for `Show Name (Year)`, `Movie Title (Year)` or `Artist/Album (Year)`. A folder with another name is not reused, and the app creates a second folder next to it. To keep one folder per Show, Movie or Album, rename existing folders to that pattern before a Library scan or a migration, because both record where the files are.
 - **Leftover files.** A process killed during a copy can leave a `.entertainarr-*` temporary file in a Season, Movie or Album folder. It is safe to delete. The next import of that Episode, Movie or Album still succeeds.
 - **Failures.** A failed import shows its error on the Episode, in the Movie list or on the Album, and is retried on the next pass. The Album stays Wanted, and the Episode stays Wanted or Left out.
 
