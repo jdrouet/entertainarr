@@ -28,6 +28,9 @@ p role=alert    (scan or save error, only when set)
 
 -- review, after a scan --
 h2 tabindex=-1  Review
+h3  To check
+p   These folders are not saved. The next scan lists them again.
+ul  li  night_ferry: 6 files. No certain match on TMDB.
 p   Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest.
 p   With New Episodes only, Episodes that aired before today and have no file are Left out. With Everything, they are Wanted and searched for.
 fieldset  legend > h3 "Matched"
@@ -46,9 +49,6 @@ button  Save selected Shows
 h3  Nothing to add
 ul  li  [poster] Harbour Lights (2019) from harbour_lights_2019
         p  4 files. No Episode to add.
-h3  To check
-p   These folders are not saved.
-ul  li  night_ferry: 6 files. No certain match on TMDB.
 
 -- report, after a save; replaces the review --
 h2 tabindex=-1  Report
@@ -62,7 +62,7 @@ ul  li  Fallout (2024) from fallout_2024: 8 Episodes added to the Library. Episo
 - **Rows.** Matched and Nothing to add are sorted by `label()` then folder, To check by folder, all with `localeCompare`. The file count covers every video file in the folder, season folders included. Inside a Show's folder, folders whose name starts with `.` and files whose name starts with `._` are skipped. A Show's folder may itself start with `.`. `label()` omits a null year.
 - **Matched** holds the folders that saving would change: a Show not subscribed to, even with no usable file, or a subscribed Show with Episodes to add. All are preselected. **Nothing to add** holds subscribed Shows with no Episode to add, so they have no checkbox and send no request.
 - **Choice.** One native `<select>`, `New Episodes only` by default. It is one tab stop per row and shows the current value. A subscribed Show has no select.
-- **To check** has no control. In #305 its controls go inside the `li`, after the text.
+- **To check** comes first because it is the only section that needs a decision. It has no control. In #305 its controls go inside the `li`, after the text.
 - **Empty sections.** With no Matched row, `<p>Nothing to save.</p>` replaces the two explanatory paragraphs, the fieldset and the save button. An empty Nothing to add or To check list keeps its h3 and shows `None.`, as in the Migration reports. The same holds for both report lists.
 - **Counts.** Use the singular for 1: `1 file.`, `1 Episode will be added to the Library.`, `1 file not fully used in …`. For 0: `No Episode will be added to the Library.` and `No Episodes added to the Library.`
 - **No `<form>`.** Both buttons are `type="button"`, so Enter on a checkbox cannot start a save.
