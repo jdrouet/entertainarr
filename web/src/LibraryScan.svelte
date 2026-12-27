@@ -113,6 +113,13 @@
     403: 'Only the Admin can scan the Library.',
     502: 'TMDB is not responding. Try again later.',
   }
+  const saveReasons: Record<string, string> = {
+    folder_missing: 'Its folder is no longer there. Scan again.',
+    match_changed: 'Its folder changed since the scan and no longer matches this Show. Scan again.',
+    folder_unreadable: 'Its folder cannot be read. Scan again.',
+    fewer_files: 'Its folder has fewer files than at the scan. Scan again.',
+    not_subscribed: 'Someone unsubscribed from it since the scan. Scan again.',
+  }
   // Codes come from the answer, so `constructor` must not find an inherited member.
   const lookUp = (table: Record<string, string>, code: string | number) =>
     Object.hasOwn(table, code) ? table[code] : undefined
@@ -122,10 +129,13 @@
   const rowName = ({ folder, match }: Matched) => `${label(match.show)} from ${folder}`
   const noAnswer = 'No answer. It may have been saved. Scan again to see.'
   const adminOnly = 'Only the Admin can save Shows.'
+  const episodeCount = (n: number) => (n === 1 ? '1 Episode' : `${String(n)} Episodes`)
+  const toAddText = (n: number) =>
+    `${n === 0 ? 'No Episode' : episodeCount(n)} will be added to the Library.`
 
   function addedText(n: number) {
     if (n === 0) return 'No Episodes added to the Library.'
-    return `${n === 1 ? '1 Episode' : `${String(n)} Episodes`} added to the Library.`
+    return `${episodeCount(n)} added to the Library.`
   }
 
   const isSaved = (v: unknown): v is { episodes_added: number; new_episodes_only: boolean } =>
@@ -244,7 +254,7 @@
   function refusal(code: number, body: unknown) {
     if (code === 502) return alerts[502]
     const reason = code === 409 ? reasonOf(body) : ''
-    return reason ? (lookUp(alerts, reason) ?? reason) : noAnswer
+    return reason ? (lookUp(saveReasons, reason) ?? lookUp(alerts, reason) ?? reason) : noAnswer
   }
 
   async function save() {
@@ -357,7 +367,7 @@
               {@render poster(row.match.show)}
               {label(row.match.show)} from {row.folder}
             </label>
-            <p>{fileCount(row.files)}.</p>
+            <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}</p>
             {#if row.match.new_episodes_only === null}
               <label>
                 Episodes wanted
