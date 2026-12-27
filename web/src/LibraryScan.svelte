@@ -3,6 +3,8 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { call, isShow, label, type Show } from './api'
 
+  type Episode = { season: number; number: number }
+  type ListedFile = { path: string; reason: string; episodes: Episode[]; more: number }
   type Matched = {
     folder: string
     files: number
@@ -10,6 +12,7 @@
       show: Show
       new_episodes_only: boolean | null
       episodes_to_add: number
+      listed: ListedFile[]
     }
     to_check: null
   }
@@ -21,6 +24,29 @@
   }
   type Folder = Matched | ToCheck
 
+  const isEpisode = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'season' in v &&
+    typeof v.season === 'number' &&
+    'number' in v &&
+    typeof v.number === 'number'
+
+  // The text of `extra` and `not_on_tmdb` names Episodes, so one of them must be there.
+  const isListedFile = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'path' in v &&
+    typeof v.path === 'string' &&
+    'reason' in v &&
+    typeof v.reason === 'string' &&
+    'episodes' in v &&
+    Array.isArray(v.episodes) &&
+    v.episodes.every(isEpisode) &&
+    (v.episodes.length > 0 || (v.reason !== 'extra' && v.reason !== 'not_on_tmdb')) &&
+    'more' in v &&
+    typeof v.more === 'number'
+
   const isMatch = (v: unknown) =>
     typeof v === 'object' &&
     v !== null &&
@@ -29,7 +55,10 @@
     'new_episodes_only' in v &&
     (v.new_episodes_only === null || typeof v.new_episodes_only === 'boolean') &&
     'episodes_to_add' in v &&
-    typeof v.episodes_to_add === 'number'
+    typeof v.episodes_to_add === 'number' &&
+    'listed' in v &&
+    Array.isArray(v.listed) &&
+    v.listed.every(isListedFile)
 
   const isToCheck = (v: unknown, files: unknown) =>
     typeof v === 'object' &&
@@ -63,17 +92,50 @@
     )
   }
 
+  const listedReasons: Record<string, string> = {
+    no_number: 'no season and Episode number.',
+    special: 'specials are not added.',
+    bad_name: 'its name cannot be read.',
+  }
   const checkReasons: Record<string, string> = {
     no_match: 'No certain match on TMDB.',
     bad_name: 'Its name cannot be read.',
     unreadable: 'This folder cannot be read.',
   }
+  const alerts: Record<string, string> = {
+    missing: 'The TV Library folder is missing. Check that its disk is mounted, then scan again.',
+    empty:
+      'The TV Library folder has no Show folder. Check that its disk is mounted, then scan again.',
+    unreadable:
+      'The TV Library folder cannot be read. Check its permissions and that its disk is mounted, then scan again.',
+    403: 'Only the Admin can scan the Library.',
+    502: 'TMDB is not responding. Try again later.',
+  }
+  // Codes come from the answer, so `constructor` must not find an inherited member.
+  const lookUp = (table: Record<string, string>, code: string | number) =>
+    Object.hasOwn(table, code) ? table[code] : undefined
+  const pad = (n: number) => String(n).padStart(2, '0')
   const fileCount = (n: number) => (n === 1 ? '1 file' : `${String(n)} files`)
+
+  // Unreadable characters are replaced, so two `bad_name` files can share a path; each has one line.
+  function listedFiles(listed: ListedFile[]) {
+    const badNames = listed.filter((f) => f.reason === 'bad_name')
+    const others = listed.filter((f) => f.reason !== 'bad_name')
+    return badNames.length + new Set(others.map((f) => f.path)).size
+  }
+
+  function listedText({ reason, episodes, more }: ListedFile) {
+    const codes = episodes.map((e) => `S${pad(e.season)}E${pad(e.number)}`).join(', ')
+    if (reason === 'extra') return `extra file for ${codes}.`
+    if (reason !== 'not_on_tmdb') return lookUp(listedReasons, reason) ?? reason
+    if (more > 0) return `${codes} and ${String(more)} more are not on TMDB.`
+    return `${codes} ${episodes.length === 1 ? 'is' : 'are'} not on TMDB.`
+  }
 
   function checkText({ reason, show }: ToCheck['to_check']) {
     if (reason === 'two_folders' && show)
       return `Matches ${label(show)}, and so does another folder.`
-    return checkReasons[reason] ?? reason
+    return lookUp(checkReasons, reason) ?? reason
   }
 
   const byShow = (a: Matched, b: Matched) =>
@@ -99,9 +161,14 @@
   let reviewHeading = $state<HTMLHeadingElement>()
   const broken = new SvelteSet<number>()
 
-  function fail() {
+  const reasonOf = (body: unknown) =>
+    typeof body === 'object' && body !== null && 'reason' in body && typeof body.reason === 'string'
+      ? body.reason
+      : ''
+
+  function fail(cause: string | number = '') {
     status = ''
-    error = 'The scan did not finish. Nothing was saved. Scan again.'
+    error = lookUp(alerts, cause) ?? 'The scan did not finish. Nothing was saved. Scan again.'
   }
 
   async function scan() {
@@ -118,7 +185,9 @@
         status = `Scan finished: ${String(review.matched.length)} matched, ${String(review.toCheck.length)} to check, ${String(review.nothingToAdd.length)} with nothing to add.`
         await tick()
         reviewHeading?.focus()
-      } else if (res.status !== 401) fail()
+      } else if (res.status !== 401) {
+        fail(res.status === 409 ? reasonOf(await res.json()) : res.status)
+      }
     } catch {
       fail()
     }
@@ -149,6 +218,16 @@
           {@render poster(match.show)}
           {label(match.show)} from {folder}
           <p>{fileCount(files)}.{note}</p>
+          {#if match.listed.length > 0}
+            <details>
+              <summary>{fileCount(listedFiles(match.listed))} not fully used in {folder}</summary>
+              <ul>
+                {#each match.listed as file, j (j)}
+                  <li>{file.path}: {listedText(file)}</li>
+                {/each}
+              </ul>
+            </details>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -186,10 +265,12 @@
 
 <style>
   li,
-  p {
+  p,
+  summary {
     overflow-wrap: anywhere;
   }
-  button {
+  button,
+  summary {
     min-height: 24px;
   }
 </style>

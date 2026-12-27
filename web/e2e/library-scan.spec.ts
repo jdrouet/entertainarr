@@ -15,7 +15,16 @@ function show(tmdb_id: number, title: string, year: number | null = 2001, poster
   return { tmdb_id, title, first_air_year: year, poster_url: poster ?? null }
 }
 
-type Options = { files?: number; add?: number; newOnly?: boolean }
+function listed(path: string, reason: string, numbers: number[] = [], more = 0) {
+  return { path, reason, episodes: numbers.map((number) => ({ season: 1, number })), more }
+}
+
+type Options = {
+  files?: number
+  add?: number
+  newOnly?: boolean
+  listed?: ReturnType<typeof listed>[]
+}
 
 function matched(folder: string, s: ReturnType<typeof show>, o: Options = {}) {
   return {
@@ -25,6 +34,7 @@ function matched(folder: string, s: ReturnType<typeof show>, o: Options = {}) {
       show: s,
       new_episodes_only: o.newOnly ?? null,
       episodes_to_add: o.add ?? 1,
+      listed: o.listed ?? [],
     },
     to_check: null,
   }
@@ -79,7 +89,7 @@ test('a scan puts each folder in one section, in display order, and saves nothin
       matched('zulu', show(3, 'Zulu', null), { files: 1, add: 0 }),
       toCheck('copy_of_fallout', 'two_folders', 1, fallout),
       matched('amber', show(4, 'amber Tide'), { add: 0, newOnly: false }),
-      toCheck('odd', 'odd_code', 2),
+      toCheck('odd', 'constructor', 2),
       matched('Fallout (2024)', fallout, { files: 1, add: 3, newOnly: false }),
       toCheck('apple', 'bad_name', 3),
       toCheck('b?d', 'bad_name', 1),
@@ -99,7 +109,7 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'b?d: 2 files. Its name cannot be read.',
     'copy_of_fallout: 1 file. Matches Fallout (2024), and so does another folder.',
     'night_ferry: 6 files. No certain match on TMDB.',
-    'odd: 2 files. odd_code',
+    'odd: 2 files. constructor',
     'Zed_folder: This folder cannot be read.',
   ])
   await expect(rows(page, 'Matched')).toHaveText([
@@ -125,10 +135,83 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   await expect(page.locator('main')).toContainText(
     'Each folder in the TV Library folder is read as one Show. Links are not listed. This page shows what a scan finds and saves nothing.',
   )
+  await expect(page.locator('details')).toHaveCount(0)
 
   await page.getByRole('link', { name: 'Back to home' }).click()
   await expect(page.getByRole('link', { name: 'Manage Users' })).toBeVisible()
   await expect(page.locator('a[href="/library-scan"]')).toHaveCount(0)
+})
+
+test('each listed file says why, and the summary counts files', async ({ page }) => {
+  const twenty = Array.from({ length: 20 }, (_, i) => i + 1)
+  const codes = twenty.map((n) => `S01E${String(n).padStart(2, '0')}`).join(', ')
+  await scanned(
+    page,
+    matched('a_show', show(1, 'A'), {
+      listed: [
+        listed('trailer.mp4', 'no_number'),
+        listed('one.mkv', 'not_on_tmdb', [9]),
+        listed('two.mkv', 'not_on_tmdb', [11, 12]),
+        listed('many.mkv', 'not_on_tmdb', twenty, 480),
+        listed('extra.mkv', 'extra', [1]),
+        listed('extras.mkv', 'extra', [1, 2]),
+        listed('S00/x.mkv', 'special'),
+        listed('bad.mkv', 'bad_name'),
+        listed('new.mkv', 'constructor'),
+        listed('full.mkv', 'not_on_tmdb', twenty),
+      ],
+    }),
+    matched('b_show', show(2, 'B'), {
+      listed: [listed('S01/b.mp4', 'extra', [1]), listed('S01/b.mp4', 'not_on_tmdb', [9])],
+    }),
+    matched('c_show', show(3, 'C'), {
+      add: 0,
+      newOnly: false,
+      listed: [listed('c.mkv', 'no_number')],
+    }),
+    matched('d_show', show(4, 'D')),
+    matched('e_show', show(5, 'E'), {
+      listed: [listed('b?d.mkv', 'bad_name'), listed('b?d.mkv', 'bad_name')],
+    }),
+  )
+
+  await expect(page.locator('summary')).toHaveText([
+    '10 files not fully used in a_show',
+    '1 file not fully used in b_show',
+    '2 files not fully used in e_show',
+    '1 file not fully used in c_show',
+  ])
+  await expect(page.locator('details li')).toHaveText([
+    'trailer.mp4: no season and Episode number.',
+    'one.mkv: S01E09 is not on TMDB.',
+    'two.mkv: S01E11, S01E12 are not on TMDB.',
+    `many.mkv: ${codes} and 480 more are not on TMDB.`,
+    'extra.mkv: extra file for S01E01.',
+    'extras.mkv: extra file for S01E01, S01E02.',
+    'S00/x.mkv: specials are not added.',
+    'bad.mkv: its name cannot be read.',
+    'new.mkv: constructor',
+    `full.mkv: ${codes} are not on TMDB.`,
+    'S01/b.mp4: extra file for S01E01.',
+    'S01/b.mp4: S01E09 is not on TMDB.',
+    'b?d.mkv: its name cannot be read.',
+    'b?d.mkv: its name cannot be read.',
+    'c.mkv: no season and Episode number.',
+  ])
+  await expect(rows(page, 'Nothing to add').locator('details')).toHaveCount(1)
+})
+
+test('a long list of files stays closed until the keyboard opens it', async ({ page }) => {
+  const files = Array.from({ length: 5000 }, (_, i) =>
+    listed(`file ${String(i + 1)}.mkv`, 'no_number'),
+  )
+  await scanned(page, matched('big', show(1, 'Big'), { listed: files }))
+  const last = page.getByText('file 5000.mkv: no season and Episode number.')
+
+  await expect(page.locator('details')).toHaveCount(1)
+  await expect(last).toBeHidden()
+  await page.locator('summary').press('Enter')
+  await expect(last).toBeVisible()
 })
 
 test('a poster shows only when its image loads', async ({ page }) => {
@@ -197,7 +280,7 @@ test('a running scan removes the last answer and ignores a second one', async ({
 })
 
 test('a failed scan shows one alert and the next scan works', async ({ page }) => {
-  const good = matched('a', show(1, 'A'))
+  const good = matched('a', show(1, 'A'), { listed: [listed('x.mkv', 'extra', [1])] })
   const unmatched = toCheck('b', 'no_match')
   const status =
     (code: number, reason = 'x'): Answer =>
@@ -207,29 +290,64 @@ test('a failed scan shows one alert and the next scan works', async ({ page }) =
     (body: unknown): Answer =>
     (route) =>
       route.fulfill({ json: body })
-  const failures: [string, Answer][] = [
-    ['refused', status(409, 'missing')],
-    ['forbidden', status(403)],
-    ['TMDB down', status(502)],
-    ['server error', status(500)],
-    ['network cut', (route) => route.abort()],
-    ['not JSON', (route) => route.fulfill({ body: '<html>' })],
-    ['no folders', json({})],
-    ['neither', answer({ ...unmatched, to_check: null })],
-    ['both', answer({ ...good, to_check: unmatched.to_check })],
-    ['match without a Show', answer({ ...good, match: { ...good.match, show: undefined } })],
-    ['match without a count', answer({ ...good, files: null })],
-    ['no match without a count', answer(toCheck('b', 'no_match', null))],
-    ['unreadable with a count', answer(toCheck('b', 'unreadable', 6))],
-    ['two folders without a Show', answer(toCheck('b', 'two_folders'))],
+  const missing =
+    'The TV Library folder is missing. Check that its disk is mounted, then scan again.'
+  const empty =
+    'The TV Library folder has no Show folder. Check that its disk is mounted, then scan again.'
+  const unreadable =
+    'The TV Library folder cannot be read. Check its permissions and that its disk is mounted, then scan again.'
+  const failures: [string, Answer, string][] = [
+    ['missing', status(409, 'missing'), missing],
+    ['empty', status(409, 'empty'), empty],
+    ['unreadable', status(409, 'unreadable'), unreadable],
+    ['forbidden', status(403), 'Only the Admin can scan the Library.'],
+    ['TMDB down', status(502), 'TMDB is not responding. Try again later.'],
+    ['unknown refusal', status(409), failed],
+    ['inherited name', status(409, 'constructor'), failed],
+    ['refusal without a reason', (route) => route.fulfill({ status: 409, json: {} }), failed],
+    ['refusal not JSON', (route) => route.fulfill({ status: 409, body: '<html>' }), failed],
+    ['server error', status(500), failed],
+    ['network cut', (route) => route.abort(), failed],
+    ['not JSON', (route) => route.fulfill({ body: '<html>' }), failed],
+    ['no folders', json({}), failed],
+    ['neither', answer({ ...unmatched, to_check: null }), failed],
+    ['both', answer({ ...good, to_check: unmatched.to_check }), failed],
+    [
+      'match without a Show',
+      answer({ ...good, match: { ...good.match, show: undefined } }),
+      failed,
+    ],
+    ['match without a count', answer({ ...good, files: null }), failed],
+    ['no listed files', answer({ ...good, match: { ...good.match, listed: undefined } }), failed],
+    [
+      'listed file without Episodes',
+      answer({
+        ...good,
+        match: { ...good.match, listed: [{ path: 'x', reason: 'extra', more: 0 }] },
+      }),
+      failed,
+    ],
+    [
+      'extra with no Episode',
+      answer({ ...good, match: { ...good.match, listed: [listed('x', 'extra')] } }),
+      failed,
+    ],
+    [
+      'not on TMDB with no Episode',
+      answer({ ...good, match: { ...good.match, listed: [listed('x', 'not_on_tmdb')] } }),
+      failed,
+    ],
+    ['no match without a count', answer(toCheck('b', 'no_match', null)), failed],
+    ['unreadable with a count', answer(toCheck('b', 'unreadable', 6)), failed],
+    ['two folders without a Show', answer(toCheck('b', 'two_folders')), failed],
   ]
   let current = answer()
   await page.route(isScan, (route) => current(route))
   await openPage(page)
-  for (const [name, failure] of failures) {
+  for (const [name, failure, text] of failures) {
     current = failure
     await button(page).click()
-    await expect(page.getByRole('alert'), name).toHaveText(failed)
+    await expect(page.getByRole('alert'), name).toHaveText(text)
     await expect(page.getByRole('status'), name).toHaveText('')
     await expect(review(page), name).toHaveCount(0)
     await expect(button(page), name).toBeFocused()
@@ -267,7 +385,13 @@ test('a user sees the refusal and the page sends nothing', async ({ page }, test
 test('nothing scrolls sideways at 320px', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   const long = 'unbroken'.repeat(20)
-  await scanned(page, matched(long, show(1, long)), toCheck(`${long}2`, 'no_match'))
+  await scanned(
+    page,
+    matched(long, show(1, long), { listed: [listed(`${long}.mkv`, 'no_number')] }),
+    toCheck(`${long}2`, 'no_match'),
+  )
+  await page.locator('summary').click()
+  await expect(page.getByText(`${long}.mkv`)).toBeVisible()
 
   expect(await page.evaluate<number>('document.documentElement.scrollWidth')).toBeLessThanOrEqual(
     320,
@@ -279,9 +403,11 @@ test('the page reads the answer of the real server', async ({ page }) => {
   await openPage(page)
   await button(page).click()
 
-  await expect(
-    page.getByRole('listitem').filter({ hasText: 'Stub Other (2019) from by_nfo' }),
-  ).toContainText('1 file.')
+  const row = page.getByRole('listitem').filter({ hasText: 'Stub Other (2019) from by_nfo' })
+  await expect(row).toContainText('2 files.')
+  await expect(row.locator('summary')).toHaveText('1 file not fully used in by_nfo')
+  await row.locator('summary').click()
+  await expect(row.getByText('trailer.mkv: no season and Episode number.')).toBeVisible()
   await expect(rows(page, 'To check')).toHaveText([
     'unknown_2020: 1 file. No certain match on TMDB.',
   ])
