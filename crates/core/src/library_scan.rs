@@ -340,6 +340,10 @@ fn is_video(file: &Path) -> bool {
     known_extension(file, &VIDEO_EXTENSIONS).is_some()
 }
 
+fn video_count(folder: &ShowFolder) -> usize {
+    folder.files.iter().filter(|file| is_video(file)).count()
+}
+
 /// What each file of one folder gives on its own, and the videos still to choose among.
 fn read_folder(
     library: &Path,
@@ -413,12 +417,14 @@ fn numbered(library: &Path, name: &str, file: &Path) -> Result<(String, FileEpis
 }
 
 /// Why the Admin has to look at a Show folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToCheck {
     NoMatch,
     Unreadable,
     /// The folder name is not UTF-8.
     BadName,
+    /// This and another folder match the same Show, which is not subscribed to.
+    TwoFolders(ShowSummary),
 }
 
 /// What a scan found for one Show folder.
@@ -471,6 +477,7 @@ where
     }
 
     /// What saving each Show folder would add, sorted by folder name. Writes nothing.
+    /// An Episode held by several folders of one Show counts once.
     ///
     /// # Errors
     /// `Forbidden` for a User, before anything is read. [`Error::ScanRefused`] if the TV Library
@@ -482,35 +489,50 @@ where
             return Err(Error::ScanRefused(ScanRefusal::LibraryEmpty));
         }
         names.sort();
-        let mut scanned = Vec::with_capacity(names.len());
-        for name in names {
-            scanned.push(self.scan_folder(&name).await?);
+        let mut rows = Vec::with_capacity(names.len());
+        let mut shows = BTreeMap::new();
+        for name in &names {
+            match self.find(name).await? {
+                Ok((name, folder, show)) => shows
+                    .entry(show.summary.id)
+                    .or_insert_with(|| (show, Vec::new()))
+                    .1
+                    .push((name, folder)),
+                Err(row) => rows.push(row),
+            }
         }
-        Ok(scanned)
+        for (show, folders) in shows.into_values() {
+            rows.extend(self.matched(show, folders).await?);
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(rows)
     }
 
-    async fn scan_folder(&self, name: &OsStr) -> Result<ScannedFolder, Error> {
-        let mut scanned = ScannedFolder {
+    /// The folder with its Show, or its row when it has none.
+    async fn find<'a>(
+        &self,
+        name: &'a OsStr,
+    ) -> Result<Result<(&'a str, ShowFolder, Show), ScannedFolder>, Error> {
+        let to_check = |files, reason| ScannedFolder {
             name: name.to_string_lossy().into_owned(),
-            files: None,
-            outcome: FolderOutcome::ToCheck(ToCheck::Unreadable),
+            files,
+            outcome: FolderOutcome::ToCheck(reason),
         };
         let folder = match self.folders.read(name).await {
             Ok(folder) => folder,
             Err(Error::ScanRefused(ScanRefusal::FolderMissing | ScanRefusal::FolderUnreadable)) => {
-                return Ok(scanned);
+                return Ok(Err(to_check(None, ToCheck::Unreadable)));
             }
             Err(error) => return Err(error),
         };
-        scanned.files = Some(folder.files.iter().filter(|file| is_video(file)).count());
-        scanned.outcome = match name.to_str() {
-            None => FolderOutcome::ToCheck(ToCheck::BadName),
-            Some(name) => match self.match_folder(name, folder.tvdb_id).await? {
-                None => FolderOutcome::ToCheck(ToCheck::NoMatch),
-                Some(show) => self.matched(name, &folder, show).await?,
-            },
+        let files = Some(video_count(&folder));
+        let Some(name) = name.to_str() else {
+            return Ok(Err(to_check(files, ToCheck::BadName)));
         };
-        Ok(scanned)
+        Ok(match self.match_folder(name, folder.tvdb_id).await? {
+            None => Err(to_check(files, ToCheck::NoMatch)),
+            Some(show) => Ok((name, folder, show)),
+        })
     }
 
     /// The folder's Show: by the nfo id, else by the name's title and year.
@@ -540,23 +562,40 @@ where
         Ok(found)
     }
 
+    /// The rows of all the folders of one Show.
     async fn matched(
         &self,
-        name: &str,
-        folder: &ShowFolder,
         show: Show,
-    ) -> Result<FolderOutcome, Error> {
+        folders: Vec<(&str, ShowFolder)>,
+    ) -> Result<Vec<ScannedFolder>, Error> {
         let stored = self.store.stored_show(show.summary.id).await?;
-        let library = stored.as_ref().map_or(&[][..], |s| &s.library);
-        let chosen = choose_files(&self.library, &[(name, folder)], &show, library)
-            .pop()
-            .unwrap_or_default();
-        Ok(FolderOutcome::Matched {
-            wanted: stored.map(|s| s.wanted),
-            to_add: chosen.add.len(),
-            listed: chosen.listed,
-            show: show.summary,
-        })
+        let outcomes: Vec<_> = if stored.is_none() && folders.len() > 1 {
+            let reason = ToCheck::TwoFolders(show.summary.clone());
+            vec![FolderOutcome::ToCheck(reason); folders.len()]
+        } else {
+            let library = stored.as_ref().map_or(&[][..], |s| &s.library);
+            let group: Vec<_> = folders
+                .iter()
+                .map(|(name, folder)| (*name, folder))
+                .collect();
+            choose_files(&self.library, &group, &show, library)
+                .into_iter()
+                .map(|chosen| FolderOutcome::Matched {
+                    show: show.summary.clone(),
+                    wanted: stored.as_ref().map(|s| s.wanted),
+                    to_add: chosen.add.len(),
+                    listed: chosen.listed,
+                })
+                .collect()
+        };
+        let rows = folders.iter().zip(outcomes);
+        Ok(rows
+            .map(|((name, folder), outcome)| ScannedFolder {
+                name: (*name).to_owned(),
+                files: Some(video_count(folder)),
+                outcome,
+            })
+            .collect())
     }
 }
 
@@ -1154,6 +1193,128 @@ mod tests {
             };
             assert_eq!(got.expect("scan")[0].outcome, outcome);
         }
+    }
+
+    #[test]
+    fn two_folders_for_an_unsubscribed_show_are_to_check() {
+        let two = || Err(ToCheck::TwoFolders(summary(8, "Fallout", "2024-04-10")));
+        let first = ("Fallout (2024)", holding(0, &["S01E01.mkv"]));
+        let second = ("fallout_2024", holding(0, &["S01E01.mkv", "S01E02.mkv"]));
+        let third = ("Fallout_2024", holding(0, &[]));
+
+        let got = seen(&metadata(), &folders([first.clone(), second.clone()]));
+        let mut expected = row("Fallout (2024)", 1, two());
+        expected.extend(row("fallout_2024", 2, two()));
+        assert_eq!(got, expected);
+
+        let got = seen(&metadata(), &folders([first.clone(), second, third]));
+        expected.insert(1, (String::from("Fallout_2024"), Some(0), two()));
+        assert_eq!(got, expected);
+
+        let got = seen(&metadata(), &folders([first]));
+        assert_eq!(got, row("Fallout (2024)", 1, Ok(8)));
+    }
+
+    #[test]
+    fn folders_are_grouped_by_show_however_matched() {
+        let two = || Err(ToCheck::TwoFolders(summary(8, "Fallout", "2024-04-10")));
+        let folders = folders([
+            ("Vault", holding(80, &[])),
+            ("fallout_2024", holding(0, &[])),
+        ]);
+        let mut expected = row("Vault", 0, two());
+        expected.extend(row("fallout_2024", 0, two()));
+        assert_eq!(seen(&metadata(), &folders), expected);
+    }
+
+    #[test]
+    fn a_folder_of_another_show_stays_out_of_the_group() {
+        let two = || Err(ToCheck::TwoFolders(summary(8, "Fallout", "2024-04-10")));
+        let folders = folders([
+            ("Fallout (2024)", holding(0, &[])),
+            ("The Wire (2002)", holding(0, &[])),
+            ("fallout_2024", holding(0, &[])),
+        ]);
+        let mut expected = row("Fallout (2024)", 0, two());
+        expected.extend(row("The Wire (2002)", 0, Ok(7)));
+        expected.extend(row("fallout_2024", 0, two()));
+        assert_eq!(seen(&metadata(), &folders), expected);
+    }
+
+    fn airing() -> WantedEpisodes {
+        WantedEpisodes::AiringFrom(AirDate::parse("2024-01-01").expect("date"))
+    }
+
+    /// `subscribed`, wanting `airing` Episodes.
+    fn subscribed_airing() -> FakeStore {
+        let store = subscribed();
+        block_on(store.set_wanted_episodes(TmdbId::new(7).expect("id"), airing())).expect("set");
+        store
+    }
+
+    /// A row of The Wire as scanned with `subscribed_airing`.
+    fn wire_row(name: &str, files: usize, to_add: usize, listed: Vec<ListedFile>) -> ScannedFolder {
+        ScannedFolder {
+            name: name.to_owned(),
+            files: Some(files),
+            outcome: FolderOutcome::Matched {
+                show: summary(7, "The Wire", "2002-06-02"),
+                wanted: Some(airing()),
+                to_add,
+                listed,
+            },
+        }
+    }
+
+    #[test]
+    fn two_folders_of_a_subscribed_show_count_an_episode_once() {
+        let new = || holding(0, &["S01E03.mkv"]);
+        let extra = || vec![entry("S01E03.mkv", FileIssue::Extra, &[(1, 3)])];
+        let two = folders([("The Wire (2002)", new()), ("the_wire_2002", new())]);
+        let mut three = two.clone();
+        three.rows.push(("the_wire_(2002)".into(), new()));
+        let first = wire_row("The Wire (2002)", 1, 1, vec![]);
+        let last = wire_row("the_wire_2002", 1, 0, extra());
+        let middle = wire_row("the_wire_(2002)", 1, 0, extra());
+        for (folders, expected) in [
+            (two, vec![first.clone(), last.clone()]),
+            (three, vec![first, middle, last]),
+        ] {
+            let got = scan(&metadata(), &subscribed_airing(), &folders, &admin());
+            assert_eq!(got, Ok(expected));
+        }
+    }
+
+    #[test]
+    fn a_second_folder_still_counts_what_only_it_holds() {
+        let store = subscribed_airing();
+        store.rows.lock().expect("lock").get_mut(&7).expect("row").1[1].1 = false;
+        let folders = folders([
+            ("The Wire (2002)", holding(0, &["S01E03.mkv"])),
+            ("the_wire_2002", holding(0, &["S01E02.mkv", "S01E03.mkv"])),
+        ]);
+        let extra = entry("S01E03.mkv", FileIssue::Extra, &[(1, 3)]);
+        let expected = vec![
+            wire_row("The Wire (2002)", 1, 1, vec![]),
+            wire_row("the_wire_2002", 2, 1, vec![extra]),
+        ];
+        let got = scan(&metadata(), &store, &folders, &admin());
+        assert_eq!(got, Ok(expected));
+    }
+
+    #[test]
+    fn the_recorded_file_wins_across_folders() {
+        let folders = folders([
+            ("The Wire (2002)", holding(0, &["a S01E01.mkv"])),
+            ("the_wire_2002", holding(0, &["b S01E01.mkv"])),
+        ]);
+        let extra = entry("a S01E01.mkv", FileIssue::Extra, &[(1, 1)]);
+        let expected = vec![
+            wire_row("The Wire (2002)", 1, 0, vec![extra]),
+            wire_row("the_wire_2002", 1, 0, vec![]),
+        ];
+        let got = scan(&metadata(), &subscribed_airing(), &folders, &admin());
+        assert_eq!(got, Ok(expected));
     }
 
     #[test]
