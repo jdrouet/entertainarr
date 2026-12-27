@@ -161,6 +161,7 @@
       <a href="/sonarr">Migrate from sonarr</a>
       <a href="/radarr">Migrate from radarr</a>
       <a href="/lidarr">Migrate from lidarr</a>
+      <a href="/library-scan">Library scan</a>
     {/if}
     <button type="button" onclick={signOut}>Sign out</button>
   {/if}

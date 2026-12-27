@@ -184,8 +184,9 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   await expect(page.locator('details')).toHaveCount(0)
 
   await page.getByRole('link', { name: 'Back to home' }).click()
-  await expect(page.getByRole('link', { name: 'Manage Users' })).toBeVisible()
-  await expect(page.locator('a[href="/library-scan"]')).toHaveCount(0)
+  await page.getByRole('link', { name: 'Library scan' }).click()
+  await expect(page.getByRole('heading', { name: 'Library scan' })).toBeVisible()
+  await expect(page).toHaveURL('/library-scan')
 })
 
 test('each listed file says why, and the summary counts files', async ({ page }) => {
