@@ -25,7 +25,7 @@ impl TmdbId {
     }
 }
 
-/// A series' `TheTVDB` identity, as sonarr knows it; always positive.
+/// A series' `TheTVDB` identity, as sonarr and `tvshow.nfo` files give it; always positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TvdbId(NonZeroU32);
 
@@ -304,6 +304,19 @@ pub trait TvdbLookup: Send + Sync + 'static {
         &self,
         id: TvdbId,
     ) -> impl Future<Output = Result<Option<TmdbId>, Error>> + Send;
+}
+
+/// Port that searches Shows by title and first-air year.
+pub trait ShowsByYear: Send + Sync + 'static {
+    /// Every result the source has for `title` among Shows first aired in `year`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Metadata`] if the source fails.
+    fn shows_by_year(
+        &self,
+        title: &str,
+        year: u16,
+    ) -> impl Future<Output = Result<Vec<ShowSummary>, Error>> + Send;
 }
 
 /// What the last search for an Episode ended in.

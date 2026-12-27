@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use entertainarr_core::{
     AirDate, CountryCode, Episode, EpisodeNumber, Error as CoreError, Metadata, Movie,
-    MovieSummary, Person, PersonSummary, SeasonNumber, Show, ShowSummary, TmdbId, TvdbId,
-    TvdbLookup,
+    MovieSummary, Person, PersonSummary, SeasonNumber, Show, ShowSummary, ShowsByYear, TmdbId,
+    TvdbId, TvdbLookup,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
@@ -103,6 +103,18 @@ fn movie_summary(
     }
 }
 
+fn show_results(results: Vec<SearchResult>) -> impl Iterator<Item = ShowSummary> {
+    results.into_iter().filter_map(|r| {
+        Some(summary(
+            TmdbId::new(r.id)?,
+            r.name,
+            r.first_air_date.as_deref(),
+            r.poster_path,
+            None,
+        ))
+    })
+}
+
 const DIGITAL: u8 = 4;
 const PHYSICAL: u8 = 5;
 
@@ -163,19 +175,7 @@ impl Metadata for Tmdb {
             .await
             .map_err(|_| CoreError::Metadata)?;
         let page: SearchPage = decode(response).await?;
-        Ok(page
-            .results
-            .into_iter()
-            .filter_map(|r| {
-                Some(summary(
-                    TmdbId::new(r.id)?,
-                    r.name,
-                    r.first_air_date.as_deref(),
-                    r.poster_path,
-                    None,
-                ))
-            })
-            .collect())
+        Ok(show_results(page.results).collect())
     }
 
     async fn show(&self, id: TmdbId) -> Result<Option<Show>, CoreError> {
@@ -333,6 +333,29 @@ impl TvdbLookup for Tmdb {
     }
 }
 
+impl ShowsByYear for Tmdb {
+    async fn shows_by_year(&self, title: &str, year: u16) -> Result<Vec<ShowSummary>, CoreError> {
+        let mut shows = Vec::new();
+        let mut number = 1_u32;
+        loop {
+            let response = self
+                .get("/3/search/tv")
+                .query(&[("query", title)])
+                .query(&[("first_air_date_year", year)])
+                .query(&[("page", number)])
+                .send()
+                .await
+                .map_err(|_| CoreError::Metadata)?;
+            let page: SearchPage = decode(response).await?;
+            shows.extend(show_results(page.results));
+            if number >= page.total_pages {
+                return Ok(shows);
+            }
+            number += 1;
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct FindResults {
     #[serde(default)]
@@ -433,6 +456,8 @@ struct Release {
 #[derive(Deserialize)]
 struct SearchPage {
     results: Vec<SearchResult>,
+    #[serde(default)]
+    total_pages: u32,
 }
 
 #[derive(Deserialize)]
@@ -532,9 +557,9 @@ mod tests {
                 .to_owned();
             let path = target.split('?').next().unwrap_or_default();
             let (status, body) = if has_bearer(&head) {
-                routes
-                    .iter()
-                    .find(|(route, _, _)| *route == path)
+                let find = |wanted: &str| routes.iter().find(|(route, _, _)| *route == wanted);
+                find(&target)
+                    .or_else(|| find(path))
                     .map_or((404, "{}"), |&(_, status, body)| (status, body))
             } else {
                 (401, "{}")
@@ -692,6 +717,83 @@ mod tests {
         assert_eq!(url.path(), "/3/search/tv");
         let pairs: Vec<_> = url.query_pairs().into_owned().collect();
         assert_eq!(pairs, [("query".to_owned(), input.to_owned())]);
+    }
+
+    fn query(target: &str) -> Vec<(String, String)> {
+        let url = Url::parse(&format!("http://stub{target}")).expect("url");
+        url.query_pairs().into_owned().collect()
+    }
+
+    fn by_year(title: &str, page: u32) -> [(String, String); 3] {
+        [
+            ("query", title.to_owned()),
+            ("first_air_date_year", "1990".to_owned()),
+            ("page", page.to_string()),
+        ]
+        .map(|(name, value)| (name.to_owned(), value))
+    }
+
+    fn page(number: u32) -> &'static str {
+        format!("/3/search/tv?query=law+%26+order&first_air_date_year=1990&page={number}").leak()
+    }
+
+    #[tokio::test]
+    async fn shows_by_year_reads_every_page() {
+        let other = r#"{"results":[{"id":1,"name":"Other"}],"total_pages":7}"#;
+        let mut routes: Vec<Route> = (1..7).map(|n| (page(n), 200, other)).collect();
+        routes[0].2 = r#"{"results":[{"id":1,"name":"Other"}],"total_pages":6}"#;
+        let last = r#"{"results":[{"id":549,"name":"Law & Order"}],"total_pages":7}"#;
+        routes.push((page(7), 200, last));
+        let stub = stub(routes).await;
+        let found = within(stub.tmdb().shows_by_year("law & order", 1990))
+            .await
+            .expect("search");
+        assert_eq!(found.last().map(|show| show.id), Some(id(549)));
+        assert_eq!(found.len(), 7);
+        let requests = stub.finish().await;
+        assert_eq!(requests.len(), 7);
+        for (number, request) in (1..).zip(&requests) {
+            assert_eq!(query(request), by_year("law & order", number));
+            assert!(!request.contains(TOKEN));
+        }
+    }
+
+    #[tokio::test]
+    async fn shows_by_year_maps_a_single_page_as_a_title_search() {
+        let results = concat!(
+            r#"{"results":[{"id":0,"name":"Zero"},{"id":2,"name":"Two","#,
+            r#""first_air_date":"1990-09-13","poster_path":"/a.jpg"}]"#
+        );
+        for (row, total) in [("one page", r#","total_pages":1"#), ("no total", "")] {
+            let body = format!("{results}{total}}}").leak();
+            let stub = stub(vec![("/3/search/tv", 200, body)]).await;
+            let found = within(stub.tmdb().shows_by_year("two", 1990)).await;
+            let requests = stub.finish().await;
+            assert_eq!(query(&requests[0]), by_year("two", 1), "{row}");
+            assert_eq!(
+                found.expect(row),
+                [ShowSummary {
+                    id: id(2),
+                    title: "Two".to_owned(),
+                    first_air_date: Some(date("1990-09-13")),
+                    poster_url: Some("https://image.tmdb.org/t/p/w342/a.jpg".to_owned()),
+                    origin_country: None,
+                }],
+                "{row}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_fails_the_search_by_year() {
+        let rows = [("500", 500, r#"{"results":[]}"#), ("not JSON", 200, "no")];
+        for (row, status, body) in rows {
+            let first = r#"{"results":[{"id":1,"name":"One"}],"total_pages":2}"#;
+            let stub = stub(vec![(page(1), 200, first), (page(2), status, body)]).await;
+            let found = within(stub.tmdb().shows_by_year("law & order", 1990)).await;
+            assert!(matches!(found, Err(CoreError::Metadata)), "{row}");
+            stub.finish().await;
+        }
     }
 
     #[tokio::test]
