@@ -2,6 +2,9 @@ import { expect, test, type Page, type Route } from '@playwright/test'
 import { hold, signInAsAdmin, signInAsNewUser } from './helpers.ts'
 
 const isScan = (url: URL) => url.pathname === '/api/library-scan'
+const isSave = (url: URL) => url.pathname === '/api/library-scan/shows'
+const noAnswer = 'No answer. It may have been saved. Scan again to see.'
+const adminOnly = 'Only the Admin can save Shows.'
 const failed = 'The scan did not finish. Nothing was saved. Scan again.'
 const scanning = 'Scanning the TV Library folder. This can take a minute or more.'
 const png = Buffer.from(
@@ -56,7 +59,42 @@ const answer =
 
 const button = (page: Page) => page.getByRole('button', { name: 'Scan the TV Library folder' })
 const review = (page: Page) => page.getByRole('heading', { name: 'Review' })
-const rows = (page: Page, section: string) => page.locator(`h3:text-is("${section}") + ul > li`)
+// Matched is headed by a legend, and To check says it is not saved before its list.
+const lists: Record<string, string> = {
+  Matched: 'fieldset > ul',
+  'To check': 'h3:text-is("To check") + p + ul',
+}
+const rows = (page: Page, section: string) =>
+  page.locator(`${lists[section] ?? `h3:text-is("${section}") + ul`} > li`)
+const saveButton = (page: Page) => page.getByRole('button', { name: 'Save selected Shows' })
+const report = (page: Page) => page.getByRole('heading', { name: 'Report' })
+const box = (page: Page, name: string) => page.getByRole('checkbox', { name })
+const choiceOf = (page: Page, title: string) => page.getByLabel(`Episodes wanted for ${title}`)
+
+const saved =
+  (episodes_added = 1, new_episodes_only = true): Answer =>
+  (route) =>
+    route.fulfill({ json: { episodes_added, new_episodes_only } })
+
+// Answers the saves in order of arrival and returns the bodies sent so far.
+async function saves(page: Page, ...answers: Answer[]) {
+  const bodies: object[] = []
+  await page.route(isSave, async (route) => {
+    bodies.push(route.request().postDataJSON() as object)
+    await (answers[bodies.length - 1] ?? saved())(route)
+  })
+  return bodies
+}
+
+function held(then: Answer = saved()) {
+  const gate = hold()
+  const answerIt: Answer = async (route) => {
+    gate.hit()
+    await gate.released
+    await then(route)
+  }
+  return { ...gate, answer: answerIt }
+}
 
 async function openPage(page: Page) {
   await signInAsAdmin(page)
@@ -113,9 +151,9 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'Zed_folder: This folder cannot be read.',
   ])
   await expect(rows(page, 'Matched')).toHaveText([
-    'Fallout (2024) from Fallout (2024) 1 file.',
-    'Fallout (2024) from fallout_2024 10 files.',
-    'Zulu from zulu 1 file.',
+    'Fallout (2024) from Fallout (2024) 1 file. Already subscribed. It keeps its choice: Everything.',
+    'Fallout (2024) from fallout_2024 10 files. Already subscribed. It keeps its choice: Everything.',
+    /^\s*Zulu from zulu\s+1 file\.\s+Episodes wanted\s+New Episodes only\s*Everything\s*$/,
   ])
   await expect(rows(page, 'Nothing to add')).toHaveText([
     'amber Tide (2001) from amber 2 files. No Episode to add.',
@@ -123,18 +161,26 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   ])
   await expect(review(page)).toBeFocused()
   await expect(page.getByRole('status')).toHaveText(
-    'Scan finished: 3 matched, 7 to check, 2 with nothing to add.',
+    'Scan finished: 3 to save, 7 to check, 2 with nothing to add.',
   )
+  await box(page, 'Zulu from zulu').uncheck()
+  await choiceOf(page, 'Zulu').selectOption('Everything')
   expect(written).toEqual(['POST /api/library-scan'])
 
   await expect(page.getByRole('link', { name: 'Back to home' })).toHaveAttribute('href', '/')
-  await expect(page.getByRole('checkbox')).toHaveCount(0)
-  await expect(page.getByRole('combobox')).toHaveCount(0)
-  await expect(page.getByRole('button')).toHaveText(['Scan the TV Library folder'])
-  await expect(page.locator('main').getByText(/select/i)).toHaveCount(0)
-  await expect(page.locator('main')).toContainText(
-    'Each folder in the TV Library folder is read as one Show. Links are not listed. This page shows what a scan finds and saves nothing.',
-  )
+  await expect(page.getByRole('checkbox')).toHaveCount(3)
+  await expect(page.getByRole('combobox')).toHaveCount(1)
+  await expect(page.getByRole('button')).toHaveText([
+    'Scan the TV Library folder',
+    'Save selected Shows',
+  ])
+  for (const text of [
+    'Each folder in the TV Library folder is read as one Show. Links are not listed. No file is moved, renamed or changed.',
+    'Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest.',
+    'With New Episodes only, Episodes that aired before today and have no file are Left out. With Everything, they are Wanted and searched for.',
+    'These folders are not saved.',
+  ])
+    await expect(page.getByRole('paragraph').filter({ hasText: text })).toHaveText(text)
   await expect(page.locator('details')).toHaveCount(0)
 
   await page.getByRole('link', { name: 'Back to home' }).click()
@@ -273,9 +319,10 @@ test('a running scan removes the last answer and ignores a second one', async ({
   await expect(page.getByRole('alert')).toHaveCount(0)
   second.release()
   await expect(review(page)).toBeFocused()
-  await expect(page.getByText('None.', { exact: true })).toHaveCount(3)
+  await expect(page.getByText('None.', { exact: true })).toHaveCount(2)
+  await expect(page.getByText('These folders are not saved.')).toHaveCount(0)
   await expect(page.getByRole('status')).toHaveText(
-    'Scan finished: 0 matched, 0 to check, 0 with nothing to add.',
+    'Scan finished: 0 to save, 0 to check, 0 with nothing to add.',
   )
 })
 
@@ -382,6 +429,290 @@ test('a user sees the refusal and the page sends nothing', async ({ page }, test
   expect(sent).toEqual([])
 })
 
+test('the selected rows are sent in page order, with the choice only for a new Show', async ({
+  page,
+}) => {
+  const bodies = await saves(page)
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('b', show(2, 'B'), { files: 7 }),
+    matched('c', show(3, 'C')),
+    matched('d', show(4, 'D'), { newOnly: true }),
+    matched('e', show(5, 'E'), { newOnly: false }),
+  )
+  for (const name of ['A', 'B', 'C', 'D', 'E'])
+    await expect(box(page, `${name} (2001) from ${name.toLowerCase()}`)).toBeChecked()
+  await expect(choiceOf(page, 'A (2001)').locator('option:checked')).toHaveText('New Episodes only')
+  await expect(rows(page, 'Matched').nth(3)).toContainText(
+    'Already subscribed. It keeps its choice: New Episodes only.',
+  )
+  await expect(rows(page, 'Matched').nth(4)).toContainText(
+    'Already subscribed. It keeps its choice: Everything.',
+  )
+  await expect(page.getByRole('combobox')).toHaveCount(3)
+
+  await choiceOf(page, 'B (2001)').selectOption('Everything')
+  await box(page, 'C (2001) from c').uncheck()
+  await box(page, 'E (2001) from e').uncheck()
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+
+  expect('new_episodes_only' in (bodies.at(-1) ?? {})).toBe(false)
+  expect(bodies).toEqual([
+    { folder: 'a', files: 2, tmdb_id: 1, new_episodes_only: true },
+    { folder: 'b', files: 7, tmdb_id: 2, new_episodes_only: false },
+    { folder: 'd', files: 2, tmdb_id: 4 },
+  ])
+})
+
+test('rows are saved one at a time and nothing else can start meanwhile', async ({ page }) => {
+  const first = held()
+  const second = held()
+  const bodies = await saves(page, first.answer, second.answer)
+  let scans = 0
+  page.on('request', (r) => {
+    if (isScan(new URL(r.url()))) scans++
+  })
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('b', show(2, 'B')),
+    matched('c', show(3, 'C')),
+  )
+  await saveButton(page).click()
+  await first.heldHit
+  await page.waitForTimeout(250)
+  expect(bodies).toHaveLength(1)
+  await expect(page.getByRole('status')).toHaveText('Saving 1 of 3: A (2001).')
+  await expect(box(page, 'A (2001) from a')).toBeDisabled()
+  await expect(choiceOf(page, 'A (2001)')).toBeDisabled()
+  await expect(saveButton(page)).toBeFocused()
+
+  for (const [other, count] of [
+    [saveButton(page), () => bodies.length],
+    [button(page), () => scans],
+  ] as const) {
+    await other.click({ force: true })
+    await other.press('Enter')
+    await page.waitForTimeout(250)
+    expect(count()).toBe(1)
+    await expect(other).toHaveAttribute('aria-disabled', 'true')
+  }
+
+  first.release()
+  await second.heldHit
+  await expect(page.getByRole('status')).toHaveText('Saving 2 of 3: B (2001).')
+  second.release()
+  await expect(report(page)).toBeFocused()
+  expect(bodies).toHaveLength(3)
+})
+
+test('the report says what the server answered, and a new scan removes it', async ({ page }) => {
+  await saves(
+    page,
+    saved(0, false),
+    (route) => route.fulfill({ status: 409, json: { error: 'x', reason: 'unreadable' } }),
+    saved(1),
+    saved(2),
+  )
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('b', show(2, 'B')),
+    matched('c', show(3, 'C')),
+    matched('d', show(4, 'D')),
+  )
+  await saveButton(page).click()
+
+  await expect(rows(page, 'Saved')).toHaveText([
+    'A (2001) from a: No Episodes added to the Library. Episodes wanted: Everything.',
+    'C (2001) from c: 1 Episode added to the Library. Episodes wanted: New Episodes only.',
+    'D (2001) from d: 2 Episodes added to the Library. Episodes wanted: New Episodes only.',
+  ])
+  await expect(rows(page, 'Not saved')).toHaveText([
+    'B (2001) from b: The TV Library folder cannot be read. Check its permissions and that its disk is mounted, then scan again.',
+  ])
+  await expect(page.locator('h3')).toHaveText(['Not saved', 'Saved'])
+  await expect(page.getByText('Wanted Episodes wait for the usual periodic search.')).toBeVisible()
+  await expect(page.getByRole('status')).toHaveText('Finished: 3 saved, 1 not saved.')
+  await expect(report(page)).toBeFocused()
+  await expect(review(page)).toHaveCount(0)
+
+  await button(page).click()
+  await expect(review(page)).toBeFocused()
+  await expect(report(page)).toHaveCount(0)
+})
+
+test('each refused or unreadable save says why', async ({ page }) => {
+  const refused =
+    (reason?: string): Answer =>
+    (route) =>
+      route.fulfill({ status: 409, json: { error: 'x', reason } })
+  const body =
+    (status: number, text: string): Answer =>
+    (route) =>
+      route.fulfill({ status, body: text })
+  const outcomes: [Answer, string][] = [
+    [refused('fewer_files'), 'fewer_files'],
+    [refused('constructor'), 'constructor'],
+    [
+      refused('missing'),
+      'The TV Library folder is missing. Check that its disk is mounted, then scan again.',
+    ],
+    [
+      refused('unreadable'),
+      'The TV Library folder cannot be read. Check its permissions and that its disk is mounted, then scan again.',
+    ],
+    [refused(), noAnswer],
+    [body(409, '<html>'), noAnswer],
+    [body(502, ''), 'TMDB is not responding. Try again later.'],
+    [body(500, ''), noAnswer],
+    [(route) => route.abort(), noAnswer],
+    [body(200, '<html>'), noAnswer],
+    [body(200, '{"new_episodes_only":true}'), noAnswer],
+    [body(200, '{"episodes_added":1}'), noAnswer],
+  ]
+  const id = (i: number) => String(i + 10)
+  await saves(page, ...outcomes.map(([outcome]) => outcome))
+  await scanned(page, ...outcomes.map((_, i) => matched(id(i), show(i, `S${id(i)}`))))
+  await saveButton(page).click()
+
+  await expect(rows(page, 'Not saved')).toHaveText(
+    outcomes.map(([, text], i) => `S${id(i)} (2001) from ${id(i)}: ${text}`),
+  )
+  await expect(page.getByText('None.', { exact: true })).toHaveCount(1)
+  await expect(page.getByRole('status')).toHaveText('Finished: 0 saved, 12 not saved.')
+})
+
+test('a forbidden save stops the run and lists the rows not sent', async ({ page }) => {
+  const bodies = await saves(page, saved(), (route) => route.fulfill({ status: 403 }))
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('b', show(2, 'B')),
+    matched('c', show(3, 'C')),
+  )
+  await saveButton(page).click()
+  await expect(report(page)).toBeFocused()
+
+  expect(bodies).toHaveLength(2)
+  await expect(rows(page, 'Not saved')).toHaveText([
+    `B (2001) from b: ${adminOnly}`,
+    `C (2001) from c: ${adminOnly}`,
+  ])
+  await expect(page.getByRole('status')).toHaveText('Finished: 1 saved, 2 not saved.')
+})
+
+test('an expired session stops the save run at once', async ({ page }) => {
+  const bodies = await saves(page, (route) => route.fulfill({ status: 401 }))
+  await scanned(page, matched('a', show(1, 'A')), matched('b', show(2, 'B')))
+  // The page stays alive while its navigation is held, so a second save would be seen.
+  const signIn = hold()
+  await page.route(
+    (url) => url.pathname === '/sign-in',
+    async (route) => {
+      signIn.hit()
+      await signIn.released
+      await route.continue()
+    },
+  )
+  // A click and a wait run in the page can both hang while the navigation they meet is held.
+  await saveButton(page).dispatchEvent('click')
+  await signIn.heldHit
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  expect(bodies).toHaveLength(1)
+
+  signIn.release()
+  await expect(page).toHaveURL(/\/sign-in$/)
+})
+
+test('saving with nothing selected sends nothing and says so', async ({ page }) => {
+  const bodies = await saves(page)
+  await scanned(page, matched('a', show(1, 'A')), matched('b', show(2, 'B')))
+  await box(page, 'A (2001) from a').uncheck()
+  await box(page, 'B (2001) from b').uncheck()
+  await saveButton(page).click()
+
+  await expect(page.getByRole('alert')).toHaveText('Select at least one Show.')
+  await expect(page.getByRole('status')).toHaveText('')
+  await expect(saveButton(page)).toBeFocused()
+  expect(bodies).toEqual([])
+
+  await page.getByRole('alert').evaluate((el: { setAttribute(n: string, v: string): void }) => {
+    el.setAttribute('data-old', '')
+  })
+  await saveButton(page).click()
+  await expect(page.getByRole('alert')).toHaveText('Select at least one Show.')
+  await expect(page.getByRole('alert')).not.toHaveAttribute('data-old')
+
+  await box(page, 'B (2001) from b').check()
+  await saveButton(page).click()
+  await expect(page.getByRole('status')).toHaveText('Finished: 1 saved.')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('with no matched folder there is nothing to save', async ({ page }) => {
+  await scanned(
+    page,
+    matched('a', show(1, 'A'), { add: 0, newOnly: true }),
+    toCheck('b', 'no_match'),
+  )
+
+  await expect(page.getByText('Nothing to save.')).toBeVisible()
+  await expect(page.locator('fieldset')).toHaveCount(0)
+  await expect(saveButton(page)).toHaveCount(0)
+  await expect(page.getByText('Nothing is saved until')).toHaveCount(0)
+  await expect(page.getByText('With New Episodes only')).toHaveCount(0)
+})
+
+test('100 folders are chosen and saved by keyboard, with the progress in view', async ({
+  page,
+}) => {
+  const files = Array.from({ length: 5000 }, (_, i) => listed(`${String(i)}.mkv`, 'no_number'))
+  const first = held()
+  const bodies = await saves(page, first.answer)
+  await scanned(
+    page,
+    ...Array.from({ length: 100 }, (_, i) => {
+      const n = String(i + 100)
+      return matched(n, show(i, `S${n}`), { listed: i === 0 ? files : [] })
+    }),
+  )
+  const boxes = page.locator('input[type=checkbox]')
+  const selects = page.locator('select')
+  const clickEveryBox = 'document.querySelectorAll("input[type=checkbox]").forEach(b => b.click())'
+  await page.evaluate(clickEveryBox)
+  await saveButton(page).click()
+  await expect(page.getByRole('alert')).toBeInViewport()
+  await page.evaluate(clickEveryBox)
+
+  await review(page).focus()
+  for (let i = 0; i < 100; i++) {
+    await page.keyboard.press('Tab')
+    await expect(boxes.nth(i)).toBeFocused()
+    if (i === 1) await page.keyboard.press('Space')
+    await page.keyboard.press('Tab')
+    await expect(selects.nth(i)).toBeFocused()
+    if (i === 2) await page.keyboard.press('e')
+    if (i === 0) {
+      await page.keyboard.press('Tab')
+      await expect(page.locator('summary')).toBeFocused()
+    }
+  }
+  await page.keyboard.press('Tab')
+  await expect(saveButton(page)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await first.heldHit
+  await expect(page.getByRole('status')).toBeInViewport()
+  first.release()
+
+  await expect(page.getByRole('status')).toHaveText('Finished: 99 saved.')
+  await expect(rows(page, 'Saved')).toHaveCount(99)
+  expect(bodies).toHaveLength(99)
+  expect(bodies[1]).toMatchObject({ folder: '102', new_episodes_only: false })
+})
+
 test('nothing scrolls sideways at 320px', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   const long = 'unbroken'.repeat(20)
@@ -390,12 +721,16 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
     matched(long, show(1, long), { listed: [listed(`${long}.mkv`, 'no_number')] }),
     toCheck(`${long}2`, 'no_match'),
   )
+  await saves(page, (route) => route.fulfill({ status: 409, json: { reason: long } }))
+  const width = () => page.evaluate<number>('document.documentElement.scrollWidth')
   await page.locator('summary').click()
   await expect(page.getByText(`${long}.mkv`)).toBeVisible()
+  await expect(page.getByRole('combobox')).toBeVisible()
+  expect(await width()).toBeLessThanOrEqual(320)
 
-  expect(await page.evaluate<number>('document.documentElement.scrollWidth')).toBeLessThanOrEqual(
-    320,
-  )
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  expect(await width()).toBeLessThanOrEqual(320)
 })
 
 // Subscriptions are household-wide and other specs change them, so Stub Other may be in either section.
