@@ -1156,7 +1156,8 @@ grep -qaF -e "$sonarr_key" -e "$wrong_key" "$dir"/log.* "$dir"/sonarr.sqlite* ||
 [ "$status" = 1 ] || fail "an app log or the database holds a sonarr key (grep exit $status)"
 config=
 
-# The Library scan runs on its own database and TV Library folder, and writes nothing.
+# The Library scan runs on its own database and TV Library folder, and writes nothing. Confirming a
+# folder saves its Show and leaves the files alone.
 mkdir -p "$dir/scan-tv/stub_show_2020/S01" "$dir/scan-tv/by_nfo/S01" "$dir/scan-tv/unknown_2020"
 for f in "S01E01 - Pilot.mkv" "S01E01 - Pilot.mp4" "S01E09.mkv"; do echo video >"$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - $f"; done
 echo video >"$dir/scan-tv/stub_show_2020/S01/trailer.mkv"
@@ -1178,14 +1179,24 @@ s=$(req POST /api/sign-in -H "$json" -d '{"username":"dave","password":"dave pw"
 expect_status 204 "$s" "scan: dave sign-in"
 dave_cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
 [ -n "$dave_cookie" ] || fail "scan: no session cookie for dave"
+scan_tree() {
+  cd "$dir/scan-tv" && find . -printf '%P %y %s %T@\n' | sort && find . -type f -exec sha256sum {} + | sort
+}
 # The database, the tree, the torrent adds and the indexer searches. The schedules record their first
 # start in the background, so their rows are left out.
 scan_state() {
   python3 -I -c 'import sqlite3,sys; print("\n".join(l for l in sqlite3.connect(sys.argv[1]).iterdump() if not l.startswith("INSERT INTO \"schedule\"")))' "$dir/scan.sqlite" &&
-    (cd "$dir/scan-tv" && find . -printf '%P %y %s %T@\n' | sort && find . -type f -exec sha256sum {} + | sort) &&
+    (scan_tree) &&
     curl -sf --max-time 5 "http://$dstub/stub/adds" &&
     prowlarr_queries
 }
+# confirm <cookie> <folder> <files> <tmdb_id> <new_episodes_only> <status> <body>
+confirm() {
+  s=$(req POST /api/library-scan/shows -H "cookie: $1" -H "$json" -d "{\"folder\":\"$2\",\"files\":$3,\"tmdb_id\":$4,\"new_episodes_only\":$5}") || fail "confirm $2 request"
+  expect_status "$6" "$s" "confirm $2"
+  [ "$(cat "$dir/b")" = "$7" ] || fail "confirm $2: unexpected body: $(cat "$dir/b")"
+}
+tree_before=$(scan_tree) || fail "scan: tree before"
 before=$(scan_state) || fail "scan: state before"
 s=$(req POST /api/library-scan -H "cookie: $dave_cookie" -H "$json") || fail "dave scan request"
 expect_status 403 "$s" "dave scan"
@@ -1206,8 +1217,54 @@ expect_status 409 "$s" "empty library scan"
 [ "$(cat "$dir/b")" = '{"error":"the TV Library folder has no Show folder","reason":"empty"}' ] || fail "empty library scan: unexpected body: $(cat "$dir/b")"
 rmdir "$dir/scan-tv"
 mv "$dir/scan-tv.moved" "$dir/scan-tv"
+confirm "$dave_cookie" by_nfo 1 8 true 403 '{"error":"only the Admin may do this"}'
+confirm "$cookie" stub_show_2020 5 7 true 409 '{"error":"the Show folder has fewer files than at the scan","reason":"fewer_files"}'
+confirm "$cookie" ../library 1 7 true 409 '{"error":"the Show folder is missing","reason":"folder_missing"}'
 after=$(scan_state) || fail "scan: state after"
-[ "$after" = "$before" ] || fail "the scan changed something: $(diff <(echo "$before") <(echo "$after") || true)"
+[ "$after" = "$before" ] || fail "the scan or a refused confirm changed something: $(diff <(echo "$before") <(echo "$after") || true)"
+
+adds=$(curl -sf --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the confirms"
+queries=$(prowlarr_queries) || fail "indexer log before the confirms"
+confirm "$cookie" by_nfo 1 8 true 200 '{"episodes_added":2,"new_episodes_only":true}'
+confirm "$cookie" stub_show_2020 4 7 false 200 '{"episodes_added":1,"new_episodes_only":false}'
+episodes_8='[{"season":1,"number":1,"title":"First","air_date":"2019-03-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Second","air_date":"2019-03-08","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Third","air_date":"2019-03-15","status":"left_out","download":null,"watched":false,"next":false}]'
+episodes_7='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":null,"watched":false,"next":false}]'
+for id in 8 7; do
+  want=episodes_$id
+  s=$(req GET "/api/subscriptions/$id/episodes" -H "cookie: $cookie") || fail "confirmed Show $id: episodes request"
+  expect_status 200 "$s" "confirmed Show $id: episodes"
+  [ "$(cat "$dir/b")" = "${!want}" ] || fail "confirmed Show $id: unexpected episodes: $(cat "$dir/b")"
+done
+[ "$(curl -sf --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "a confirm sent a download"
+[ "$(prowlarr_queries)" = "$queries" ] || fail "a confirm searched"
+before=$(scan_state) || fail "scan: state before the second confirms"
+confirm "$cookie" by_nfo 1 8 false 200 '{"episodes_added":0,"new_episodes_only":true}'
+confirm "$cookie" stub_show_2020 4 7 true 200 '{"episodes_added":0,"new_episodes_only":false}'
+after=$(scan_state) || fail "scan: state after the second confirms"
+[ "$after" = "$before" ] || fail "a second confirm changed something: $(diff <(echo "$before") <(echo "$after") || true)"
+tree_after=$(scan_tree) || fail "scan: tree after the confirms"
+[ "$tree_after" = "$tree_before" ] || fail "a confirm changed the TV Library folder: $(diff <(echo "$tree_before") <(echo "$tree_after") || true)"
+stop
+paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}={p}" for i, s, n, p in sqlite3.connect(sys.argv[1]).execute("SELECT show_id, season, number, library_path FROM episodes WHERE library_path IS NOT NULL ORDER BY show_id, season, number")))' "$dir/scan.sqlite") || fail "scan: library_path query"
+range="$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"
+[ "$paths" = "7:1x1=$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - S01E01 - Pilot.mkv|8:1x1=$range|8:1x2=$range" ] || fail "scan: unexpected library_path rows: $paths"
+# An overdue search runs once at start. It takes the Shows by title, so Stub Other is done before Stub
+# Show's S02E01 settles.
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/scan.sqlite" search || fail "the scan start did not record the search schedule"
+start ENTERTAINARR_SCHEDULE_SEARCH_INTERVAL_SECS=60 ENTERTAINARR_SCHEDULE_SEARCH_SPACING_SECS=0
+searched=${episodes_7/'"status":"wanted","download":null'/'"status":"wanted","download":{"state":"not_found","searched_at":0}'}
+seen=
+for _ in $(seq 50); do
+  s=$(req GET /api/subscriptions/7/episodes -H "cookie: $cookie") || fail "confirmed search: episodes request"
+  expect_status 200 "$s" "confirmed search: episodes"
+  seen=$(sed -E 's/"searched_at":[0-9]+/"searched_at":0/g' "$dir/b") || fail "confirmed search: sed failed"
+  [ "$seen" != "$searched" ] || break
+  sleep 0.1
+done
+[ "$seen" = "$searched" ] || fail "confirmed search: episodes did not settle: $seen"
+[ "$(curl -sf --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "the search after the confirms sent a download"
+rows=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}" for i, s, n in sqlite3.connect(sys.argv[1]).execute("SELECT show_id, season, number FROM episodes WHERE searched_at IS NOT NULL ORDER BY show_id, season, number")))' "$dir/scan.sqlite") || fail "scan: searched query"
+[ "$rows" = "7:2x1" ] || fail "the search after the confirms searched other than Stub Show S02E01: $rows"
 stop
 config=
 
