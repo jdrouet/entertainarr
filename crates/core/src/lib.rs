@@ -9,6 +9,7 @@ mod downloads;
 #[cfg(test)]
 mod fakes;
 mod imports;
+mod library_scan;
 mod lidarr_migration;
 mod lost;
 mod movies;
@@ -38,6 +39,7 @@ pub use imports::{
     DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, album_tracks,
     cover_art, main_video, track_stems,
 };
+pub use library_scan::{FileEpisodes, file_episodes, folder_title, same_title};
 pub use lidarr_migration::{
     LidarrAlbum, LidarrArtist, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore,
     LidarrSource,
