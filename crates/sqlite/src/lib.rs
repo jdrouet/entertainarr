@@ -464,7 +464,10 @@ impl ShowStore for Sqlite {
             "UPDATE episodes SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
              import_error = NULL, missing_since = NULL \
              WHERE show_id = ?3 AND season = ?4 AND number = ?5 AND torrent_hash IS NULL \
-             AND in_library = 0",
+             AND in_library = 0 \
+             AND NOT EXISTS (SELECT 1 FROM shows \
+                             WHERE shows.tmdb_id = episodes.show_id \
+                               AND episodes.air_date < shows.wanted_from)",
         )
         .bind(hash.as_str())
         .bind(at)
@@ -6762,5 +6765,31 @@ mod tests {
 
         assert_eq!(wanted_of(&store, 1).await, Some(from));
         assert!(!inserted);
+    }
+
+    #[tokio::test]
+    async fn claim_of_a_left_out_episode_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let episodes = vec![
+            episode(1, 1, "a", Some("2024-06-14")),
+            episode(1, 2, "b", Some("2024-06-15")),
+            episode(1, 3, "c", None),
+        ];
+        let added = show(1, "Show", episodes);
+        assert!(store.insert_show(&added).await.expect("insert"));
+        assert!(set_wanted(&store, 1, airing_from("2024-06-15")).await);
+
+        let claimed = store
+            .claim_download(tmdb(1), s1(), e1(), &infohash('a'), 10)
+            .await
+            .expect("claim");
+
+        assert!(!claimed);
+        assert_eq!(searches_of(&store).await, []);
+        claim(&store, 1, 1, 2, 'b').await;
+        claim(&store, 1, 1, 3, 'c').await;
+        assert!(set_wanted(&store, 1, WantedEpisodes::Everything).await);
+        claim(&store, 1, 1, 1, 'a').await;
     }
 }

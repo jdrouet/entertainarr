@@ -133,7 +133,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
     async fn mark(
         self: &Arc<Self>,
         id: TmdbId,
-    ) -> Result<Option<(Running<S, I, C>, ShowSummary, Vec<Key>)>, Error> {
+    ) -> Result<Option<(Running<S, I, C>, ShowSummary, Vec<(Key, Option<AirDate>)>)>, Error> {
         let episodes = self
             .store
             .show_episodes(id)
@@ -146,7 +146,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             .ok_or(Error::UnknownShow)?;
         let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
         let searches = self.store.searches(id).await?;
-        let todo: Vec<Key> = episodes
+        let todo: Vec<_> = episodes
             .into_iter()
             .filter(|(e, in_library)| {
                 EpisodeStatus::of(*in_library, e.air_date, today, wanted) == EpisodeStatus::Wanted
@@ -155,7 +155,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
                             && matches!(last.outcome, SearchOutcome::Sent(_))
                     })
             })
-            .map(|(e, _)| (e.season, e.number))
+            .map(|(e, _)| ((e.season, e.number), e.air_date))
             .collect();
         let summary = self
             .store
@@ -175,7 +175,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             if searching.contains_key(&id) {
                 return Ok(None);
             }
-            searching.insert(id, todo.iter().copied().collect());
+            searching.insert(id, todo.iter().map(|(key, _)| *key).collect());
         }
         let running = Running {
             downloads: Arc::clone(self),
@@ -278,26 +278,31 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             .collect())
     }
 
-    /// Stops at a store error and returns it. After an indexer or client failure, the remaining
-    /// Episodes are stored as `Failed` with no further port calls.
+    /// Skips an Episode Left out by the time of its turn. Stops at a store error and returns it.
+    /// After an indexer or client failure, the remaining Episodes are stored as `Failed` with no
+    /// further indexer or client calls.
     async fn run<P: Pause>(
         &self,
         summary: &ShowSummary,
-        todo: &[Key],
+        todo: &[(Key, Option<AirDate>)],
         pause: &P,
     ) -> Result<(), Error> {
         let name = ShowName::new(summary);
         let mut healthy = true;
-        for &(season, number) in todo {
-            healthy = if healthy {
-                let healthy = self.send(summary, &name, season, number).await?;
-                pause.pause().await;
-                healthy
-            } else {
-                self.fail(summary.id, season, number)
-                    .await
-                    .map(|()| false)?
-            };
+        for &((season, number), air_date) in todo {
+            let wanted = self.store.wanted_episodes(summary.id).await?;
+            let left_out = wanted.is_some_and(|wanted| wanted.leaves_out(air_date));
+            if !left_out {
+                healthy = if healthy {
+                    let healthy = self.send(summary, &name, season, number).await?;
+                    pause.pause().await;
+                    healthy
+                } else {
+                    self.fail(summary.id, season, number)
+                        .await
+                        .map(|()| false)?
+                };
+            }
             self.searching
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1507,6 +1512,41 @@ mod tests {
         assert_eq!(rows, [(EpisodeStatus::LeftOut, None)]);
         search_wanted(&rig).expect("pass");
         assert_eq!(queried(&rig), Vec::new());
+    }
+
+    /// Switches the Show while E1's add is held, then lets the search finish.
+    fn switch_during_a_search() -> Rig {
+        let rig = rig();
+        offer_both(&rig);
+        rig.client.held.lock().expect("lock").push(hash(1));
+        let task = block_on(rig.downloads.search(show_id()))
+            .expect("search")
+            .expect("started");
+        let mut task = Box::pin(task);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        leave_out_before(&rig, "2024-06-15");
+        rig.client.held.lock().expect("lock").clear();
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+        rig
+    }
+
+    #[test]
+    fn switching_during_a_search_skips_the_episodes_left() {
+        let rig = switch_during_a_search();
+        assert_eq!(queried(&rig), [(1, 1)]);
+        assert_eq!(added(&rig), [hash(1)]);
+        assert_eq!(last(&rig.store, 1, 2), None);
+    }
+
+    #[test]
+    fn switching_back_makes_skipped_episodes_searchable() {
+        let rig = switch_during_a_search();
+        rig.store.wanted_from.lock().expect("lock").remove(&7);
+        let task = block_on(rig.downloads.search(show_id())).expect("search");
+        assert!(task.is_some(), "E2 already sent");
+        block_on(task.expect("started")).expect("run");
+        assert_eq!(queried(&rig), [(1, 1), (1, 2)]);
     }
 
     #[test]

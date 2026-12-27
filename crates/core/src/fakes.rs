@@ -112,6 +112,19 @@ impl FakeStore {
                     .any(|(e, lib)| *lib && (e.season, e.number) == (season, number))
             })
     }
+
+    fn left_out(&self, id: TmdbId, season: SeasonNumber, number: EpisodeNumber) -> bool {
+        let rows = self.rows.lock().expect("lock");
+        let wanted_from = self.wanted_from.lock().expect("lock");
+        let (Some((_, episodes)), Some(&from)) = (rows.get(&id.get()), wanted_from.get(&id.get()))
+        else {
+            return false;
+        };
+        episodes.iter().any(|(e, _)| {
+            (e.season, e.number) == (season, number)
+                && WantedEpisodes::AiringFrom(from).leaves_out(e.air_date)
+        })
+    }
 }
 
 impl ShowStore for FakeStore {
@@ -241,10 +254,12 @@ impl ShowStore for FakeStore {
     ) -> Result<bool, Error> {
         self.log.lock().expect("lock").push("claim");
         let imported = self.in_library(id, season, number);
+        let left_out = self.left_out(id, season, number);
         let mut searches = self.searches.lock().expect("lock");
         let slot = searches.entry((id.get(), season, number));
         if self.lose_claims
             || imported
+            || left_out
             || matches!(&slot, Entry::Occupied(e) if matches!(e.get().outcome, SearchOutcome::Sent(_)))
         {
             return Ok(false);
