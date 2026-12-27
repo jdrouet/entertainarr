@@ -306,7 +306,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         now,
     ));
     let artists = Arc::new(Artists::new(musicbrainz, store.clone()));
-    let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads)));
+    let subscriptions = Arc::new(Subscriptions::new(tmdb, store, Arc::clone(&downloads), now));
     spawn_search(
         Arc::clone(&schedule),
         &downloads,
