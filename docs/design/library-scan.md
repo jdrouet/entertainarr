@@ -10,8 +10,8 @@ When the household already has TV shows on disk, the Admin wants the app to reco
 
 1. Admin home shows a **Library scan** link (`<a href="/library-scan">`) after **Migrate from lidarr**. Only the Admin sees it.
 2. The Admin selects **Scan the TV Library folder**. The scan saves nothing.
-3. The review lists every folder. The Admin clears the Shows not wanted, changes a choice if needed, then selects **Save selected Shows**.
-4. The page sends one request per selected row, in page order, each after the previous answer.
+3. The review lists every folder. The Admin clears the folders not wanted, changes a choice if needed, then selects **Save selected Shows**.
+4. The page sends one request per selected folder, in page order, each after the previous answer.
 5. The report replaces the review. To retry or continue, the Admin scans again.
 
 Exits: refused or failed scan (alert, ready to scan again), nothing to save, all saved, some not saved. **Back to home** is shown in every state.
@@ -42,6 +42,14 @@ fieldset  legend > h3 "Matched"
           summary  2 files not fully used in fallout_2024
           ul  li  S01/Fallout 2024 - S01E01 - The End.mp4: extra file for S01E01.
               li  trailer.mp4: no season and Episode number.
+    li  [poster] Severance (2022)                              <- a Show with two or more folders: a group
+        p  2 folders are matched to this Show. An Episode in more than one selected folder is added once.
+        p  Already subscribed. It keeps its choice: Everything.
+        ul  li  label [x] Severance (2022) from Severance (2022)
+                p  2 files. 2 Episodes will be added to the Library.
+            li  label [x] Severance (2022) from severance_2022
+                p  9 files. No Episode will be added to the Library.
+                details
     li  label [x] [poster] The Wire (2002) from The Wire (2002)
         p  12 files. 2 Episodes will be added to the Library.
         p  Already subscribed. It keeps its choice: Everything.
@@ -59,17 +67,17 @@ h3  Saved
 ul  li  Fallout (2024) from fallout_2024: 8 Episodes added to the Library. Episodes wanted: New Episodes only.
 ```
 
-- **Rows.** Matched and Nothing to add are sorted by `label()` then folder, To check by folder, all with `localeCompare`. The file count covers every video file in the folder, season folders included. Inside a Show's folder, folders whose name starts with `.` and files whose name starts with `._` are skipped. A Show's folder may itself start with `.`. `label()` omits a null year.
-- **Matched** holds the folders that saving would change: a Show not subscribed to, even with no usable file, or a subscribed Show with Episodes to add. All are preselected. **Nothing to add** holds subscribed Shows with no Episode to add, so they have no checkbox and send no request.
-- **Choice.** One native `<select>`, `New Episodes only` by default. It is one tab stop per row and shows the current value. A subscribed Show has no select.
+- **Rows.** The folders matched to one Show share a row: the group. A Show with one folder has no group. Matched and Nothing to add are sorted by `label()` with `localeCompare`, then by TMDB id; the folders of a group and To check are sorted by folder name with `localeCompare`. The file count covers every video file in the folder, season folders included. Inside a Show's folder, folders whose name starts with `.` and files whose name starts with `._` are skipped. A Show's folder may itself start with `.`. `label()` omits a null year.
+- **Matched** holds the Shows that saving would change: a Show not subscribed to, even with no usable file, or a subscribed Show with Episodes to add in any of its folders. A Show is placed whole, so a group is never split over two sections. Every folder under Matched has a checkbox and is preselected, even with no Episode to add: otherwise, with one Episode in both folders, clearing the first would leave no way to save the second. **Nothing to add** holds subscribed Shows with no Episode to add in any folder, so they have no checkbox and send no request. A group there says only `2 folders are matched to this Show.`
+- **Choice.** One native `<select>` per Show, `New Episodes only` by default. It is one tab stop and shows the current value, and the choice is sent with each folder of the Show. A subscribed Show has no select.
 - **To check** comes first because it is the only section that needs a decision. It has no control. In #305 its controls go inside the `li`, after the text.
-- **Empty sections.** With no Matched row, `<p>Nothing to save.</p>` replaces the two explanatory paragraphs, the fieldset and the save button. An empty Nothing to add or To check list keeps its h3 and shows `None.`, as in the Migration reports. The same holds for both report lists.
+- **Empty sections.** With no Matched Show, `<p>Nothing to save.</p>` replaces the two explanatory paragraphs, the fieldset and the save button. An empty Nothing to add or To check list keeps its h3 and shows `None.`, as in the Migration reports. The same holds for both report lists.
 - **Counts.** Use the singular for 1: `1 file.`, `1 Episode will be added to the Library.`, `1 file not fully used in …`. For 0: `No Episode will be added to the Library.` and `No Episodes added to the Library.`
 - **No `<form>`.** Both buttons are `type="button"`, so Enter on a checkbox cannot start a save.
 
 ## Listed files
 
-A closed native `<details>` per row, only when it has listed files. Rows under Nothing to add have it too. Its count is the number of different files, and a file with two reasons has two lines. Paths are relative to the Show's folder and in the server's order (by path).
+A closed native `<details>` per folder, only when it has listed files. Folders under Nothing to add have it too. Its count is the number of different files, and a file with two reasons has two lines. Paths are relative to the Show's folder and in the server's order (by path).
 
 | Reason | Text after `<path>: ` |
 |---|---|
@@ -87,7 +95,7 @@ A closed native `<details>` per row, only when it has listed files. Rows under N
 ## Two folders for one Show
 
 - **Not subscribed to:** neither folder is matched. Both are in To check with `Matches Fallout (2024), and so does another folder.` Nothing is saved for either until #305.
-- **Already subscribed to:** each folder has its own row, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. An Episode found in both folders is counted once, in the first row, and listed as extra in the other. A second folder that holds only Episodes the first also holds is therefore under Nothing to add, with its files listed as extra. If the second row has another Episode to add and only that row is saved, its file is used for the shared Episode too, and the report gives the real count.
+- **Already subscribed to:** the folders form a group, and each is saved by itself, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. The review counts an Episode to add that is in both folders once, in the folder whose file the scan chose, and lists the other file as `extra`. A save reads one folder at a time, so the first folder saved gets the Episode and its file is recorded, even a file the review listed as `extra`. The Episode is in the Library either way, and the report gives the real counts, which can be split differently between the folders. Clearing a checkbox does not recount the review.
 
 ## Scan states
 
@@ -95,7 +103,7 @@ A closed native `<details>` per row, only when it has listed files. Rows under N
 |---|---|
 | Before a scan | Intro, scan button, empty status. |
 | Scanning | The previous review, report and alert are removed. Status `Scanning the TV Library folder. This can take a minute or more.` |
-| Scanned | Status `Scan finished: 2 to save, 1 to check, 1 with nothing to add.` Focus moves to the Review h2. |
+| Scanned | Status `Scan finished: 2 to save, 1 to check, 1 with nothing to add.` The counts are of folders: `to save` is the number of checkboxes. Every folder under Matched is selected, and every choice is `New Episodes only`. Focus moves to the Review h2. |
 | Refused, `missing` | Alert `The TV Library folder is missing. Check that its disk is mounted, then scan again.` |
 | Refused, `empty` (no folder in it) | Alert `The TV Library folder has no Show folder. Check that its disk is mounted, then scan again.` |
 | Refused, `unreadable` | Alert `The TV Library folder cannot be read. Check its permissions and that its disk is mounted, then scan again.` |
@@ -116,7 +124,7 @@ To check reasons, after `<folder>: <n> files. `: `no_match` → `No certain matc
 | All saved | Report, status `Finished: 2 saved.`, focus on the Report h2. |
 | Some or none saved | The same, with status `Finished: 1 saved, 1 not saved.` |
 
-A failed row does not stop the run, except on 401 and 403. The report shows the count and the choice the server returns, not those of the review: a Show subscribed to since the scan keeps its own choice.
+A failed folder does not stop the run, except on 401 and 403. The report shows the count and the choice the server returns, not those of the review: a Show subscribed to since the scan keeps its own choice.
 
 | Not saved because | Text after `<Show> from <folder>: ` |
 |---|---|
@@ -163,26 +171,26 @@ Fields only. The architect names and shapes them.
 
 ## Accessibility
 
-- Tab order: Back to home, scan button, then per Matched row its checkbox, select and summary, then Save selected Shows, then the summaries under Nothing to add.
-- The label text `<Show> from <folder>` is the checkbox's name, so two folders of one Show stay distinct. The select has `aria-label="Episodes wanted for <Show>"`, which begins with its visible label. The summary names its folder.
+- Tab order: Back to home, scan button, then per Matched row its checkbox, select and summary; for a group, the select, then per folder its checkbox and summary; then Save selected Shows, then the summaries under Nothing to add.
+- The label text `<Show> from <folder>` is the checkbox's name, so two folders of one Show stay distinct. The select of a Show with one folder has `aria-label="Episodes wanted for <Show> from <folder>"`, because two different Shows can have the same label; in a group it is `Episodes wanted for <Show>`. Both begin with the visible label. The summary names its folder.
 - The poster has `alt=""` and is not rendered when its URL is null or fails, as on `/shows`.
-- The only live regions are the one status and the alert. The status gives one message per saved Show. The review and report are read from the focused h2.
+- The only live regions are the one status and the alert. The status gives one message per folder sent. The review and report are read from the focused h2.
 - `disabled` on the fieldset cannot drop focus, because the save button is outside it.
 - Default colors and focus rings. State is always text. Labels, selects, buttons and summaries have `min-height: 24px`.
 - At 320px and 390px wide, and at 200% zoom, nothing scrolls sideways: `overflow-wrap: anywhere` on `p`, `li`, `label` and `summary`, `min-width: 0` on the fieldset, `max-width: 100%` on the select. There are no breakpoints.
 
 ## Playwright targets
 
-`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByLabel('Episodes wanted for Fallout (2024)')` · `getByText('2 files not fully used in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')`.
+`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Severance (2022)' })` (a group) · `getByText('2 files not fully used in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')`.
 
 ## UI acceptance criteria
 
 1. Only the Admin sees the home link. A User on `/library-scan` sees the refusal, and no scan request is sent.
 2. After a scan, every folder that is not a link is in exactly one of Matched, Nothing to add and To check, with its file count unless it cannot be read. No save request is sent.
-3. Every Matched row is checked and shows the poster, title, year and folder. The select reads `New Episodes only`. A subscribed Show shows its kept choice and no select.
+3. Every folder under Matched is checked and shows the title, year and folder; the poster is shown once per Show. A Show not subscribed to has one select, which reads `New Episodes only`. A subscribed Show shows its kept choice and no select.
 4. Each listed-file reason shows its text. A response with 5,000 listed files in one folder renders one closed `<details>`, and Save selected Shows is still reachable by keyboard.
-5. Two folders for one Show follow the section above, both when it is subscribed to and when it is not.
-6. Save sends one request at a time, only for checked rows, with the folder, the file count, the TMDB id and the choice shown. During the run the rows are disabled, and both buttons are `aria-disabled` and ignore clicks.
+5. Two folders for one Show follow the section above: subscribed to, they form one group in one section; not subscribed to, both are under To check.
+6. Save sends one request at a time, in page order, only for checked folders, with the folder, the file count, the TMDB id and the choice shown for its Show. During the run the rows are disabled, and both buttons are `aria-disabled` and ignore clicks.
 7. One refused row among several leaves the others saved. The report lists it under Not saved with its reason, and focus is on the Report h2.
 8. A 401 during a run sends no further request and opens the sign-in page. A 403 sends no further request and lists the unsent rows as not saved.
 9. Each refused or failed scan shows its alert, no review, and focus on the scan button. Scanning again works.

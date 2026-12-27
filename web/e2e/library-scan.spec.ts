@@ -152,8 +152,7 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'Zed_folder: This folder cannot be read.',
   ])
   await expect(rows(page, 'Matched')).toHaveText([
-    'Fallout (2024) from Fallout (2024) 1 file. 3 Episodes will be added to the Library. Already subscribed. It keeps its choice: Everything.',
-    'Fallout (2024) from fallout_2024 10 files. 1 Episode will be added to the Library. Already subscribed. It keeps its choice: Everything.',
+    'Fallout (2024) 2 folders are matched to this Show. An Episode in more than one selected folder is added once. Already subscribed. It keeps its choice: Everything. Fallout (2024) from Fallout (2024) 1 file. 3 Episodes will be added to the Library. Fallout (2024) from fallout_2024 10 files. 1 Episode will be added to the Library.',
     /^\s*Zulu from zulu\s+1 file\.\s+No Episode will be added to the Library\.\s+Episodes wanted\s+New Episodes only\s*Everything\s*$/,
   ])
   await expect(rows(page, 'Nothing to add')).toHaveText([
@@ -188,6 +187,139 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   await page.getByRole('link', { name: 'Library scan' }).click()
   await expect(page.getByRole('heading', { name: 'Library scan' })).toBeVisible()
   await expect(page).toHaveURL('/library-scan')
+})
+
+test('a group says how many folders are matched to its Show', async ({ page }) => {
+  const three = show(1, 'A')
+  const two = show(2, 'B')
+  await scanned(
+    page,
+    matched('a1', three),
+    matched('a2', three),
+    matched('a3', three),
+    matched('b1', two),
+    matched('b2', two),
+  )
+
+  await expect(page.getByText('folders are matched to this Show.')).toHaveText([
+    '3 folders are matched to this Show. An Episode in more than one selected folder is added once.',
+    '2 folders are matched to this Show. An Episode in more than one selected folder is added once.',
+  ])
+})
+
+test('a Show is placed whole, with a checkbox on each folder under Matched', async ({ page }) => {
+  const some = show(1, 'A')
+  const none = show(2, 'B')
+  await scanned(
+    page,
+    matched('a2', some, { add: 0, newOnly: true }),
+    matched('b2', none, { add: 0, newOnly: true }),
+    matched('b1', none, { add: 0, newOnly: true, listed: [listed('x.mkv', 'no_number')] }),
+    matched('a1', some, { newOnly: true }),
+  )
+  const nothing = rows(page, 'Nothing to add')
+
+  await expect(nothing).toHaveText([
+    /^\s*B \(2001\)\s+2 folders are matched to this Show\.\s+B \(2001\) from b1\s+2 files\. No Episode to add\..*not fully used in b1.*B \(2001\) from b2\s+2 files\. No Episode to add\.\s*$/,
+  ])
+  await expect(rows(page, 'Matched')).toHaveCount(1)
+  await expect(rows(page, 'Matched').getByRole('checkbox')).toHaveCount(2)
+  await expect(box(page, 'A (2001) from a1')).toBeChecked()
+  await expect(box(page, 'A (2001) from a2')).toBeChecked()
+  await expect(nothing.getByRole('checkbox')).toHaveCount(0)
+  await expect(nothing.getByRole('combobox')).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText(
+    'Scan finished: 2 to save, 0 to check, 2 with nothing to add.',
+  )
+})
+
+test('clearing the first folder of a Show still saves the second', async ({ page }) => {
+  const bodies = await saves(page)
+  const a = show(1, 'A')
+  await scanned(
+    page,
+    matched('a2', a, { add: 0, newOnly: true }),
+    matched('a1', a, { newOnly: true }),
+  )
+  await expect(box(page, 'A (2001) from a2')).toBeChecked()
+  await box(page, 'A (2001) from a1').uncheck()
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  expect(bodies).toEqual([{ folder: 'a2', files: 2, tmdb_id: 1 }])
+
+  bodies.length = 0
+  await button(page).click()
+  await expect(review(page)).toBeVisible()
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  expect(bodies).toEqual([
+    { folder: 'a1', files: 2, tmdb_id: 1 },
+    { folder: 'a2', files: 2, tmdb_id: 1 },
+  ])
+})
+
+test('one choice of Episodes wanted is sent with every folder of its Show', async ({ page }) => {
+  const bodies = await saves(page)
+  const a = show(1, 'A')
+  await scanned(page, matched('a1', a), matched('a2', a), matched('b', show(2, 'B')))
+  const select = (name: string) => page.getByRole('combobox', { name, exact: true })
+
+  await expect(page.getByRole('combobox')).toHaveCount(2)
+  await expect(select('Episodes wanted for B (2001) from b')).toBeVisible()
+  await select('Episodes wanted for A (2001)').selectOption('Everything')
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+
+  expect(bodies).toEqual([
+    { folder: 'a1', files: 2, tmdb_id: 1, new_episodes_only: false },
+    { folder: 'a2', files: 2, tmdb_id: 1, new_episodes_only: false },
+    { folder: 'b', files: 2, tmdb_id: 2, new_episodes_only: true },
+  ])
+})
+
+test('two Shows with one label stay apart, the lower TMDB id first', async ({ page }) => {
+  await scanned(page, matched('a', show(2, 'Twin')), matched('z', show(1, 'Twin')))
+
+  await expect(rows(page, 'Matched')).toHaveText([
+    /^\s*Twin \(2001\) from z\s/,
+    /^\s*Twin \(2001\) from a\s/,
+  ])
+})
+
+test('a new scan selects every folder again with New Episodes only', async ({ page }) => {
+  await scanned(page, matched('a', show(1, 'A')))
+  const chosen = choiceOf(page, 'A (2001)')
+  await box(page, 'A (2001) from a').uncheck()
+  await chosen.selectOption('Everything')
+  await expect(box(page, 'A (2001) from a')).not.toBeChecked()
+  await expect(chosen.locator('option:checked')).toHaveText('Everything')
+
+  await button(page).click()
+  await expect(review(page)).toBeFocused()
+
+  await expect(box(page, 'A (2001) from a')).toBeChecked()
+  await expect(chosen.locator('option:checked')).toHaveText('New Episodes only')
+})
+
+test('Tab goes through a group from its choice to each folder', async ({ page }) => {
+  const a = show(1, 'A')
+  await scanned(
+    page,
+    matched('a1', a, { listed: [listed('x.mkv', 'no_number')] }),
+    matched('a2', a),
+  )
+  await review(page).focus()
+
+  for (const next of [
+    page.getByRole('combobox'),
+    box(page, 'A (2001) from a1'),
+    page.locator('summary'),
+    box(page, 'A (2001) from a2'),
+    saveButton(page),
+  ]) {
+    await page.keyboard.press('Tab')
+    await expect(next).toBeFocused()
+  }
 })
 
 test('each listed file says why, and the summary counts files', async ({ page }) => {
@@ -727,16 +859,20 @@ test('100 folders are chosen and saved by keyboard, with the progress in view', 
 test('nothing scrolls sideways at 320px', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   const long = 'unbroken'.repeat(20)
+  const twice = show(2, `${long}g`)
   await scanned(
     page,
     matched(long, show(1, long), { listed: [listed(`${long}.mkv`, 'no_number')] }),
+    matched(`${long}3`, twice, { listed: [listed(`${long}3.mkv`, 'no_number')] }),
+    matched(`${long}4`, twice),
     toCheck(`${long}2`, 'no_match'),
   )
   await saves(page, (route) => route.fulfill({ status: 409, json: { reason: long } }))
   const width = () => page.evaluate<number>('document.documentElement.scrollWidth')
-  await page.locator('summary').click()
+  await expect(page.getByRole('combobox')).toHaveCount(2)
+  for (const summary of await page.locator('summary').all()) await summary.click()
   await expect(page.getByText(`${long}.mkv`)).toBeVisible()
-  await expect(page.getByRole('combobox')).toBeVisible()
+  await expect(page.getByText(`${long}3.mkv`)).toBeVisible()
   expect(await width()).toBeLessThanOrEqual(320)
 
   await saveButton(page).click()
