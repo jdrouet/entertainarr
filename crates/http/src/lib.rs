@@ -25,7 +25,7 @@ use entertainarr_core::{
     Principal, RadarrMigration, RadarrMigrationReport, RadarrMigrationStore, RadarrSource,
     SESSION_TTL_SECS, SeasonNumber, SessionStore, ShowStore, ShowSummary, SonarrMigration,
     SonarrMigrationReport, SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, TmdbId,
-    TorrentClient, TvdbLookup, User, UserId, UserStore, WatchedStore, Watching,
+    TorrentClient, TvdbLookup, User, UserId, UserStore, WantedEpisodes, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -363,6 +363,11 @@ impl From<&MovieView> for MovieSubscriptionBody {
 }
 
 #[derive(Serialize)]
+struct NewEpisodesOnlyBody {
+    wanted_from: Option<String>,
+}
+
+#[derive(Serialize)]
 struct EpisodeBody {
     season: u16,
     number: u16,
@@ -531,6 +536,12 @@ pub fn router<
         .route(
             "/subscriptions/{tmdb_id}/search",
             post(search_now::<T, I, C>),
+        )
+        .route(
+            "/subscriptions/{tmdb_id}/new-episodes-only",
+            get(new_episodes_only::<M, T, I, C>)
+                .put(want_new_episodes::<M, T, I, C>)
+                .delete(want_every_episode::<M, T, I, C>),
         )
         .route("/movies", get(search_movies::<M, V, I, C, P>))
         .route(
@@ -1140,6 +1151,48 @@ async fn unsubscribe<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
     }
 }
 
+async fn new_episodes_only<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    match subscriptions.wanted_episodes(id).await {
+        Ok(wanted) => Json(NewEpisodesOnlyBody {
+            wanted_from: match wanted {
+                WantedEpisodes::Everything => None,
+                WantedEpisodes::AiringFrom(date) => Some(date.to_string()),
+            },
+        })
+        .into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+async fn want_new_episodes<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    no_content(subscriptions.want_new_episodes(id).await)
+}
+
+async fn want_every_episode<M: Metadata, T: ShowStore, I: Indexer, C: TorrentClient>(
+    Extension(subscriptions): Extension<Arc<Subscriptions<M, T, I, C>>>,
+    UrlPath(tmdb_id): UrlPath<u32>,
+) -> Response {
+    let id = match show_id(tmdb_id) {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    no_content(subscriptions.want_every_episode(id).await)
+}
+
 async fn list_episodes<T: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient>(
     Extension(watching): Extension<Arc<Watching<T, W, I, C>>>,
     Extension(principal): Extension<Principal>,
@@ -1296,8 +1349,7 @@ mod tests {
         Episode, EpisodeQuery, InfoHash, LastSearch, LidarrAlbum, LidarrArtist, Movie,
         MovieDownloads, MovieQuery, MovieStore, MovieSummary, PasswordHash, Person, PersonSummary,
         RadarrMovie, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, SonarrFile,
-        SonarrShow, TokenName, Torrent, TvdbId, User, UserId, Username, WantedEpisodes,
-        hash_password,
+        SonarrShow, TokenName, Torrent, TvdbId, User, UserId, Username, hash_password,
     };
     use tower::ServiceExt;
 
@@ -3869,6 +3921,102 @@ mod tests {
                 assert_eq!(r.body, body, "{uri}");
             }
         }
+    }
+
+    /// The status of each row of an Episode list body.
+    fn statuses(body: &str) -> Vec<&str> {
+        body.split(r#""status":""#)
+            .skip(1)
+            .map(|row| row.split('"').next().expect("status"))
+            .collect()
+    }
+
+    async fn choice(fx: &Fixture, headers: &[(&str, &str)]) -> String {
+        let r = put_or_delete(fx, "GET", headers, "1/new-episodes-only").await;
+        assert_eq!(r.status, StatusCode::OK);
+        r.body
+    }
+
+    #[tokio::test]
+    async fn a_user_switches_a_show_to_new_episodes_only_and_back() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_show(&fx, 0);
+        assert_eq!(choice(&fx, &headers).await, r#"{"wanted_from":null}"#);
+        let r = put_or_delete(&fx, "PUT", &headers, "1/new-episodes-only").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(
+            choice(&fx, &headers).await,
+            r#"{"wanted_from":"1970-01-12"}"#
+        );
+        let left_out = ["left_out", "left_out", "not_aired", "not_aired"];
+        assert_eq!(statuses(&episodes_body(&fx, &headers, 1).await), left_out);
+
+        let r = send(&fx.app, "POST", "/api/subscriptions/1/search", &headers, "").await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
+
+        let r = put_or_delete(&fx, "DELETE", &headers, "1/new-episodes-only").await;
+        assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+        assert_eq!(choice(&fx, &headers).await, r#"{"wanted_from":null}"#);
+        let body = episodes_body(&fx, &headers, 1).await;
+        assert_eq!(
+            statuses(&body),
+            ["wanted", "wanted", "not_aired", "not_aired"]
+        );
+        assert!(!body.contains("searching"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_left_out_episode_lists_its_sent_download() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let headers = json_headers(&cookie);
+        seed_show(&fx, 0);
+        let sent = LastSearch {
+            at: 5,
+            outcome: SearchOutcome::Sent(info_hash(1)),
+            import_error: None,
+        };
+        fx.shows.seed_search(1, 1, 1, sent);
+        let r = put_or_delete(&fx, "PUT", &headers, "1/new-episodes-only").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        let body = episodes_body(&fx, &headers, 1).await;
+        let first = body.split("},{").next().expect("first");
+        assert!(
+            first.ends_with(
+                r#""status":"left_out","download":{"state":"downloading","progress":42},"watched":false,"next":true"#
+            ),
+            "{first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_episodes_only_rejects_unknown_show_bad_id_missing_json_type_and_signed_out() {
+        let fx = fixture().await;
+        let cookie = sign_in_with(&fx, ALICE).await;
+        let json = json_headers(&cookie);
+        let plain = [("cookie", cookie.as_str())];
+        let signed_out = [("content-type", JSON)];
+        seed_show(&fx, 0);
+        let unknown = Some(r#"{"error":"unknown Show"}"#);
+        for (methods, id, headers, status, body) in [
+            (&["GET", "PUT", "DELETE"][..], "99", &json[..], 404, unknown),
+            (&["GET", "PUT", "DELETE"], "0", &json[..], 404, unknown),
+            (&["GET", "PUT", "DELETE"], "abc", &json[..], 400, None),
+            (&["PUT", "DELETE"], "1", &plain[..], 415, None),
+            (&["GET", "PUT", "DELETE"], "1", &signed_out[..], 401, None),
+        ] {
+            for method in methods {
+                let path = format!("{id}/new-episodes-only");
+                let r = put_or_delete(&fx, method, headers, &path).await;
+                assert_eq!(r.status.as_u16(), status, "{method} {path}");
+                if let Some(body) = body {
+                    assert_eq!(r.body, body, "{method} {path}");
+                }
+            }
+        }
+        assert_eq!(choice(&fx, &json).await, r#"{"wanted_from":null}"#);
     }
 
     #[tokio::test]

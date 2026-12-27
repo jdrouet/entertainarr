@@ -9,14 +9,19 @@
     number: number
     title: string
     air_date: string | null
-    status: 'library' | 'wanted' | 'not_aired'
+    status: 'library' | 'wanted' | 'not_aired' | 'left_out'
     download: Download | null
     watched: boolean
     next: boolean
   }
 
   const couldNot = 'Could not start the search. Try again.'
-  const text = { library: 'In Library', wanted: 'Wanted', not_aired: 'Not aired yet' }
+  const text = {
+    library: 'In Library',
+    wanted: 'Wanted',
+    not_aired: 'Not aired yet',
+    left_out: 'Left out',
+  }
 
   function isEpisode(v: unknown): v is Episode {
     return (
@@ -31,7 +36,10 @@
       'air_date' in v &&
       (v.air_date === null || typeof v.air_date === 'string') &&
       'status' in v &&
-      (v.status === 'library' || v.status === 'wanted' || v.status === 'not_aired') &&
+      (v.status === 'library' ||
+        v.status === 'wanted' ||
+        v.status === 'not_aired' ||
+        v.status === 'left_out') &&
       'download' in v &&
       (v.download === null || isDownload(v.download)) &&
       'watched' in v &&
@@ -40,6 +48,9 @@
       typeof v.next === 'boolean'
     )
   }
+
+  // A Left out Episode can still have a download that was sent before the switch.
+  const showsDownload = (e: Episode) => e.status === 'wanted' || e.status === 'left_out'
 
   let missing = $state(false)
   let title = $state('Episodes')
@@ -61,7 +72,7 @@
     !missing &&
       (episodes ?? []).some(
         (e) =>
-          e.status === 'wanted' &&
+          showsDownload(e) &&
           (e.download?.state === 'searching' || e.download?.state === 'downloading'),
       ),
   )
@@ -327,7 +338,7 @@
             {/if}
             {e.number}. {e.title} · {e.air_date ?? 'Air date unknown'} · {text[
               e.status
-            ]}{#if e.status === 'wanted' && e.download}{@const d = e.download}{' · ' +
+            ]}{#if showsDownload(e) && e.download}{@const d = e.download}{' · ' +
                 note(d)}{#if 'searched_at' in d}{lastSearch}<time
                   datetime={stamp(d.searched_at).toISOString()}
                 >
