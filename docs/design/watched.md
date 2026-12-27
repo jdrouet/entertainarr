@@ -32,11 +32,13 @@ A `PUT` on a not-markable Episode returns `409`, and an unknown Show returns `40
 ```
 h1  The Office (2005)
 a   Back to Shows
+label [ ] New Episodes only
 button "Search now"                (unchanged)
 p   Next to watch: Season 1 Episode 3 · Health Care
-p role=status                      (search messages and season-action messages)
+p role=status                      (search, New Episodes only and season-action messages)
 p role=alert                       (search error, unchanged)
 p role=alert                       (Watched error, only when set)
+p role=alert                       (New Episodes only error, only when set)
 h2  Season 1
 button "Mark Season 1 watched"     (only when the season has a markable Episode)
 ol
@@ -84,12 +86,12 @@ Starting a new Watched action clears the Watched alert. A successful re-fetch do
 
 ## Accessibility
 
-- Tab order: Back to Shows, Search now (if shown), then per season: the season button, then each checkbox in Episode order.
+- Tab order: Back to Shows, New Episodes only, Search now (if shown), then per season: the season button, then each checkbox in Episode order.
 - Accessible names are unique and begin with the visible text (WCAG 2.5.3): `Watched Season 1 Episode 2`, `Mark Season 1 watched`. The season button needs no `aria-label`, because its visible text is already unique. The title is not in the checkbox name, because titles repeat (`Untitled`).
 - Do not use `aria-pressed` on the season button. The label change carries the state.
 - Pending controls use `aria-disabled`, not `disabled`, so focus never drops to `<body>`.
-- Only the existing `role="status"` is polite-live, and it announces season actions only. Errors use `role="alert"`.
-- Target size: add `label { display: inline-flex; align-items: center; min-height: 24px; }` to the component's `<style>`, so each checkbox label is at least 24 px high and rows do not crowd each other (WCAG 2.5.8). The default focus ring is kept.
+- Only the existing `role="status"` is polite-live. For Watched, it announces season actions only. Errors use `role="alert"`.
+- Target size: add `label { display: inline-flex; align-items: center; gap: 0.25em; min-height: 24px; }` to the component's `<style>`, so each checkbox label is at least 24 px high and rows do not crowd each other (WCAG 2.5.8). The default focus ring is kept.
 
 ## Mobile (390 px)
 
@@ -104,7 +106,7 @@ The label `[ ] Watched` stays on the first line of the row. The Episode text wra
 1. Check `Watched Season 1 Episode 2` → it is checked after a reload. Uncheck it → it is unchecked after a reload.
 2. A not-aired Episode row has no checkbox. A season with no markable Episode has no season button.
 3. `Mark Season 1 watched` → every markable checkbox in Season 1 is checked, the status reads `Season 1 marked as watched.`, the button now reads `Mark Season 1 unwatched`, and it has focus. Selecting it clears every checkbox in Season 1.
-4. A second User who signs in sees the same Show with every checkbox unchecked and Next to watch at the first aired Episode.
+4. A second User who signs in sees the same Show with every Watched checkbox unchecked and Next to watch at the first aired Episode.
 5. Next to watch: with nothing watched, it names the first aired Episode. After S1E3 is checked, it names S1E4 even if S1E2 is unchecked. With every aired Episode watched, it reads `You are caught up.`
 6. A stubbed failing write returns the checkbox to its previous value and shows `Could not save Watched for Season 1 Episode 2. Try again.`
 7. A poll response that arrives during a pending write does not change that checkbox. To test this, delay the PUT and trigger a refresh.

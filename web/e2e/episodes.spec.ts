@@ -65,8 +65,8 @@ async function fakeSearch(
   return { posts: () => posts }
 }
 
-// Resolves with the final list once released, after telling the test it was asked.
-function held(body: Body) {
+// Resolves with the answer once released, after telling the test it was asked.
+function held<T>(body: T) {
   const h = hold()
   return {
     ...h,
@@ -453,4 +453,192 @@ test('a Show with only Left out Episodes has no Search now button', async ({ pag
   await open(page, 146, [[episode(1, 'Pilot', 'left_out'), episode(2, 'Next', 'left_out')]])
   await expect(rows(page)).toHaveCount(2)
   await expect(searchNow(page)).toHaveCount(0)
+})
+
+const newOnly = (page: Page) => page.getByRole('checkbox', { name: 'New Episodes only' })
+const choicePath = (id: number) => `/api/subscriptions/${String(id)}/new-episodes-only`
+const switchedOn = 'Only new Episodes are Wanted. Older ones not in the Library are Left out.'
+const switchedOff = 'Every aired Episode not in the Library is Wanted.'
+const couldNotSwitch = 'Could not change New Episodes only. Try again.'
+const everything = { wanted_from: null }
+const newOnes = { wanted_from: '2026-12-27' }
+const leftOut = [episode(1, 'Pilot', 'left_out')]
+
+type Choice = { wanted_from: unknown }
+type ChoiceAnswer = Choice | number | 'abort' | (() => Promise<Choice | number>)
+
+// GETs and writes each take the next answer of their own list, then keep repeating its last one.
+async function fakeChoice(
+  page: Page,
+  id: number,
+  gets: ChoiceAnswer[],
+  writes: ChoiceAnswer[] = [204],
+) {
+  const methods: string[] = []
+  let read = 0
+  let written = 0
+  await page.route(
+    (url) => url.pathname === choicePath(id),
+    async (route) => {
+      const method = route.request().method()
+      methods.push(method)
+      const [answers, n] = method === 'GET' ? [gets, read++] : [writes, written++]
+      let answer = answers[Math.min(n, answers.length - 1)]
+      if (answer === 'abort') return route.abort()
+      if (typeof answer === 'function') answer = await answer()
+      if (typeof answer === 'number') return route.fulfill({ status: answer })
+      return route.fulfill({ json: answer })
+    },
+  )
+  return { methods }
+}
+
+test('New Episodes only is switched on and off', async ({ page }) => {
+  const off = held(204)
+  const choice = await fakeChoice(page, 147, [everything], [204, off.answer])
+  await open(page, 147, [wanted(null), leftOut, wanted(null)])
+  await expect(newOnly(page)).not.toBeChecked()
+  await expect(searchNow(page)).toBeVisible()
+
+  await newOnly(page).press('Space')
+  await expect(status(page)).toHaveText(switchedOn)
+  await expect(rows(page)).toHaveText('1. Pilot · 2005-03-24 · Left out')
+  await expect(searchNow(page)).toHaveCount(0)
+  await expect(newOnly(page)).toBeChecked()
+  await expect(newOnly(page)).toBeFocused()
+
+  await newOnly(page).click()
+  await off.heldHit
+  await expect(status(page)).toHaveText('')
+  off.release()
+  await expect(status(page)).toHaveText(switchedOff)
+  await expect(rows(page)).toHaveText('1. Pilot · 2005-03-24 · Wanted')
+  await expect(searchNow(page)).toBeVisible()
+  await expect(newOnly(page)).not.toBeChecked()
+  await expect(newOnly(page)).toBeFocused()
+  expect(choice.methods).toEqual(['GET', 'PUT', 'DELETE'])
+})
+
+test('a pending New Episodes only switch shows the new value and ignores clicks', async ({
+  page,
+}) => {
+  const put = held(204)
+  const choice = await fakeChoice(page, 148, [everything], [put.answer])
+  await open(page, 148, [wanted(null)])
+  await newOnly(page).click()
+  await put.heldHit
+  await expect(newOnly(page)).toBeChecked()
+  await expect(newOnly(page)).toHaveAttribute('aria-disabled', 'true')
+  await expect(newOnly(page)).toBeFocused()
+  await newOnly(page).click({ force: true })
+  await page.waitForTimeout(200)
+  expect(choice.methods).toEqual(['GET', 'PUT'])
+  await expect(newOnly(page)).toBeChecked()
+  put.release()
+  await expect(newOnly(page)).not.toHaveAttribute('aria-disabled', 'true')
+})
+
+// The network failure's reload answers the other value: the server did apply the change.
+for (const [name, failure, before, reload, id] of [
+  ['a server error', 500, everything, 500, 149],
+  ['a network failure', 'abort', newOnes, everything, 150],
+] as const) {
+  test(`${name} on a switch restores the checkbox and reloads`, async ({ page }) => {
+    const was = before.wanted_from !== null
+    const get = held(reload)
+    const put = held(204)
+    const choice = await fakeChoice(page, id, [before, get.answer], [failure, put.answer])
+    const list = await open(page, id, [wanted(null)])
+    await newOnly(page).click()
+    await get.heldHit
+    await expect(page.getByRole('alert')).toHaveText(couldNotSwitch)
+    await expect(newOnly(page)).toBeChecked({ checked: was })
+    await expect(newOnly(page)).toHaveAttribute('aria-disabled', 'true')
+    await releaseAndSettle(page, choicePath(id), get.release)
+    await expect(newOnly(page)).not.toHaveAttribute('aria-disabled', 'true')
+    await expect(newOnly(page)).not.toBeChecked()
+    await expect(page.getByRole('alert')).toHaveText(couldNotSwitch)
+    expect(choice.methods).toEqual(['GET', was ? 'DELETE' : 'PUT', 'GET'])
+    expect(list.requests()).toBe(2)
+
+    await newOnly(page).click()
+    await put.heldHit
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    put.release()
+  })
+}
+
+for (const [name, answer, id] of [
+  ['a server error', 500, 151],
+  ['a malformed body', { wanted_from: true }, 152],
+] as const) {
+  test(`${name} on loading New Episodes only shows its alert and no checkbox`, async ({ page }) => {
+    await fakeChoice(page, id, [answer])
+    await open(page, id, [wanted(null)])
+    await expect(page.getByRole('alert')).toHaveText(
+      'Could not load New Episodes only. Reload the page.',
+    )
+    await expect(newOnly(page)).toHaveCount(0)
+  })
+}
+
+test('a 404 on loading New Episodes only shows no checkbox and no alert', async ({ page }) => {
+  const get = held(404)
+  await fakeChoice(page, 153, [get.answer])
+  await open(page, 153, [wanted(null)])
+  await get.heldHit
+  await releaseAndSettle(page, choicePath(153), get.release)
+  await expect(rows(page)).toHaveCount(1)
+  await expect(newOnly(page)).toHaveCount(0)
+  await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('switching a Show that is gone shows the missing-Show view and stops polling', async ({
+  page,
+}) => {
+  await fakeChoice(page, 154, [everything], [404])
+  const list = await open(page, 154, [wanted({ state: 'downloading', progress: 42 })])
+  await newOnly(page).click()
+  await expect(
+    page.getByRole('heading', { name: 'This Show is not in the Subscriptions.' }),
+  ).toBeVisible()
+  await page.clock.runFor(6000)
+  await page.waitForTimeout(200)
+  expect(list.requests()).toBe(1)
+})
+
+test('a switch during Search now keeps its status', async ({ page }) => {
+  const after = held(leftOut)
+  await fakeChoice(page, 155, [everything])
+  await open(page, 155, [wanted(null), wanted({ state: 'searching' }), after.answer])
+  await fakeSearch(page, 155, 202)
+  await searchNow(page).click()
+  await expect(status(page)).toHaveText('Searching for 1 Wanted Episodes…')
+  await newOnly(page).click()
+  await after.heldHit
+  await releaseAndSettle(page, episodesPath(155), after.release)
+  await expect(rows(page)).toHaveText('1. Pilot · 2005-03-24 · Left out')
+  // Read once: the summary would have replaced the text by now.
+  expect(await status(page).textContent()).toBe(switchedOn)
+})
+
+test('a Search now answered after a switch leaves its status', async ({ page }) => {
+  const post = held(202)
+  const switched = [episode(1, 'Pilot', 'left_out'), episode(2, 'Next', 'wanted')]
+  const after = held(switched)
+  await fakeChoice(page, 156, [everything])
+  await open(page, 156, [wanted(null), switched, after.answer])
+  await fakeSearch(page, 156, post.answer)
+  await searchNow(page).click()
+  await post.heldHit
+  await newOnly(page).click()
+  await expect(rows(page)).toHaveCount(2)
+  post.release()
+  await after.heldHit
+  // The list is held, so marks made on the 202 would still be shown.
+  expect(await status(page).textContent()).toBe(switchedOn)
+  await expect(rows(page).nth(1)).toHaveText('2. Next · 2005-03-24 · Wanted')
+  await expect(searchNow(page)).not.toHaveAttribute('aria-disabled', 'true')
+  await releaseAndSettle(page, episodesPath(156), after.release)
+  expect(await status(page).textContent()).toBe(switchedOn)
 })

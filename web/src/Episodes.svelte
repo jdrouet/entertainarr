@@ -60,9 +60,16 @@
   let status = $state('')
   let searchError = $state('')
   let watchError = $state('')
+  // null until the choice is known; the checkbox is not shown before.
+  let newOnly = $state<boolean | null>(null)
+  let choiceError = $state('')
+  let switchError = $state('')
+  let switching = $state(false)
   let posting = $state(false)
   const saving = new SvelteMap<string, boolean>()
   let awaitingResult = false
+  // Successful switches; a search answered after one must not replace its status.
+  let switches = 0
   let marked: string[] = []
   let loads = 0
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -135,22 +142,25 @@
     status = ''
     searchError = ''
     posting = true
+    const switchesBefore = switches
     try {
       const res = await call('POST', `/api/subscriptions/${id}/search`)
       if (res.status === 202) {
-        const rows = (episodes ?? []).filter(
-          (e) =>
-            e.status === 'wanted' &&
-            e.download?.state !== 'downloading' &&
-            e.download?.state !== 'import_failed',
-        )
-        marked = rows.map(key)
-        episodes = (episodes ?? []).map((e) =>
-          marked.includes(key(e)) ? { ...e, download: { state: 'searching' } } : e,
-        )
-        status = `Searching for ${String(rows.length)} Wanted Episodes…`
+        if (switches === switchesBefore) {
+          const rows = (episodes ?? []).filter(
+            (e) =>
+              e.status === 'wanted' &&
+              e.download?.state !== 'downloading' &&
+              e.download?.state !== 'import_failed',
+          )
+          marked = rows.map(key)
+          episodes = (episodes ?? []).map((e) =>
+            marked.includes(key(e)) ? { ...e, download: { state: 'searching' } } : e,
+          )
+          status = `Searching for ${String(rows.length)} Wanted Episodes…`
+          awaitingResult = true
+        }
         posting = false
-        awaitingResult = true
         // Starts synchronously, so a pre-click poll can no longer land on the marks.
         void loadEpisodes()
         return
@@ -253,6 +263,78 @@
     void loadEpisodes()
   }
 
+  function isChoice(v: unknown): v is { wanted_from: string | null } {
+    return (
+      typeof v === 'object' &&
+      v !== null &&
+      'wanted_from' in v &&
+      (v.wanted_from === null || typeof v.wanted_from === 'string')
+    )
+  }
+
+  const choicePath = () => `/api/subscriptions/${id}/new-episodes-only`
+
+  // A failed reload after a failed switch keeps the value and adds no second alert.
+  async function loadChoice() {
+    try {
+      const res = await call('GET', choicePath())
+      const body: unknown = res.ok ? await res.json() : null
+      if (isChoice(body)) newOnly = body.wanted_from !== null
+      else if (newOnly === null && res.status !== 404 && res.status !== 401) failChoice()
+    } catch {
+      if (newOnly === null) failChoice()
+    }
+  }
+
+  function failChoice() {
+    choiceError = 'Could not load New Episodes only. Reload the page.'
+  }
+
+  async function switchChoice(event: Event) {
+    if (switching) {
+      event.preventDefault()
+      return
+    }
+    const value = !newOnly
+    switching = true
+    newOnly = value
+    switchError = ''
+    status = ''
+    try {
+      const res = await call(value ? 'PUT' : 'DELETE', choicePath())
+      if (res.status === 204) {
+        switching = false
+        switches++
+        // The next list has no searching row, and must not replace this status.
+        awaitingResult = false
+        status = value
+          ? 'Only new Episodes are Wanted. Older ones not in the Library are Left out.'
+          : 'Every aired Episode not in the Library is Wanted.'
+        void loadEpisodes()
+        return
+      }
+      if (res.status === 404) {
+        switching = false
+        missing = true
+        clearTimeout(timer)
+        loads++
+        return
+      }
+      if (res.status === 401) {
+        switching = false
+        return
+      }
+    } catch {
+      // Handled like any other failure below.
+    }
+    newOnly = !value
+    switchError = 'Could not change New Episodes only. Try again.'
+    void loadEpisodes()
+    // Still pending, so this answer cannot overwrite a newer click.
+    await loadChoice()
+    switching = false
+  }
+
   async function loadTitle() {
     try {
       const res = await call('GET', '/api/subscriptions')
@@ -270,6 +352,7 @@
     if (/^\d+$/.test(id)) {
       void loadEpisodes()
       void loadTitle()
+      void loadChoice()
     } else missing = true
   }
 
@@ -287,14 +370,30 @@
 {:else}
   <h1>{title}</h1>
   <a href="/shows">Back to Shows</a>
+  {#if newOnly !== null}
+    <p>
+      <label>
+        <input
+          type="checkbox"
+          checked={newOnly}
+          aria-disabled={switching ? 'true' : undefined}
+          onclick={(event) => void switchChoice(event)}
+        /> New Episodes only
+      </label>
+    </p>
+  {/if}
   {#if hasWanted}
-    <button type="button" aria-disabled={busy ? 'true' : undefined} onclick={searchNow}>
-      Search now
-    </button>
+    <p>
+      <button type="button" aria-disabled={busy ? 'true' : undefined} onclick={searchNow}>
+        Search now
+      </button>
+    </p>
   {/if}
   <p role="status">{status}</p>
   {#if searchError}<p role="alert">{searchError}</p>{/if}
   {#if watchError}<p role="alert">{watchError}</p>{/if}
+  {#if choiceError}<p role="alert">{choiceError}</p>{/if}
+  {#if switchError}<p role="alert">{switchError}</p>{/if}
   {#if error}
     <p role="alert">{error}</p>
   {:else if episodes === null}
@@ -365,6 +464,7 @@
   label {
     display: inline-flex;
     align-items: center;
+    gap: 0.25em;
     min-height: 24px;
   }
   h1,
