@@ -16,13 +16,14 @@ use std::task::Poll;
 use crate::{
     AddError, AirDate, Album, AlbumQuery, AlbumState, AlbumStore, Artist, ArtistStore,
     ArtistSummary, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error,
-    Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, LidarrArtist, LidarrMigrationStore,
-    LidarrSource, Metadata, Movie, MovieQuery, MovieSummary, MusicBrainzId, MusicMetadata, Person,
-    PersonSummary, Principal, RadarrMigrationStore, RadarrMovie, RadarrSource, Release,
-    ScanRefusal, ScheduleStore, SearchOutcome, SeasonNumber, SentDownloadStore, Show, ShowFolder,
-    ShowFolders, ShowStore, ShowSummary, ShowsByYear, SonarrMigrationStore, SonarrShow,
-    SonarrSource, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, TvdbId,
-    TvdbLookup, User, UserId, Username, WantedEpisodes, WatchedStore,
+    Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, LibraryScanStore, LidarrArtist,
+    LidarrMigrationStore, LidarrSource, Metadata, Movie, MovieQuery, MovieSummary, MusicBrainzId,
+    MusicMetadata, Person, PersonSummary, Principal, RadarrMigrationStore, RadarrMovie,
+    RadarrSource, Release, SavedShow, ScanRefusal, ScheduleStore, SearchOutcome, SeasonNumber,
+    SentDownloadStore, Show, ShowFolder, ShowFolders, ShowStore, ShowSummary, ShowsByYear,
+    SonarrMigrationStore, SonarrShow, SonarrSource, StoredShow, TagReader, TmdbId, Torrent,
+    TorrentClient, TorrentSource, TrackTags, TvdbId, TvdbLookup, User, UserId, Username,
+    WantedEpisodes, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -30,6 +31,7 @@ type Searches = Arc<Mutex<BTreeMap<(u32, SeasonNumber, EpisodeNumber), LastSearc
 type Results = Arc<Mutex<BTreeMap<(u16, u16), Vec<Release>>>>;
 type Files = Arc<Mutex<Vec<(InfoHash, Vec<DownloadedFile>)>>>;
 type Claims = Arc<Mutex<Vec<(InfoHash, Option<i64>)>>>;
+type Paths = Arc<Mutex<BTreeMap<(u32, SeasonNumber, EpisodeNumber), String>>>;
 type MovieQueries = Arc<Mutex<Vec<(TmdbId, String, u16)>>>;
 type AlbumQueries = Arc<Mutex<Vec<(MusicBrainzId, String, String)>>>;
 type Queries = Arc<Mutex<Vec<(TmdbId, String, SeasonNumber, EpisodeNumber)>>>;
@@ -89,6 +91,8 @@ pub(crate) struct FakeStore {
     pub(crate) searches: Searches,
     /// A stored Show with no entry wants everything.
     pub(crate) wanted_from: Arc<Mutex<BTreeMap<u32, AirDate>>>,
+    /// The file of an Episode in the Library, if recorded.
+    pub(crate) paths: Paths,
     pub(crate) log: Log,
     pub(crate) fail: bool,
     pub(crate) fail_records: bool,
@@ -125,6 +129,34 @@ impl FakeStore {
             (e.season, e.number) == (season, number)
                 && WantedEpisodes::AiringFrom(from).leaves_out(e.air_date)
         })
+    }
+}
+
+impl LibraryScanStore for FakeStore {
+    async fn stored_show(&self, id: TmdbId) -> Result<Option<StoredShow>, Error> {
+        let Some(wanted) = self.wanted_episodes(id).await? else {
+            return Ok(None);
+        };
+        let rows = self.rows.lock().expect("lock");
+        let paths = self.paths.lock().expect("lock");
+        let episodes = rows.get(&id.get()).into_iter().flat_map(|(_, e)| e);
+        let library = episodes
+            .filter(|(_, in_library)| *in_library)
+            .map(|(e, _)| {
+                let path = paths.get(&(id.get(), e.season, e.number)).cloned();
+                (e.season, e.number, path)
+            })
+            .collect();
+        Ok(Some(StoredShow { wanted, library }))
+    }
+    async fn save_scanned_show(
+        &self,
+        _show: &Show,
+        _files: &[(SeasonNumber, EpisodeNumber, String)],
+        _wanted: Option<WantedEpisodes>,
+    ) -> Result<Option<SavedShow>, Error> {
+        self.log.lock().expect("lock").push("save_scanned");
+        Ok(None)
     }
 }
 
