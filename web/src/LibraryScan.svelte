@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte'
-  import { SvelteSet } from 'svelte/reactivity'
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { call, isShow, label, type Show } from './api'
 
   type Episode = { season: number; number: number }
@@ -23,8 +23,8 @@
     to_check: { reason: string; show: Show | null }
   }
   type Folder = Matched | ToCheck
-  // The choice is sent only for a Show that is not subscribed to.
-  type Row = Matched & { selected: boolean; newOnly: boolean }
+  // The folders of one Show. `kept` is its choice, null when it is not subscribed to.
+  type Group = { show: Show; kept: boolean | null; folders: Matched[] }
 
   const isEpisode = (v: unknown) =>
     typeof v === 'object' &&
@@ -167,28 +167,42 @@
     return lookUp(checkReasons, reason) ?? reason
   }
 
-  const byShow = (a: Matched, b: Matched) =>
-    label(a.match.show).localeCompare(label(b.match.show)) || a.folder.localeCompare(b.folder)
-
   function sections(folders: Folder[]) {
-    const matched = folders.filter((f): f is Matched => f.match !== null).toSorted(byShow)
-    const hasNothingToAdd = (f: Matched) =>
-      f.match.new_episodes_only !== null && f.match.episodes_to_add === 0
+    const matched = folders
+      .filter((f): f is Matched => f.match !== null)
+      .toSorted((a, b) => a.folder.localeCompare(b.folder))
+    const byId: Record<number, Group> = {}
+    for (const f of matched) {
+      const { show, new_episodes_only: kept } = f.match
+      byId[show.tmdb_id] ??= { show, kept, folders: [] }
+      byId[show.tmdb_id].folders.push(f)
+    }
+    const groups = Object.values(byId).toSorted(
+      (a, b) => label(a.show).localeCompare(label(b.show)) || a.show.tmdb_id - b.show.tmdb_id,
+    )
+    const hasSomethingToSave = (g: Group) =>
+      g.kept === null || g.folders.some((f) => f.match.episodes_to_add > 0)
     return {
-      matched: matched
-        .filter((f) => !hasNothingToAdd(f))
-        .map((f): Row => ({ ...f, selected: true, newOnly: true })),
-      nothingToAdd: matched.filter(hasNothingToAdd),
+      matched: groups.filter(hasSomethingToSave),
+      nothingToAdd: groups.filter((g) => !hasSomethingToSave(g)),
       toCheck: folders
         .filter((f): f is ToCheck => f.match === null)
         .toSorted((a, b) => a.folder.localeCompare(b.folder)),
     }
   }
 
+  const folderCount = (groups: Group[]) => groups.reduce((n, g) => n + g.folders.length, 0)
+
   let busy = $state(false)
   let status = $state('')
   let error = $state('')
-  let review = $state<ReturnType<typeof sections> | null>(null)
+  // The rows are never copied or changed, so they can be compared by identity.
+  let scanned = $state.raw<Folder[] | null>(null)
+  const review = $derived(scanned && sections(scanned))
+  const cleared = new SvelteSet<string>()
+  // By TMDB id; no entry means New Episodes only.
+  const choices = new SvelteMap<number, boolean>()
+  const newOnly = (tmdbId: number) => choices.get(tmdbId) ?? true
   let reviewHeading = $state<HTMLHeadingElement>()
   let report = $state<{ title: string; lines: string[] }[] | null>(null)
   let reportHeading = $state<HTMLHeadingElement>()
@@ -208,7 +222,9 @@
   async function scan() {
     if (busy) return
     busy = true
-    review = null
+    scanned = null
+    cleared.clear()
+    choices.clear()
     report = null
     error = ''
     status = 'Scanning the TV Library folder. This can take a minute or more.'
@@ -216,8 +232,9 @@
       const res = await call('POST', '/api/library-scan')
       const body: unknown = res.ok ? await res.json() : null
       if (isScan(body)) {
-        review = sections(body.folders)
-        status = `Scan finished: ${String(review.matched.length)} to save, ${String(review.toCheck.length)} to check, ${String(review.nothingToAdd.length)} with nothing to add.`
+        scanned = body.folders
+        const { matched, toCheck, nothingToAdd } = sections(body.folders)
+        status = `Scan finished: ${String(folderCount(matched))} to save, ${String(toCheck.length)} to check, ${String(folderCount(nothingToAdd))} with nothing to add.`
         await tick()
         reviewHeading?.focus()
       } else if (res.status !== 401) {
@@ -236,13 +253,14 @@
   }
 
   // Status 0 stands for no readable answer.
-  async function send({ folder, files, match, newOnly }: Row) {
+  async function send({ folder, files, match }: Matched) {
     try {
       const res = await call('POST', '/api/library-scan/shows', {
         folder,
         files,
         tmdb_id: match.show.tmdb_id,
-        new_episodes_only: match.new_episodes_only === null ? newOnly : undefined,
+        new_episodes_only:
+          match.new_episodes_only === null ? newOnly(match.show.tmdb_id) : undefined,
       })
       const body: unknown = res.status === 200 || res.status === 409 ? await res.json() : null
       return { code: res.status, body }
@@ -259,7 +277,7 @@
 
   async function save() {
     if (busy || !review) return
-    const rows = review.matched.filter((r) => r.selected)
+    const rows = review.matched.flatMap((g) => g.folders).filter((f) => !cleared.has(f.folder))
     if (rows.length === 0) {
       status = ''
       // A screen reader stays silent if the same alert is only set again.
@@ -292,7 +310,7 @@
         )
       else notSaved.push(`${rowName(row)}: ${refusal(code, body)}`)
     }
-    review = null
+    scanned = null
     report = [
       { title: 'Not saved', lines: notSaved },
       { title: 'Saved', lines: saved },
@@ -333,6 +351,45 @@
   {/if}
 {/snippet}
 
+{#snippet wanted({ show, kept }: Group, name: string)}
+  {#if kept === null}
+    <label>
+      Episodes wanted
+      <select
+        aria-label="Episodes wanted for {name}"
+        bind:value={() => newOnly(show.tmdb_id), (v) => choices.set(show.tmdb_id, v)}
+      >
+        <option value={true}>{choice(true)}</option>
+        <option value={false}>{choice(false)}</option>
+      </select>
+    </label>
+  {:else}
+    <p>Already subscribed. It keeps its choice: {choice(kept)}.</p>
+  {/if}
+{/snippet}
+
+<!-- A folder with its checkbox; a group shows the poster once, above its folders. -->
+{#snippet selectable(row: Matched, withPoster: boolean)}
+  <label>
+    <input
+      type="checkbox"
+      bind:checked={
+        () => !cleared.has(row.folder),
+        (v) => (v ? cleared.delete(row.folder) : cleared.add(row.folder))
+      }
+    />
+    {#if withPoster}{@render poster(row.match.show)}{/if}
+    {rowName(row)}
+  </label>
+  <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}</p>
+{/snippet}
+
+{#snippet unchanged(row: Matched)}
+  {rowName(row)}
+  <p>{fileCount(row.files)}. No Episode to add.</p>
+  {@render listedDetails(row.folder, row.match.listed)}
+{/snippet}
+
 <h1>Library scan</h1>
 <a href="/">Back to home</a>
 <p>
@@ -352,7 +409,8 @@
   {:else}
     <p>These folders are not saved. The next scan lists them again.</p>
     <ul>
-      {#each review.toCheck as { folder, files, to_check }, i (i)}
+      {#each review.toCheck as row (row)}
+        {@const { folder, files, to_check } = row}
         <li>{folder}: {files === null ? '' : `${fileCount(files)}. `}{checkText(to_check)}</li>
       {/each}
     </ul>
@@ -371,31 +429,30 @@
     <fieldset disabled={busy}>
       <legend><h3>Matched</h3></legend>
       <ul>
-        {#each review.matched as row, i (i)}
+        {#each review.matched as group (group.show.tmdb_id)}
+          {@const { show, folders } = group}
           <li>
-            <label>
-              <input type="checkbox" bind:checked={row.selected} />
-              {@render poster(row.match.show)}
-              {label(row.match.show)} from {row.folder}
-            </label>
-            <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}</p>
-            {#if row.match.new_episodes_only === null}
-              <label>
-                Episodes wanted
-                <select
-                  aria-label="Episodes wanted for {label(row.match.show)}"
-                  bind:value={row.newOnly}
-                >
-                  <option value={true}>{choice(true)}</option>
-                  <option value={false}>{choice(false)}</option>
-                </select>
-              </label>
+            {#if folders.length === 1}
+              {@render selectable(folders[0], true)}
+              {@render wanted(group, rowName(folders[0]))}
+              {@render listedDetails(folders[0].folder, folders[0].match.listed)}
             {:else}
+              {@render poster(show)}
+              {label(show)}
               <p>
-                Already subscribed. It keeps its choice: {choice(row.match.new_episodes_only)}.
+                {folders.length} folders are matched to this Show. An Episode in more than one selected
+                folder is added once.
               </p>
+              {@render wanted(group, label(show))}
+              <ul>
+                {#each folders as row (row.folder)}
+                  <li>
+                    {@render selectable(row, false)}
+                    {@render listedDetails(row.folder, row.match.listed)}
+                  </li>
+                {/each}
+              </ul>
             {/if}
-            {@render listedDetails(row.folder, row.match.listed)}
           </li>
         {/each}
       </ul>
@@ -409,12 +466,20 @@
     <p>None.</p>
   {:else}
     <ul>
-      {#each review.nothingToAdd as { folder, files, match }, i (i)}
+      {#each review.nothingToAdd as { show, folders } (show.tmdb_id)}
         <li>
-          {@render poster(match.show)}
-          {label(match.show)} from {folder}
-          <p>{fileCount(files)}. No Episode to add.</p>
-          {@render listedDetails(folder, match.listed)}
+          {@render poster(show)}
+          {#if folders.length === 1}
+            {@render unchanged(folders[0])}
+          {:else}
+            {label(show)}
+            <p>{folders.length} folders are matched to this Show.</p>
+            <ul>
+              {#each folders as row (row.folder)}
+                <li>{@render unchanged(row)}</li>
+              {/each}
+            </ul>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -458,6 +523,12 @@
   }
   fieldset > ul > li {
     margin-bottom: 1em;
+  }
+  li > ul {
+    margin-top: 0.5em;
+  }
+  li li > p {
+    margin-top: 0;
   }
   select {
     max-width: 100%;
