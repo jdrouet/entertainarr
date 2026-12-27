@@ -82,6 +82,10 @@ if [ -z "$mbstub" ]; then
 fi
 hash=$(printf '%s' 'correct horse' | "$bin" hash-password)
 mkdir "$dir/library" "$dir/movies" "$dir/music"
+mkdir -p "$dir/library/by_nfo/S01" "$dir/library/unknown_2020"
+echo '<tvshow><uniqueid type="tvdb">90001</uniqueid></tvshow>' >"$dir/library/by_nfo/tvshow.nfo"
+echo video >"$dir/library/by_nfo/S01/Stub Other - S01E01-E02.mkv"
+echo video >"$dir/library/unknown_2020/Unknown - S01E01.mkv"
 cat >"$dir/config.toml" <<CONFIG
 listen = "127.0.0.1:0"
 database = "$dir/db.sqlite"
