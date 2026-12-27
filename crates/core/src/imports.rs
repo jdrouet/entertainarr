@@ -287,7 +287,7 @@ pub(crate) async fn import_download(
     copy.await.map_err(|error| error.stored())
 }
 
-const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "avi", "m4v", "mov", "ts", "wmv"];
+pub(crate) const VIDEO_EXTENSIONS: [&str; 7] = ["mkv", "mp4", "avi", "m4v", "mov", "ts", "wmv"];
 
 /// The largest non-sample video file of a download, with its whitelisted lowercase extension.
 #[must_use]
@@ -367,7 +367,7 @@ pub fn cover_art(files: &[DownloadedFile]) -> Option<(&DownloadedFile, &'static 
         .map(|(file, ext, _)| (file, ext))
 }
 
-fn known_extension(path: &Path, known: &[&'static str]) -> Option<&'static str> {
+pub(crate) fn known_extension(path: &Path, known: &[&'static str]) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
     known
         .iter()
@@ -375,7 +375,7 @@ fn known_extension(path: &Path, known: &[&'static str]) -> Option<&'static str> 
         .find(|known| known.eq_ignore_ascii_case(ext))
 }
 
-fn is_sample(path: &Path) -> bool {
+pub(crate) fn is_sample(path: &Path) -> bool {
     let in_sample_dir = path.parent().is_some_and(|dir| {
         dir.components().any(|part| {
             part.as_os_str().to_str().is_some_and(|name| {
