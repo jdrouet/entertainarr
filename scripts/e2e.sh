@@ -1156,6 +1156,61 @@ grep -qaF -e "$sonarr_key" -e "$wrong_key" "$dir"/log.* "$dir"/sonarr.sqlite* ||
 [ "$status" = 1 ] || fail "an app log or the database holds a sonarr key (grep exit $status)"
 config=
 
+# The Library scan runs on its own database and TV Library folder, and writes nothing.
+mkdir -p "$dir/scan-tv/stub_show_2020/S01" "$dir/scan-tv/by_nfo/S01" "$dir/scan-tv/unknown_2020"
+for f in "S01E01 - Pilot.mkv" "S01E01 - Pilot.mp4" "S01E09.mkv"; do echo video >"$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - $f"; done
+echo video >"$dir/scan-tv/stub_show_2020/S01/trailer.mkv"
+echo '<tvshow><uniqueid type="tvdb">90001</uniqueid></tvshow>' >"$dir/scan-tv/by_nfo/tvshow.nfo"
+echo video >"$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"
+echo video >"$dir/scan-tv/unknown_2020/Unknown - S01E01.mkv"
+sed -e "s|^database = .*|database = \"$dir/scan.sqlite\"|" \
+  -e "s|^library = .*|library = { tv = \"$dir/scan-tv\", movies = \"$dir/movies\", music = \"$dir/music\" }|" \
+  "$dir/config.toml" >"$dir/scan.toml"
+config="$dir/scan.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "scan sign-in request"
+expect_status 204 "$s" "scan sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the scan run"
+s=$(req POST /api/users -H "cookie: $cookie" -H "$json" -d '{"username":"dave","password":"dave pw"}') || fail "scan: create dave request"
+expect_status 201 "$s" "scan: create dave"
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"dave","password":"dave pw"}') || fail "scan: dave sign-in request"
+expect_status 204 "$s" "scan: dave sign-in"
+dave_cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$dave_cookie" ] || fail "scan: no session cookie for dave"
+# The database, the tree, the torrent adds and the indexer searches. The schedules record their first
+# start in the background, so their rows are left out.
+scan_state() {
+  python3 -I -c 'import sqlite3,sys; print("\n".join(l for l in sqlite3.connect(sys.argv[1]).iterdump() if not l.startswith("INSERT INTO \"schedule\"")))' "$dir/scan.sqlite" &&
+    (cd "$dir/scan-tv" && find . -printf '%P %y %s %T@\n' | sort && find . -type f -exec sha256sum {} + | sort) &&
+    curl -sf --max-time 5 "http://$dstub/stub/adds" &&
+    prowlarr_queries
+}
+before=$(scan_state) || fail "scan: state before"
+s=$(req POST /api/library-scan -H "cookie: $dave_cookie" -H "$json") || fail "dave scan request"
+expect_status 403 "$s" "dave scan"
+[ "$(cat "$dir/b")" = '{"error":"only the Admin may do this"}' ] || fail "dave scan: unexpected body: $(cat "$dir/b")"
+other='{"tmdb_id":8,"title":"Stub Other","first_air_year":2019,"poster_url":null}'
+listed='{"path":"S01/Stub Show 2020 - S01E01 - Pilot.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0},{"path":"S01/Stub Show 2020 - S01E09.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":9}],"more":0},{"path":"S01/trailer.mkv","reason":"no_number","episodes":[],"more":0}'
+scanned="{\"folders\":[{\"folder\":\"by_nfo\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":null,\"episodes_to_add\":2,\"listed\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$listed]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\",\"show\":null}}]}"
+s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan request"
+expect_status 200 "$s" "scan"
+[ "$(cat "$dir/b")" = "$scanned" ] || fail "scan: unexpected body: $(cat "$dir/b")"
+mv "$dir/scan-tv" "$dir/scan-tv.moved"
+s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "missing library scan request"
+expect_status 409 "$s" "missing library scan"
+[ "$(cat "$dir/b")" = '{"error":"the TV Library folder is missing","reason":"missing"}' ] || fail "missing library scan: unexpected body: $(cat "$dir/b")"
+mkdir "$dir/scan-tv"
+s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "empty library scan request"
+expect_status 409 "$s" "empty library scan"
+[ "$(cat "$dir/b")" = '{"error":"the TV Library folder has no Show folder","reason":"empty"}' ] || fail "empty library scan: unexpected body: $(cat "$dir/b")"
+rmdir "$dir/scan-tv"
+mv "$dir/scan-tv.moved" "$dir/scan-tv"
+after=$(scan_state) || fail "scan: state after"
+[ "$after" = "$before" ] || fail "the scan changed something: $(diff <(echo "$before") <(echo "$after") || true)"
+stop
+config=
+
 # The radarr Migration runs on its own database. The stub serves fixtures only for the key in the X-Api-Key
 # header; each response, and at the end every file under the e2e directory, is checked for both keys.
 radarr_key=e2e-radarr-key
