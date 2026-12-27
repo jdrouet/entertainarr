@@ -209,9 +209,11 @@ impl ShowStore for FakeStore {
         at: i64,
     ) -> Result<bool, Error> {
         self.log.lock().expect("lock").push("claim");
+        let imported = self.in_library(id, season, number);
         let mut searches = self.searches.lock().expect("lock");
         let slot = searches.entry((id.get(), season, number));
         if self.lose_claims
+            || imported
             || matches!(&slot, Entry::Occupied(e) if matches!(e.get().outcome, SearchOutcome::Sent(_)))
         {
             return Ok(false);
@@ -395,8 +397,9 @@ impl AlbumStore for FakeAlbumStore {
             return Err(Error::Store);
         }
         let known = self.knows(id);
+        let in_library = self.library.lock().expect("lock").contains(id);
         let mut searches = self.searches.lock().expect("lock");
-        if !known || is_sent(&searches, id) {
+        if !known || in_library || is_sent(&searches, id) {
             return Ok(false);
         }
         let claim = LastSearch {

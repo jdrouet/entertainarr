@@ -357,8 +357,8 @@ pub trait ShowStore: Send + Sync + 'static {
         search: &LastSearch,
     ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Atomically claims the Episode under `hash`; `true` only for the one caller that finds it
-    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Episode.
-    /// A won claim starts without an import error.
+    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Episode or
+    /// one in the Library. A won claim starts without an import error.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
