@@ -8,7 +8,7 @@ When a User watches a Show at their own pace, they want to mark the Episodes the
 
 ## Rules
 
-- **Markable Episode:** an Episode whose `status` is `library` or `wanted`, which is the same as "not `not_aired`". This is the `EpisodeStatus::of` rule (air date on or before today; no air date means not aired), plus one case: an Episode already in the Library is markable even if TMDB has no air date for it, because the User can have seen the file. The server applies the same rule and refuses to mark any other Episode.
+- **Markable Episode:** an Episode whose `status` is `library`, `wanted` or `left_out`, which is the same as "not `not_aired`". This is the `EpisodeStatus::of` rule (air date on or before today; no air date means not aired), plus one case: an Episode already in the Library is markable even if TMDB has no air date for it, because the User can have seen the file. The server applies the same rule and refuses to mark any other Episode.
 - **Not-aired Episodes get no control.** The row shows no checkbox. Nobody has seen an Episode that has not aired, and a control there would only create marks that are wrong.
 - **Season action:** marks every markable Episode in the season. When every markable Episode in the season is already Watched, the same button becomes `Mark Season <n> unwatched` and removes this User's marks for the season. Season 0 never reaches the page, so it never gets the button.
 - **Next to watch:** the first markable Episode, in (season, number) order with season ≥ 1, that comes after the User's furthest-watched Episode. If the User has watched nothing, it is the first markable Episode. Gaps before the furthest mark are ignored on purpose: a User who skipped an Episode does not want to be sent back to it.

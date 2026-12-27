@@ -8,7 +8,7 @@ When a Show has Wanted Episodes, a User wants to see whether each one is being f
 
 ## Data the page needs (proposal for the architect)
 
-Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `download` object. It is null unless `status` is `wanted`:
+Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `download` object. It is null unless `status` is `wanted`, or `left_out` with a sent download:
 
 | `download.state` | Other fields | Meaning |
 |---|---|---|
@@ -16,7 +16,7 @@ Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `downloa
 | `downloading` | `progress` (integer 0–100, or null) | A Release was sent to the torrent client. A null `progress` shows `Downloading`. |
 | `not_found` | `searched_at` (Unix seconds, integer) | The last search found no Release that matches the rules. |
 | `failed` | `searched_at` | Prowlarr or the torrent client did not respond. |
-| `import_failed` | `error` (string) | The download finished but copying it into the Library failed. The Episode stays Wanted; the next import pass retries it. |
+| `import_failed` | `error` (string) | The download finished but copying it into the Library failed. The Episode stays Wanted or Left out; the next import pass retries it. |
 
 `download: null` on a Wanted Episode means it was never searched. "Search now" is `POST /api/subscriptions/<id>/search`. The response is `202` once the searches are queued, and the server marks every Wanted Episode without an active download as `searching` before it responds. The architect can rename the fields. The states and copy below must stay.
 
@@ -39,14 +39,14 @@ ol
   li  7. Office Olympics · 2005-05-03 · Wanted · Import failed: could not copy into the Library: Input/output error (os error 5)
 ```
 
-- The download state is plain text after `Wanted`, on the same line. It is never conveyed by colour or an icon alone.
+- The download state is plain text after `Wanted` or `Left out`, on the same line. It is never conveyed by colour or an icon alone.
 - The time uses `<time datetime={new Date(searched_at * 1000).toISOString()}>` with `new Date(searched_at * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })`.
 - Progress is text only (`Downloading 42%`). The text is the accessible value, so the page has no `<progress>` element. Skipped: a visual bar, add one if users ask for it.
 - The control is per Show, not per Episode. Each search covers every Wanted Episode, and a second download for the same Episode is already prevented on the server. A per-Episode button would add one button per row without enabling anything new.
 
 ## Refresh
 
-- **When:** while any Episode is `searching` or `downloading`, re-fetch the Episode list 5 s after the previous response arrives (a chained `setTimeout`, not `setInterval`, so requests never overlap). Polling stops when no Episode is in either state, and the `$effect` cleanup clears the timer when the page unmounts. A successful "Search now" re-fetches the list at once.
+- **When:** while any `wanted` or `left_out` Episode is `searching` or `downloading`, re-fetch the Episode list 5 s after the previous response arrives (a chained `setTimeout`, not `setInterval`, so requests never overlap). Polling stops when no Episode is in either state, and the `$effect` cleanup clears the timer when the page unmounts. A successful "Search now" re-fetches the list at once.
 - **Stale responses:** every load takes `++loads` (the `Users.svelte` pattern). A response whose number is not the latest is dropped, errors included. A refresh that the button triggers therefore cannot be overwritten by an earlier poll.
 - **Search now:** on 202, every Wanted Episode without a `downloading` state is marked `searching` at once, and the status counts them. Completion is the first latest list with no `searching` row while the page awaits a result, whether or not `searching` was ever seen. The counts cover only the marked Episodes. A failed POST reverts the marks with a load. An `import_failed` Episode does not poll, and Search now does not mark it, because the server skips every Episode with a sent download.
 - **Failed refresh** (network or non-2xx after the first load): keep the last list on screen, show the alert `Could not refresh the Episodes. Retrying.`, and keep polling at 5 s. The next successful load clears the alert. A failure of the first load is unchanged from the existing spec.
@@ -68,6 +68,9 @@ ol
 | Episode | `not_found` | `Wanted · No release found · last search <time>` |
 | Episode | `failed` | `Wanted · Search failed · last search <time>` |
 | Episode | `import_failed` | `Wanted · Import failed: <error>` |
+| Left out Episode | `download` null | `Left out` |
+| Left out Episode | `downloading` | `Left out · Downloading <p>%` |
+| Left out Episode | `import_failed` | `Left out · Import failed: <error>` |
 
 ## Accessibility
 
@@ -83,12 +86,12 @@ ol
 
 ## UI acceptance criteria
 
-1. Each Wanted Episode shows one of: nothing extra, `Searching…`, `Downloading <p>%`, `No release found · last search <time>`, `Search failed · last search <time>`, `Import failed: <error>`. Non-Wanted Episodes are unchanged.
+1. Each Wanted Episode shows one of: nothing extra, `Searching…`, `Downloading <p>%`, `No release found · last search <time>`, `Search failed · last search <time>`, `Import failed: <error>`. A Left out Episode shows `Left out`, plus `Downloading <p>%` or `Import failed: <error>` for a download already sent. Other Episodes are unchanged.
 2. Search now → the button is `aria-disabled` and keeps focus. Status `Searching for <n> Wanted Episodes…`. Rows change to `Searching…` and then to a result without a page reload. The status then shows `Search finished: …`.
 3. While no Episode is searching or downloading, the page sends no further Episode requests (check in the Network panel or with a request counter).
 4. A failed refresh keeps the rows visible and shows `Could not refresh the Episodes. Retrying.`. The alert goes away after the next successful load.
 5. A delayed earlier response never replaces a newer one. To test this, stub a slow poll and a fast re-fetch, and the rows must show the re-fetch data.
-6. A Show with no Wanted Episode has no Search now button.
+6. A Show with no Wanted Episode, for example with only Left out ones, has no Search now button.
 
 ## Affected surfaces (hints)
 

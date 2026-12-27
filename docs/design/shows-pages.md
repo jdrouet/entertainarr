@@ -80,7 +80,7 @@ ol
 | Episodes | 200, empty | `No Episodes yet.` |
 | Episodes | failed | Alert: `Something went wrong. Try again.` |
 | Episode | `air_date` null | `Air date unknown` in place of the date. |
-| Episode | status | `library` → `In Library`, `wanted` → `Wanted`, `not_aired` → `Not aired yet`. |
+| Episode | status | `library` → `In Library`, `wanted` → `Wanted`, `not_aired` → `Not aired yet`, `left_out` → `Left out`. |
 
 ## Overlapping requests
 
@@ -109,7 +109,7 @@ ol
 1. A User (not only the Admin) sees the Shows link on home and can use every control on `/shows` and `/shows/<id>`.
 2. Searching the stub's show name lists each result with its title and `(year)`. A result with a null year shows the title only. No broken-image icon appears when posters fail to load.
 3. Subscribe → status `Subscribed to <label>.` and the Show appears under Subscriptions. Subscribe again → `<label> is already in the Subscriptions.` and still one row.
-4. The Subscription link opens an Episodes page with an h2 per season, with no "Season 0". Each Episode shows its number, its title, its date or `Air date unknown`, and one of `In Library`, `Wanted`, `Not aired yet`.
+4. The Subscription link opens an Episodes page with an h2 per season, with no "Season 0". Each Episode shows its number, its title, its date or `Air date unknown`, and one of `In Library`, `Wanted`, `Not aired yet`, `Left out`.
 5. Unsubscribe → the row is gone, status `Unsubscribed from <label>.`, and focus is on the "Subscriptions" h2.
 6. `/shows/999999` shows `This Show is not in the Subscriptions.`
 7. At 390px the pages have no horizontal scroll and are fully keyboard-operable.

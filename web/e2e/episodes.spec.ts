@@ -422,3 +422,35 @@ test('no poll starts a second request while the Search now re-fetch is in flight
   await releaseAndSettle(page, episodesPath(139), get.release)
   await expect(status(page)).toHaveText('Search finished: 1 downloading, 0 with no release found.')
 })
+
+test('a Left out row shows its sent download', async ({ page }) => {
+  await open(page, 144, [
+    [
+      episode(1, 'Old', 'left_out'),
+      episode(2, 'Moving', 'left_out', { state: 'downloading', progress: 42 }),
+      episode(3, 'Stuck', 'left_out', importFailed),
+    ],
+  ])
+  await expect(rows(page)).toHaveText([
+    '1. Old · 2005-03-24 · Left out',
+    '2. Moving · 2005-03-24 · Left out · Downloading 42%',
+    `3. Stuck · 2005-03-24 · Left out · Import failed: ${importError}`,
+  ])
+})
+
+test('a Left out download is polled until it is in the Library', async ({ page }) => {
+  const fake = await open(page, 145, [
+    [episode(1, 'Pilot', 'left_out', { state: 'downloading', progress: 42 })],
+    [episode(1, 'Pilot', 'library')],
+  ])
+  await expect(rows(page)).toHaveText('1. Pilot · 2005-03-24 · Left out · Downloading 42%')
+  await page.clock.runFor(5000)
+  await expect(rows(page)).toHaveText('1. Pilot · 2005-03-24 · In Library')
+  expect(fake.requests()).toBe(2)
+})
+
+test('a Show with only Left out Episodes has no Search now button', async ({ page }) => {
+  await open(page, 146, [[episode(1, 'Pilot', 'left_out'), episode(2, 'Next', 'left_out')]])
+  await expect(rows(page)).toHaveCount(2)
+  await expect(searchNow(page)).toHaveCount(0)
+})
