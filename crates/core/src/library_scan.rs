@@ -1,12 +1,14 @@
-//! Reading a Show and its Episodes from the names of a TV Library folder and its files.
+//! The Library scan: matching TV Library folders to Shows, and reading Episodes from file names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::imports::{VIDEO_EXTENSIONS, is_sample, known_extension};
+use crate::shows::show_by_tvdb;
 use crate::{
-    EpisodeNumber, Error, SeasonNumber, Show, TmdbId, TvdbId, WantedEpisodes, library_file,
+    EpisodeNumber, Error, Metadata, Principal, SeasonNumber, Show, ShowSummary, ShowsByYear,
+    TmdbId, TvdbId, TvdbLookup, WantedEpisodes, library_file,
 };
 
 /// The longest range written without an `E`, where the number may be a resolution instead.
@@ -17,7 +19,7 @@ const MISSING_LISTED_MAX: usize = 20;
 
 /// The title and year of a folder named like `The Wire (2002)`.
 #[must_use]
-pub fn folder_title(name: &str) -> Option<(String, u16)> {
+fn folder_title(name: &str) -> Option<(String, u16)> {
     let name = name.trim_end_matches(|c: char| !c.is_alphanumeric());
     let (at, _) = name.char_indices().rev().nth(3)?;
     let (rest, year) = name.split_at(at);
@@ -36,7 +38,7 @@ pub fn folder_title(name: &str) -> Option<(String, u16)> {
 
 /// Whether two titles differ only in case, punctuation and spacing.
 #[must_use]
-pub fn same_title(a: &str, b: &str) -> bool {
+fn same_title(a: &str, b: &str) -> bool {
     let key = |title: &str| -> String {
         title
             .chars()
@@ -344,6 +346,10 @@ pub fn choose_files(
     chosen
 }
 
+fn is_video(file: &Path) -> bool {
+    known_extension(file, &VIDEO_EXTENSIONS).is_some()
+}
+
 /// What each file of one folder gives on its own, and the videos still to choose among.
 fn read_folder(
     library: &Path,
@@ -354,7 +360,7 @@ fn read_folder(
     let mut files = FolderFiles::default();
     let mut videos = Vec::new();
     for file in &folder.files {
-        if known_extension(file, &VIDEO_EXTENSIONS).is_none() {
+        if !is_video(file) {
             continue;
         }
         files.count += 1;
@@ -417,12 +423,128 @@ fn numbered(library: &Path, name: &str, file: &Path) -> Result<(String, FileEpis
     Ok((full, numbers))
 }
 
+/// Why the Admin has to look at a Show folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToCheck {
+    NoMatch,
+    Unreadable,
+    /// The folder name is not UTF-8.
+    BadName,
+}
+
+/// What a scan found for one Show folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderOutcome {
+    Matched { show: ShowSummary },
+    ToCheck(ToCheck),
+}
+
+/// One Show folder of a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedFolder {
+    pub name: String,
+    /// The number of videos, `None` if the folder cannot be read.
+    pub files: Option<usize>,
+    pub outcome: FolderOutcome,
+}
+
+/// The Admin's scan of the TV Library folder, one Show per folder.
+#[derive(Debug)]
+pub struct LibraryScan<M, F> {
+    metadata: M,
+    folders: F,
+}
+
+impl<M, F> LibraryScan<M, F>
+where
+    M: Metadata + TvdbLookup + ShowsByYear,
+    F: ShowFolders,
+{
+    #[must_use]
+    pub fn new(metadata: M, folders: F) -> Self {
+        Self { metadata, folders }
+    }
+
+    /// The Show each folder matches, sorted by folder name. Writes nothing.
+    ///
+    /// # Errors
+    /// `Forbidden` for a User, before anything is read. [`Error::ScanRefused`] if the TV Library
+    /// folder is missing, empty or unreadable. A metadata error stops the scan.
+    pub async fn scan(&self, by: &Principal) -> Result<Vec<ScannedFolder>, Error> {
+        by.authorize_admin()?;
+        let mut names = self.folders.names().await?;
+        if names.is_empty() {
+            return Err(Error::ScanRefused(ScanRefusal::LibraryEmpty));
+        }
+        names.sort();
+        let mut scanned = Vec::with_capacity(names.len());
+        for name in names {
+            scanned.push(self.scan_folder(&name).await?);
+        }
+        Ok(scanned)
+    }
+
+    async fn scan_folder(&self, name: &OsStr) -> Result<ScannedFolder, Error> {
+        let mut scanned = ScannedFolder {
+            name: name.to_string_lossy().into_owned(),
+            files: None,
+            outcome: FolderOutcome::ToCheck(ToCheck::Unreadable),
+        };
+        let folder = match self.folders.read(name).await {
+            Ok(folder) => folder,
+            Err(Error::ScanRefused(ScanRefusal::FolderMissing | ScanRefusal::FolderUnreadable)) => {
+                return Ok(scanned);
+            }
+            Err(error) => return Err(error),
+        };
+        scanned.files = Some(folder.files.iter().filter(|file| is_video(file)).count());
+        scanned.outcome = match name.to_str() {
+            None => FolderOutcome::ToCheck(ToCheck::BadName),
+            Some(name) => match self.match_folder(name, folder.tvdb_id).await? {
+                None => FolderOutcome::ToCheck(ToCheck::NoMatch),
+                Some(show) => FolderOutcome::Matched { show: show.summary },
+            },
+        };
+        Ok(scanned)
+    }
+
+    /// The folder's Show: by the nfo id, else by the name's title and year.
+    async fn match_folder(
+        &self,
+        name: &str,
+        tvdb_id: Option<TvdbId>,
+    ) -> Result<Option<Show>, Error> {
+        let mut found = match tvdb_id {
+            Some(id) => show_by_tvdb(&self.metadata, id).await?,
+            None => None,
+        };
+        if found.is_none()
+            && let Some((title, year)) = folder_title(name)
+        {
+            let results = self.metadata.shows_by_year(&title, year).await?;
+            let mut ids: BTreeSet<_> = results
+                .into_iter()
+                .filter(|show| same_title(&show.title, &title))
+                .filter(|show| show.first_air_date.is_some_and(|date| date.year() == year))
+                .map(|show| show.id)
+                .collect();
+            if let (Some(id), None) = (ids.pop_first(), ids.pop_first()) {
+                found = self.metadata.show(id).await?;
+            }
+        }
+        Ok(found)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::ffi::OsStringExt;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::{Episode, ShowSummary, TmdbId};
+    use crate::fakes::{FakeFolders, FakeMetadata, admin, alice};
+    use crate::{AirDate, Episode, block_on};
 
     #[test]
     fn a_folder_name_gives_its_title_and_year() {
@@ -531,6 +653,16 @@ mod tests {
             });
             let expected = expected.map(|(season, spans)| (season, spans.to_vec()));
             assert_eq!(found, expected, "{stem}");
+        }
+    }
+
+    fn summary(id: u32, title: &str, aired: &str) -> ShowSummary {
+        ShowSummary {
+            id: TmdbId::new(id).expect("id"),
+            title: title.to_owned(),
+            first_air_date: AirDate::parse(aired),
+            poster_url: None,
+            origin_country: None,
         }
     }
 
@@ -745,5 +877,227 @@ mod tests {
         );
         assert_eq!(added(&got[0]), [(1, 1, "Show/Season 1/S01E01.MKV")]);
         assert_eq!(got[0].count, 6);
+    }
+
+    /// Show 7 is The Wire and Show 8 Fallout; TVDB id 80 finds Show 8, and 81 finds no Show.
+    fn metadata() -> FakeMetadata {
+        let shows = [
+            summary(7, "The Wire", "2002-06-02"),
+            summary(8, "Fallout", "2024-04-10"),
+        ];
+        let results = shows.to_vec();
+        let shows = shows.map(|summary| Show {
+            summary,
+            episodes: Vec::new(),
+        });
+        FakeMetadata {
+            results,
+            shows: Arc::new(Mutex::new(shows.into())),
+            tvdb: BTreeMap::from([(80, 8), (81, 999)]),
+            ..FakeMetadata::default()
+        }
+    }
+
+    type Answer = Result<ShowFolder, ScanRefusal>;
+
+    #[expect(clippy::unnecessary_wraps, reason = "a row is a folder or a refusal")]
+    fn holding(tvdb_id: u32, files: &[&str]) -> Answer {
+        Ok(ShowFolder {
+            files: files.iter().map(PathBuf::from).collect(),
+            tvdb_id: TvdbId::new(tvdb_id),
+        })
+    }
+
+    fn folders<const N: usize>(rows: [(&str, Answer); N]) -> FakeFolders {
+        FakeFolders {
+            rows: rows.map(|(name, answer)| (name.into(), answer)).into(),
+            ..FakeFolders::default()
+        }
+    }
+
+    fn scan(
+        metadata: &FakeMetadata,
+        folders: &FakeFolders,
+        by: &Principal,
+    ) -> Result<Vec<ScannedFolder>, String> {
+        let scan = LibraryScan::new(metadata.clone(), folders.clone());
+        block_on(scan.scan(by)).map_err(|error| error.to_string())
+    }
+
+    /// Each folder's name, file count, and Show id or reason to check it.
+    type Seen = Vec<(String, Option<usize>, Result<u32, ToCheck>)>;
+
+    fn seen(metadata: &FakeMetadata, folders: &FakeFolders) -> Seen {
+        let scanned = scan(metadata, folders, &admin()).expect("scan");
+        let outcome = |outcome| match outcome {
+            FolderOutcome::Matched { show } => Ok(show.id.get()),
+            FolderOutcome::ToCheck(reason) => Err(reason),
+        };
+        let row = |f: ScannedFolder| (f.name, f.files, outcome(f.outcome));
+        scanned.into_iter().map(row).collect()
+    }
+
+    fn row(name: &str, files: usize, outcome: Result<u32, ToCheck>) -> Seen {
+        vec![(name.to_owned(), Some(files), outcome)]
+    }
+
+    fn asked(metadata: &FakeMetadata) -> Vec<(String, u16)> {
+        metadata.by_year.lock().expect("lock").clone()
+    }
+
+    #[test]
+    fn scan_lists_each_folder_with_its_file_count() {
+        let videos = ["S01E01.mkv", "show.nfo", "poster.jpg", "trailer.mp4"];
+        let mut folders = folders([
+            ("the_wire_2002", holding(0, &videos)),
+            ("empty", holding(0, &[])),
+            ("Unknown_2001", holding(0, &videos)),
+        ]);
+        let bad = OsString::from_vec(b"x\xff_2002".to_vec());
+        folders.rows.insert(0, (bad, holding(80, &videos)));
+        let metadata = metadata();
+        let expected = [
+            row("Unknown_2001", 2, Err(ToCheck::NoMatch)),
+            row("empty", 0, Err(ToCheck::NoMatch)),
+            row("the_wire_2002", 2, Ok(7)),
+            row("x\u{fffd}_2002", 2, Err(ToCheck::BadName)),
+        ];
+        assert_eq!(seen(&metadata, &folders), expected.concat());
+        assert_eq!(*metadata.finds.lock().expect("lock"), []);
+        let titles = [("Unknown".to_owned(), 2001), ("the wire".to_owned(), 2002)];
+        assert_eq!(asked(&metadata), titles);
+    }
+
+    #[test]
+    fn unmatched_unreadable_and_bad_names_are_to_check() {
+        for refusal in [ScanRefusal::FolderMissing, ScanRefusal::FolderUnreadable] {
+            let folders = folders([
+                ("Fallout_2024", holding(0, &[])),
+                ("b", Err(refusal)),
+                ("the_wire_2002", holding(0, &[])),
+            ]);
+            let mut expected = row("Fallout_2024", 0, Ok(8));
+            expected.push(("b".to_owned(), None, Err(ToCheck::Unreadable)));
+            expected.extend(row("the_wire_2002", 0, Ok(7)));
+            assert_eq!(seen(&metadata(), &folders), expected, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn library_problems_refuse_the_scan() {
+        let none = FakeFolders::default();
+        let mut cases = vec![(ScanRefusal::LibraryEmpty, none.clone())];
+        for refusal in [ScanRefusal::LibraryMissing, ScanRefusal::LibraryUnreadable] {
+            let names = FakeFolders {
+                refusal: Some(refusal),
+                ..none.clone()
+            };
+            let read = folders([("a", holding(0, &[])), ("b", Err(refusal))]);
+            cases.extend([(refusal, names), (refusal, read)]);
+        }
+        for (refusal, folders) in cases {
+            let got = scan(&metadata(), &folders, &admin());
+            assert_eq!(got, Err(refusal.to_string()));
+        }
+    }
+
+    #[test]
+    fn user_cannot_scan() {
+        let folders = folders([("the_wire_2002", holding(80, &[]))]);
+        let metadata = metadata();
+        let got = scan(&metadata, &folders, &alice());
+        assert_eq!(got, Err(Error::Forbidden.to_string()));
+        assert_eq!(folders.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(asked(&metadata), []);
+        assert_eq!(*metadata.finds.lock().expect("lock"), []);
+        assert_eq!(*metadata.calls.lock().expect("lock"), []);
+    }
+
+    #[test]
+    fn nfo_id_wins_over_the_folder_name() {
+        let folders = folders([("the_wire_2002", holding(80, &[]))]);
+        let metadata = metadata();
+        assert_eq!(seen(&metadata, &folders), row("the_wire_2002", 0, Ok(8)));
+        assert_eq!(asked(&metadata), []);
+    }
+
+    #[test]
+    fn nfo_id_without_a_show_falls_back_to_the_title() {
+        for (name, tvdb_id, expected) in [
+            ("the_wire_2002", 99, Ok(7)),
+            ("the_wire_2002", 81, Ok(7)),
+            ("Nothing_1999", 99, Err(ToCheck::NoMatch)),
+        ] {
+            let folders = folders([(name, holding(tvdb_id, &[]))]);
+            let got = seen(&metadata(), &folders);
+            assert_eq!(got, row(name, 0, expected), "{name} {tvdb_id}");
+        }
+    }
+
+    #[test]
+    fn only_one_same_title_and_year_matches() {
+        let wire = |id| summary(id, "The Wire", "2002-06-02");
+        let late = |id| summary(id, "The Wire", "2003-01-01");
+        let undated = |id| summary(id, "The Wire", "");
+        let other = |id| summary(id, "The Wired", "2002-06-02");
+        let dotted = summary(7, "THE.WIRE!", "2002-06-02");
+        let mixed = vec![late(8), undated(9), other(10), wire(7)];
+        for (label, results, matched) in [
+            ("none", vec![], false),
+            ("one", vec![wire(7)], true),
+            ("two ids", vec![wire(7), wire(8)], false),
+            ("one id twice", vec![wire(7), wire(7)], true),
+            ("other year", vec![late(7)], false),
+            ("no date", vec![undated(7)], false),
+            ("other title", vec![other(7)], false),
+            ("among wrong ones", mixed, true),
+            ("case and punctuation", vec![dotted], true),
+        ] {
+            let folders = folders([("the_wire_2002", holding(0, &[]))]);
+            let metadata = FakeMetadata {
+                results,
+                ..metadata()
+            };
+            let expected = matched.then_some(7).ok_or(ToCheck::NoMatch);
+            let got = seen(&metadata, &folders);
+            assert_eq!(got, row("the_wire_2002", 0, expected), "{label}");
+        }
+    }
+
+    #[test]
+    fn folder_without_a_year_asks_tmdb_nothing() {
+        let metadata = metadata();
+        let got = seen(&metadata, &folders([("The Wire", holding(0, &[]))]));
+        assert_eq!(asked(&metadata), []);
+        assert_eq!(got, row("The Wire", 0, Err(ToCheck::NoMatch)));
+    }
+
+    #[test]
+    fn a_title_match_without_a_show_is_to_check() {
+        // TMDB finds an id it then has no Show for.
+        let metadata = FakeMetadata {
+            results: vec![summary(999, "The Wire", "2002-06-02")],
+            ..metadata()
+        };
+        let got = seen(&metadata, &folders([("the_wire_2002", holding(0, &[]))]));
+        assert_eq!(asked(&metadata), [("the wire".to_owned(), 2002)]);
+        assert_eq!(got, row("the_wire_2002", 0, Err(ToCheck::NoMatch)));
+    }
+
+    #[test]
+    fn a_metadata_error_stops_the_scan() {
+        type Setup = fn(&mut FakeMetadata);
+        let rows: [(u32, Setup); 3] = [
+            (0, |m| m.fail = true),
+            (80, |m| m.fail_finds = vec![80]),
+            (0, |m| m.fail_ids = vec![7]),
+        ];
+        for (tvdb_id, setup) in rows {
+            let mut metadata = metadata();
+            setup(&mut metadata);
+            let folders = folders([("the_wire_2002", holding(tvdb_id, &[]))]);
+            let got = scan(&metadata, &folders, &admin());
+            assert_eq!(got, Err(Error::Metadata.to_string()), "{tvdb_id}");
+        }
     }
 }

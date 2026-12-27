@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::shows::show_by_tvdb;
 use crate::{EpisodeNumber, Error, Metadata, Principal, SeasonNumber, Show, TvdbId, TvdbLookup};
 
 /// A sonarr series and the Episodes it has a file for.
@@ -155,7 +156,7 @@ impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrM
                     .push((series.title, NotMigrated::OutsideLibrary));
                 continue;
             };
-            let Some(mut show) = self.tmdb_show(tvdb_id).await? else {
+            let Some(mut show) = show_by_tvdb(&self.metadata, tvdb_id).await? else {
                 report
                     .not_migrated
                     .push((series.title, NotMigrated::NoTmdbShow));
@@ -179,13 +180,6 @@ impl<M: Metadata + TvdbLookup, S: SonarrMigrationStore, K: SonarrSource> SonarrM
         report.not_migrated.sort();
         report.unmatched.sort();
         Ok(report)
-    }
-
-    async fn tmdb_show(&self, tvdb_id: TvdbId) -> Result<Option<Show>, Error> {
-        match self.metadata.show_by_tvdb(tvdb_id).await? {
-            Some(id) => self.metadata.show(id).await,
-            None => Ok(None),
-        }
     }
 }
 

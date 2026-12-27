@@ -306,6 +306,17 @@ pub trait TvdbLookup: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<TmdbId>, Error>> + Send;
 }
 
+/// The Show the source has for a TVDB id.
+pub(crate) async fn show_by_tvdb(
+    metadata: &(impl Metadata + TvdbLookup),
+    id: TvdbId,
+) -> Result<Option<Show>, Error> {
+    match metadata.show_by_tvdb(id).await? {
+        Some(id) => metadata.show(id).await,
+        None => Ok(None),
+    }
+}
+
 /// Port that searches Shows by title and first-air year.
 pub trait ShowsByYear: Send + Sync + 'static {
     /// Every result the source has for `title` among Shows first aired in `year`.
