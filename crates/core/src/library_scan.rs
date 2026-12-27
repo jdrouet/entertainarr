@@ -52,22 +52,14 @@ fn same_title(a: &str, b: &str) -> bool {
 
 /// The Episodes a file name numbers, all of one season.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileEpisodes {
-    pub season: SeasonNumber,
+struct FileEpisodes {
+    season: SeasonNumber,
+    /// Inclusive bounds, ascending and disjoint: `S01E05-E12` is one pair, never eight numbers.
     spans: Vec<(EpisodeNumber, EpisodeNumber)>,
 }
 
-impl FileEpisodes {
-    /// Inclusive bounds, ascending and disjoint: `S01E05-E12` is one pair, never eight numbers.
-    #[must_use]
-    pub fn spans(&self) -> &[(EpisodeNumber, EpisodeNumber)] {
-        &self.spans
-    }
-}
-
 /// The first `SxxEyy` numbering in a file's stem, `None` if it has no usable one.
-#[must_use]
-pub fn file_episodes(stem: &str) -> Option<FileEpisodes> {
+fn file_episodes(stem: &str) -> Option<FileEpisodes> {
     let mut previous = None;
     for (at, c) in stem.char_indices() {
         if previous.replace(c).is_some_and(char::is_alphanumeric) {
@@ -255,6 +247,7 @@ pub struct ListedFile {
     /// Relative to the Show folder.
     pub path: String,
     pub issue: FileIssue,
+    /// Filled only for `NotOnTmdb` and `Extra`.
     pub episodes: Vec<(SeasonNumber, EpisodeNumber)>,
     /// Missing numbers beyond the first 20, for `NotOnTmdb` only.
     pub more: usize,
@@ -262,12 +255,10 @@ pub struct ListedFile {
 
 /// What the files of one Show folder give.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FolderFiles {
-    /// All the videos, listed ones included.
-    pub count: usize,
+struct FolderFiles {
     /// The Episodes to put in the Library, each with its file's full path.
-    pub add: Vec<(SeasonNumber, EpisodeNumber, String)>,
-    pub listed: Vec<ListedFile>,
+    add: Vec<(SeasonNumber, EpisodeNumber, String)>,
+    listed: Vec<ListedFile>,
 }
 
 impl ListedFile {
@@ -289,8 +280,7 @@ struct Video {
 }
 
 /// Chooses over all the folders of one Show together, giving one result per folder, in order.
-#[must_use]
-pub fn choose_files(
+fn choose_files(
     library: &Path,
     folders: &[(&str, &ShowFolder)],
     show: &Show,
@@ -363,7 +353,6 @@ fn read_folder(
         if !is_video(file) {
             continue;
         }
-        files.count += 1;
         let path = file.to_string_lossy().into_owned();
         let (full, numbers) = match numbered(library, name, file) {
             Ok(numbered) => numbered,
@@ -373,7 +362,7 @@ fn read_folder(
             }
         };
         let season = numbers.season;
-        let spans = numbers.spans();
+        let spans = &numbers.spans;
         let episodes: Vec<_> = spans
             .iter()
             .flat_map(|&(from, to)| known.range((season, from)..=(season, to)))
@@ -435,7 +424,14 @@ pub enum ToCheck {
 /// What a scan found for one Show folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderOutcome {
-    Matched { show: ShowSummary },
+    Matched {
+        show: ShowSummary,
+        /// The stored choice, `None` if the Show is not subscribed to.
+        wanted: Option<WantedEpisodes>,
+        /// The Episodes a save would put in the Library.
+        to_add: usize,
+        listed: Vec<ListedFile>,
+    },
     ToCheck(ToCheck),
 }
 
@@ -450,26 +446,35 @@ pub struct ScannedFolder {
 
 /// The Admin's scan of the TV Library folder, one Show per folder.
 #[derive(Debug)]
-pub struct LibraryScan<M, F> {
+pub struct LibraryScan<M, S, F> {
     metadata: M,
+    store: S,
     folders: F,
+    library: PathBuf,
 }
 
-impl<M, F> LibraryScan<M, F>
+impl<M, S, F> LibraryScan<M, S, F>
 where
     M: Metadata + TvdbLookup + ShowsByYear,
+    S: LibraryScanStore,
     F: ShowFolders,
 {
+    /// `library` is `library.tv`, the folder `folders` reads.
     #[must_use]
-    pub fn new(metadata: M, folders: F) -> Self {
-        Self { metadata, folders }
+    pub fn new(metadata: M, store: S, folders: F, library: PathBuf) -> Self {
+        Self {
+            metadata,
+            store,
+            folders,
+            library,
+        }
     }
 
-    /// The Show each folder matches, sorted by folder name. Writes nothing.
+    /// What saving each Show folder would add, sorted by folder name. Writes nothing.
     ///
     /// # Errors
     /// `Forbidden` for a User, before anything is read. [`Error::ScanRefused`] if the TV Library
-    /// folder is missing, empty or unreadable. A metadata error stops the scan.
+    /// folder is missing, empty or unreadable. A metadata or store error stops the scan.
     pub async fn scan(&self, by: &Principal) -> Result<Vec<ScannedFolder>, Error> {
         by.authorize_admin()?;
         let mut names = self.folders.names().await?;
@@ -502,7 +507,7 @@ where
             None => FolderOutcome::ToCheck(ToCheck::BadName),
             Some(name) => match self.match_folder(name, folder.tvdb_id).await? {
                 None => FolderOutcome::ToCheck(ToCheck::NoMatch),
-                Some(show) => FolderOutcome::Matched { show: show.summary },
+                Some(show) => self.matched(name, &folder, show).await?,
             },
         };
         Ok(scanned)
@@ -534,6 +539,25 @@ where
         }
         Ok(found)
     }
+
+    async fn matched(
+        &self,
+        name: &str,
+        folder: &ShowFolder,
+        show: Show,
+    ) -> Result<FolderOutcome, Error> {
+        let stored = self.store.stored_show(show.summary.id).await?;
+        let library = stored.as_ref().map_or(&[][..], |s| &s.library);
+        let chosen = choose_files(&self.library, &[(name, folder)], &show, library)
+            .pop()
+            .unwrap_or_default();
+        Ok(FolderOutcome::Matched {
+            wanted: stored.map(|s| s.wanted),
+            to_add: chosen.add.len(),
+            listed: chosen.listed,
+            show: show.summary,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -543,8 +567,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::fakes::{FakeFolders, FakeMetadata, admin, alice};
-    use crate::{AirDate, Episode, block_on};
+    use crate::fakes::{FakeFolders, FakeMetadata, FakeStore, admin, alice};
+    use crate::{AirDate, Episode, ShowStore, block_on};
 
     #[test]
     fn a_folder_name_gives_its_title_and_year() {
@@ -647,7 +671,7 @@ mod tests {
         ];
         for (stem, expected) in cases {
             let found = file_episodes(stem).map(|found| {
-                let spans = found.spans().iter();
+                let spans = found.spans.iter();
                 let spans: Vec<_> = spans.map(|(from, to)| (from.get(), to.get())).collect();
                 (found.season.get(), spans)
             });
@@ -666,32 +690,28 @@ mod tests {
         }
     }
 
+    fn show(summary: ShowSummary, episodes: &[(u16, u16, u16)]) -> Show {
+        let episodes = episodes.iter().flat_map(|&(season, first, last)| {
+            (first..=last).map(move |number| Episode {
+                season: SeasonNumber::new(season),
+                number: EpisodeNumber::new(number),
+                title: String::new(),
+                air_date: None,
+            })
+        });
+        Show {
+            summary,
+            episodes: episodes.collect(),
+        }
+    }
+
     /// Runs over folders of a Show that has the given `(season, first, last)` Episodes.
     fn choose<P: AsRef<Path>>(
         folders: &[(&str, &[P])],
         episodes: &[(u16, u16, u16)],
         stored: &[StoredEpisode],
     ) -> Vec<FolderFiles> {
-        let show = Show {
-            summary: ShowSummary {
-                id: TmdbId::new(1).expect("id"),
-                title: "Show".to_owned(),
-                first_air_date: None,
-                poster_url: None,
-                origin_country: None,
-            },
-            episodes: episodes
-                .iter()
-                .flat_map(|&(season, first, last)| {
-                    (first..=last).map(move |number| Episode {
-                        season: SeasonNumber::new(season),
-                        number: EpisodeNumber::new(number),
-                        title: String::new(),
-                        air_date: None,
-                    })
-                })
-                .collect(),
-        };
+        let show = show(summary(1, "Show", ""), episodes);
         let owned: Vec<_> = folders
             .iter()
             .map(|(_, files)| ShowFolder {
@@ -876,7 +896,6 @@ mod tests {
             ]
         );
         assert_eq!(added(&got[0]), [(1, 1, "Show/Season 1/S01E01.MKV")]);
-        assert_eq!(got[0].count, 6);
     }
 
     /// Show 7 is The Wire and Show 8 Fallout; TVDB id 80 finds Show 8, and 81 finds no Show.
@@ -886,10 +905,7 @@ mod tests {
             summary(8, "Fallout", "2024-04-10"),
         ];
         let results = shows.to_vec();
-        let shows = shows.map(|summary| Show {
-            summary,
-            episodes: Vec::new(),
-        });
+        let shows = shows.map(|s| show(s, &[(0, 1, 1), (1, 1, 3)]));
         FakeMetadata {
             results,
             shows: Arc::new(Mutex::new(shows.into())),
@@ -917,10 +933,12 @@ mod tests {
 
     fn scan(
         metadata: &FakeMetadata,
+        store: &FakeStore,
         folders: &FakeFolders,
         by: &Principal,
     ) -> Result<Vec<ScannedFolder>, String> {
-        let scan = LibraryScan::new(metadata.clone(), folders.clone());
+        let (metadata, store, folders) = (metadata.clone(), store.clone(), folders.clone());
+        let scan = LibraryScan::new(metadata, store, folders, PathBuf::from("/data/tv"));
         block_on(scan.scan(by)).map_err(|error| error.to_string())
     }
 
@@ -928,9 +946,9 @@ mod tests {
     type Seen = Vec<(String, Option<usize>, Result<u32, ToCheck>)>;
 
     fn seen(metadata: &FakeMetadata, folders: &FakeFolders) -> Seen {
-        let scanned = scan(metadata, folders, &admin()).expect("scan");
+        let scanned = scan(metadata, &FakeStore::default(), folders, &admin()).expect("scan");
         let outcome = |outcome| match outcome {
-            FolderOutcome::Matched { show } => Ok(show.id.get()),
+            FolderOutcome::Matched { show, .. } => Ok(show.id.get()),
             FolderOutcome::ToCheck(reason) => Err(reason),
         };
         let row = |f: ScannedFolder| (f.name, f.files, outcome(f.outcome));
@@ -943,6 +961,22 @@ mod tests {
 
     fn asked(metadata: &FakeMetadata) -> Vec<(String, u16)> {
         metadata.by_year.lock().expect("lock").clone()
+    }
+
+    /// The Wire with Episodes 1 and 2 in the Library, Episode 1 at a recorded path.
+    fn subscribed() -> FakeStore {
+        let store = FakeStore::default();
+        let wire = show(summary(7, "The Wire", "2002-06-02"), &[(1, 1, 3)]);
+        block_on(store.insert_show(&wire)).expect("insert");
+        for (_, in_library) in
+            &mut store.rows.lock().expect("lock").get_mut(&7).expect("row").1[..2]
+        {
+            *in_library = true;
+        }
+        let path = "/data/tv/the_wire_2002/b S01E01.mkv".to_owned();
+        let pilot = (7, SeasonNumber::new(1), EpisodeNumber::new(1));
+        store.paths.lock().expect("lock").insert(pilot, path);
+        store
     }
 
     #[test]
@@ -996,7 +1030,7 @@ mod tests {
             cases.extend([(refusal, names), (refusal, read)]);
         }
         for (refusal, folders) in cases {
-            let got = scan(&metadata(), &folders, &admin());
+            let got = scan(&metadata(), &FakeStore::default(), &folders, &admin());
             assert_eq!(got, Err(refusal.to_string()));
         }
     }
@@ -1005,7 +1039,7 @@ mod tests {
     fn user_cannot_scan() {
         let folders = folders([("the_wire_2002", holding(80, &[]))]);
         let metadata = metadata();
-        let got = scan(&metadata, &folders, &alice());
+        let got = scan(&metadata, &FakeStore::default(), &folders, &alice());
         assert_eq!(got, Err(Error::Forbidden.to_string()));
         assert_eq!(folders.calls.load(Ordering::SeqCst), 0);
         assert_eq!(asked(&metadata), []);
@@ -1085,19 +1119,78 @@ mod tests {
     }
 
     #[test]
-    fn a_metadata_error_stops_the_scan() {
-        type Setup = fn(&mut FakeMetadata);
-        let rows: [(u32, Setup); 3] = [
-            (0, |m| m.fail = true),
-            (80, |m| m.fail_finds = vec![80]),
-            (0, |m| m.fail_ids = vec![7]),
-        ];
-        for (tvdb_id, setup) in rows {
-            let mut metadata = metadata();
-            setup(&mut metadata);
-            let folders = folders([("the_wire_2002", holding(tvdb_id, &[]))]);
-            let got = scan(&metadata, &folders, &admin());
-            assert_eq!(got, Err(Error::Metadata.to_string()), "{tvdb_id}");
+    fn a_new_show_counts_episodes_and_lists_specials() {
+        let special = entry("S00E01.mkv", FileIssue::Special, &[]);
+        for (files, expected, listed) in [
+            (&["S01E01-E03.mkv"][..], 3, vec![]),
+            (&["S00E01.mkv", "S01E01.mkv"][..], 1, vec![special]),
+        ] {
+            let folders = folders([("the_wire_2002", holding(0, files))]);
+            let got = scan(&metadata(), &FakeStore::default(), &folders, &admin());
+            let outcome = FolderOutcome::Matched {
+                show: summary(7, "The Wire", "2002-06-02"),
+                wanted: None,
+                to_add: expected,
+                listed,
+            };
+            assert_eq!(got.expect("scan")[0].outcome, outcome, "{files:?}");
         }
+    }
+
+    #[test]
+    fn a_subscribed_show_counts_only_new_episodes() {
+        let files = ["a S01E01.mkv", "b S01E01.mkv", "S01E02.mkv", "S01E03.mkv"];
+        let date = AirDate::parse("2024-01-01").expect("date");
+        for wanted in [WantedEpisodes::Everything, WantedEpisodes::AiringFrom(date)] {
+            let store = subscribed();
+            block_on(store.set_wanted_episodes(TmdbId::new(7).expect("id"), wanted)).expect("set");
+            let folders = folders([("the_wire_2002", holding(0, &files))]);
+            let got = scan(&metadata(), &store, &folders, &admin());
+            let outcome = FolderOutcome::Matched {
+                show: summary(7, "The Wire", "2002-06-02"),
+                wanted: Some(wanted),
+                to_add: 1,
+                listed: vec![entry(files[0], FileIssue::Extra, &[(1, 1)])],
+            };
+            assert_eq!(got.expect("scan")[0].outcome, outcome);
+        }
+    }
+
+    #[test]
+    fn a_metadata_or_store_error_stops_the_scan() {
+        type Setup = fn(&mut FakeMetadata, &mut FakeStore);
+        let rows: [(u32, Error, Setup); 4] = [
+            (0, Error::Metadata, |m, _| m.fail = true),
+            (80, Error::Metadata, |m, _| m.fail_finds = vec![80]),
+            (0, Error::Metadata, |m, _| m.fail_ids = vec![7]),
+            (0, Error::Store, |_, s| s.fail = true),
+        ];
+        for (tvdb_id, error, setup) in rows {
+            let (mut metadata, mut store) = (metadata(), FakeStore::default());
+            setup(&mut metadata, &mut store);
+            let folders = folders([("the_wire_2002", holding(tvdb_id, &[]))]);
+            let got = scan(&metadata, &store, &folders, &admin());
+            assert_eq!(got, Err(error.to_string()), "{tvdb_id}");
+        }
+    }
+
+    #[test]
+    fn scan_sends_nothing_to_the_store() {
+        let store = subscribed();
+        let state = || {
+            (
+                store.rows.lock().expect("lock").clone(),
+                store.paths.lock().expect("lock").clone(),
+                store.wanted_from.lock().expect("lock").clone(),
+            )
+        };
+        let before = state();
+        let folders = folders([
+            ("the_wire_2002", holding(0, &["S01E03.mkv"])),
+            ("Fallout_2024", holding(0, &["S01E01.mkv"])),
+        ]);
+        scan(&metadata(), &store, &folders, &admin()).expect("scan");
+        assert_eq!(*store.log.lock().expect("lock"), [""; 0]);
+        assert_eq!(state(), before);
     }
 }
