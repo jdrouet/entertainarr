@@ -9,7 +9,7 @@ mod mcp;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -18,16 +18,16 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
     AccessToken, AccessTokenId, AccessTokenStore, AccessTokens, AirDate, AlbumState, ArtistStore,
-    ArtistSummary, Artists, Auth, Download, Downloads, EpisodeNumber, EpisodeStatus, EpisodeView,
-    Error, FileIssue, FolderOutcome, Indexer, LibraryScan, LibraryScanStore, LidarrMigration,
-    LidarrMigrationReport, LidarrMigrationStore, LidarrSource, ListedFile, Metadata,
-    MigrationRequest, MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching, Movies,
-    MusicBrainzId, MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary, Principal,
-    RadarrMigration, RadarrMigrationReport, RadarrMigrationStore, RadarrSource, SESSION_TTL_SECS,
-    ScanRefusal, ScannedFolder, SeasonNumber, SessionStore, ShowFolders, ShowStore, ShowSummary,
-    ShowsByYear, SonarrMigration, SonarrMigrationReport, SonarrMigrationStore, SonarrSource,
-    Subscribed, Subscriptions, TmdbId, ToCheck, TorrentClient, TvdbLookup, User, UserId, UserStore,
-    WantedEpisodes, WatchedStore, Watching,
+    ArtistSummary, Artists, Auth, ConfirmFolder, Download, Downloads, EpisodeNumber, EpisodeStatus,
+    EpisodeView, Error, FileIssue, FolderOutcome, Indexer, LibraryScan, LibraryScanStore,
+    LidarrMigration, LidarrMigrationReport, LidarrMigrationStore, LidarrSource, ListedFile,
+    Metadata, MigrationRequest, MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching,
+    Movies, MusicBrainzId, MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary,
+    Principal, RadarrMigration, RadarrMigrationReport, RadarrMigrationStore, RadarrSource,
+    SESSION_TTL_SECS, ScanRefusal, ScannedFolder, SeasonNumber, SessionStore, ShowFolders,
+    ShowStore, ShowSummary, ShowsByYear, SonarrMigration, SonarrMigrationReport,
+    SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, TmdbId, ToCheck, TorrentClient,
+    TvdbLookup, User, UserId, UserStore, WantedEpisodes, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -229,6 +229,29 @@ struct ToCheckBody {
     show: Option<ShowBody>,
 }
 
+fn is_new_episodes_only(wanted: WantedEpisodes) -> bool {
+    match wanted {
+        WantedEpisodes::Everything => false,
+        WantedEpisodes::AiringFrom(_) => true,
+    }
+}
+
+/// Names a scanned folder, never a path or an Episode, so any other field is refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmForm {
+    folder: String,
+    files: usize,
+    tmdb_id: u32,
+    new_episodes_only: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ConfirmBody {
+    episodes_added: usize,
+    new_episodes_only: bool,
+}
+
 impl From<ScannedFolder> for ScannedFolderBody {
     fn from(folder: ScannedFolder) -> Self {
         let (matched, to_check) = match folder.outcome {
@@ -240,10 +263,7 @@ impl From<ScannedFolder> for ScannedFolderBody {
             } => {
                 let matched = MatchBody {
                     show: ShowBody::from(&show),
-                    new_episodes_only: wanted.map(|wanted| match wanted {
-                        WantedEpisodes::Everything => false,
-                        WantedEpisodes::AiringFrom(_) => true,
-                    }),
+                    new_episodes_only: wanted.map(is_new_episodes_only),
                     episodes_to_add: to_add,
                     listed: listed.into_iter().map(ListedFileBody::from).collect(),
                 };
@@ -597,7 +617,8 @@ fn user_error(e: &Error) -> Response {
 /// Builds the application router; every route except the public paths needs a session.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one Arc per use case; the binary wires it once"
+    clippy::too_many_lines,
+    reason = "one Arc per use case and one entry per route; the binary wires it once"
 )]
 pub fn router<
     S: SessionStore + UserStore + AccessTokenStore,
@@ -703,6 +724,10 @@ pub fn router<
         .route("/radarr-migration", post(migrate_from_radarr::<M, V, D>))
         .route("/lidarr-migration", post(migrate_from_lidarr::<A, R, L>))
         .route("/library-scan", post(scan_library::<M, T, F>))
+        .route(
+            "/library-scan/shows",
+            post(confirm_scanned_folder::<M, T, F>).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") });
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
     Router::new()
@@ -794,7 +819,8 @@ async fn require_session<S: SessionStore + UserStore>(
         || path.starts_with("/api/users/")
         || path == "/api/radarr-migration"
         || path == "/api/lidarr-migration"
-        || path == "/api/library-scan";
+        || path == "/api/library-scan"
+        || path.starts_with("/api/library-scan/");
     let users_page = path == "/users";
     let token = session_token(req.headers()).map(str::to_owned);
     let principal = match token {
@@ -1105,6 +1131,37 @@ where
             let folders = folders.into_iter().map(ScannedFolderBody::from).collect();
             Json(ScanBody { folders }).into_response()
         }
+        Err(e) => user_error(&e),
+    }
+}
+
+/// Saves the Show of one scanned folder.
+async fn confirm_scanned_folder<M, T, F>(
+    Extension(library_scan): Extension<Arc<LibraryScan<M, T, F>>>,
+    Extension(principal): Extension<Principal>,
+    Json(form): Json<ConfirmForm>,
+) -> Response
+where
+    M: Metadata + TvdbLookup + ShowsByYear,
+    T: LibraryScanStore,
+    F: ShowFolders,
+{
+    let show = match show_id(form.tmdb_id) {
+        Ok(show) => show,
+        Err(res) => return res,
+    };
+    let request = ConfirmFolder {
+        folder: &form.folder,
+        files_seen: form.files,
+        show,
+        new_episodes_only: form.new_episodes_only,
+    };
+    match library_scan.confirm(&principal, &request).await {
+        Ok(saved) => Json(ConfirmBody {
+            episodes_added: saved.added,
+            new_episodes_only: is_new_episodes_only(saved.wanted),
+        })
+        .into_response(),
         Err(e) => user_error(&e),
     }
 }
@@ -1676,6 +1733,7 @@ mod tests {
         searches: Arc<Mutex<StoredSearches>>,
         wanted_from: Arc<Mutex<BTreeMap<u32, AirDate>>>,
         down: Arc<AtomicBool>,
+        saves: Arc<AtomicUsize>,
     }
 
     impl FakeShows {
@@ -2137,18 +2195,33 @@ mod tests {
                 .collect();
             Ok(Some(StoredShow { wanted, library }))
         }
-        // A scan must never save.
-        #[expect(
-            clippy::unused_async_trait_impl,
-            reason = "fakes keep the async signature of the port"
-        )]
         async fn save_scanned_show(
             &self,
-            _: &Show,
-            _: &[(SeasonNumber, EpisodeNumber, String)],
-            _: Option<WantedEpisodes>,
+            show: &Show,
+            files: &[(SeasonNumber, EpisodeNumber, String)],
+            wanted: Option<WantedEpisodes>,
         ) -> Result<Option<SavedShow>, Error> {
-            Err(Error::Store)
+            let id = show.summary.id;
+            if let Some(wanted) = wanted
+                && self.insert_show(show).await?
+            {
+                self.set_wanted_episodes(id, wanted).await?;
+            }
+            let Some(wanted) = self.wanted_episodes(id).await? else {
+                return Ok(None);
+            };
+            let episodes = self.show_episodes(id).await?.unwrap_or_default();
+            let mut added = 0;
+            for (season, number, _) in files {
+                if episodes.iter().any(|(e, in_library)| {
+                    (e.season, e.number) == (*season, *number) && !in_library
+                }) {
+                    self.mark_in_library(id.get(), season.get(), number.get());
+                    added += 1;
+                }
+            }
+            self.saves.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(SavedShow { added, wanted }))
         }
     }
 
@@ -2176,6 +2249,7 @@ mod tests {
             Ok(folders.iter().map(|(name, _)| name.clone()).collect())
         }
         async fn read(&self, name: &OsStr) -> Result<ShowFolder, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
             let folders = self.folders.lock().expect("lock");
             let folder = folders.iter().find(|(n, _)| n == name);
             folder
@@ -3140,6 +3214,7 @@ mod tests {
             "/api/radarr-migration",
             "/api/lidarr-migration",
             "/api/library-scan",
+            "/api/library-scan/shows",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -3570,6 +3645,25 @@ mod tests {
                 "{}",
             ),
             ("POST", "/api/library-scan", vec![], "x=1"),
+            (
+                "POST",
+                "/api/library-scan/shows",
+                vec![("content-type", JSON)],
+                CONFIRM,
+            ),
+            (
+                "POST",
+                "/api/library-scan/shows",
+                vec![("content-type", JSON)],
+                "not json",
+            ),
+            ("POST", "/api/library-scan/shows", vec![], "x=1"),
+            (
+                "POST",
+                "/api/library-scan/other",
+                vec![("content-type", JSON)],
+                "{}",
+            ),
         ];
         for (method, path, extra, body) in cases {
             let mut headers = vec![("cookie", cookie)];
@@ -4006,6 +4100,15 @@ mod tests {
         fx.shows.mark_in_library(4, 1, 3);
     }
 
+    /// The stored Shows, their choices and the number of saves.
+    fn stored(fx: &Fixture) -> (Stored, BTreeMap<u32, AirDate>, usize) {
+        (
+            fx.shows.rows.lock().expect("lock").clone(),
+            fx.shows.wanted_from.lock().expect("lock").clone(),
+            fx.shows.saves.load(Ordering::Relaxed),
+        )
+    }
+
     #[tokio::test]
     async fn a_scan_answers_each_folder_and_saves_nothing() {
         let fx = fixture().await;
@@ -4041,13 +4144,7 @@ mod tests {
             folder("alpha", Some(3), &[]),
             folder("The Office (2005)", None, &["S01E01.mkv", "S01E02.mkv"]),
         ];
-        let stored = || {
-            (
-                fx.shows.rows.lock().expect("lock").clone(),
-                fx.shows.wanted_from.lock().expect("lock").clone(),
-            )
-        };
-        let before = stored();
+        let before = stored(&fx);
 
         let r = scan(&fx).await;
 
@@ -4084,7 +4181,7 @@ mod tests {
         ]
         .join(",");
         assert_eq!(r.body, format!(r#"{{"folders":[{folders}]}}"#));
-        assert_eq!(stored(), before);
+        assert_eq!(stored(&fx), before);
     }
 
     #[tokio::test]
@@ -4133,6 +4230,169 @@ mod tests {
 
         assert_eq!(r.status, StatusCode::BAD_GATEWAY);
         assert_eq!(r.body, r#"{"error":"metadata source failed"}"#);
+    }
+
+    const CONFIRM: &str =
+        r#"{"folder":"The Office (2005)","files":2,"tmdb_id":1,"new_episodes_only":true}"#;
+
+    fn office_folder(fx: &Fixture) {
+        *fx.folders.folders.lock().expect("lock") = vec![folder(
+            "The Office (2005)",
+            None,
+            &["S01E01.mkv", "S01E02.mkv"],
+        )];
+    }
+
+    async fn confirm(fx: &Fixture, body: &str) -> Reply {
+        let cookie = sign_in(fx).await;
+        let headers = json_headers(&cookie);
+        send(&fx.app, "POST", "/api/library-scan/shows", &headers, body).await
+    }
+
+    fn in_library(fx: &Fixture, id: u32) -> Vec<(u16, u16)> {
+        let rows = fx.shows.rows.lock().expect("lock");
+        rows.iter()
+            .filter(|(show, _)| show.id.get() == id)
+            .flat_map(|(_, episodes)| episodes)
+            .filter(|(_, in_library)| *in_library)
+            .map(|(e, _)| (e.season.get(), e.number.get()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn confirm_saves_the_show_with_its_choice() {
+        for (choice, from) in [(true, Some(air("1970-01-12"))), (false, None)] {
+            let fx = fixture().await;
+            office_folder(&fx);
+            let body = CONFIRM.replace("true", &choice.to_string());
+
+            let r = confirm(&fx, &body).await;
+
+            let answer = format!(r#"{{"episodes_added":2,"new_episodes_only":{choice}}}"#);
+            assert_eq!(r.body, answer);
+            assert_eq!(r.status, StatusCode::OK);
+            assert_eq!(in_library(&fx, 1), [(1, 1), (1, 2)], "{choice}");
+            let (_, wanted_from, saves) = stored(&fx);
+            assert_eq!(wanted_from.get(&1).copied(), from, "{choice}");
+            assert_eq!(saves, 1, "{choice}");
+        }
+    }
+
+    // Beta Office is subscribed to everything and has 1x3 in the Library.
+    #[tokio::test]
+    async fn confirm_keeps_the_choice_of_a_subscribed_show() {
+        for choice in [
+            "",
+            r#","new_episodes_only":null"#,
+            r#","new_episodes_only":true"#,
+        ] {
+            let fx = fixture().await;
+            subscribe_for_scan(&fx).await;
+            *fx.folders.folders.lock().expect("lock") = vec![folder(
+                "beta",
+                Some(4),
+                &["Beta - S01E01.mkv", "Beta - S01E03.mkv"],
+            )];
+            let body = format!(r#"{{"folder":"beta","files":2,"tmdb_id":4{choice}}}"#);
+
+            let r = confirm(&fx, &body).await;
+
+            assert_eq!(
+                r.body, r#"{"episodes_added":1,"new_episodes_only":false}"#,
+                "{choice}"
+            );
+            assert_eq!(in_library(&fx, 4), [(1, 1), (1, 3)], "{choice}");
+            let (rows, wanted_from, _) = stored(&fx);
+            assert!(!wanted_from.contains_key(&4), "{choice}");
+
+            let r = confirm(&fx, &body).await;
+
+            assert_eq!(
+                r.body, r#"{"episodes_added":0,"new_episodes_only":false}"#,
+                "{choice}"
+            );
+            let (rows_again, wanted_again, _) = stored(&fx);
+            assert_eq!((rows_again, wanted_again), (rows, wanted_from), "{choice}");
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_refuses_what_the_scan_did_not_show() {
+        let fx = fixture().await;
+        office_folder(&fx);
+        for (body, reason, message) in [
+            (
+                CONFIRM.replace(r#""files":2"#, r#""files":3"#),
+                "fewer_files",
+                "the Show folder has fewer files than at the scan",
+            ),
+            (
+                CONFIRM.replace(r#""tmdb_id":1"#, r#""tmdb_id":4"#),
+                "match_changed",
+                "the Show folder now matches another Show",
+            ),
+            (
+                CONFIRM.replace(r#","new_episodes_only":true"#, ""),
+                "not_subscribed",
+                "the Show is no longer subscribed to",
+            ),
+        ] {
+            let r = confirm(&fx, &body).await;
+
+            assert_eq!(r.status, StatusCode::CONFLICT, "{reason}");
+            let answer = format!(r#"{{"error":"{message}","reason":"{reason}"}}"#);
+            assert_eq!(r.body, answer);
+        }
+        assert_eq!(stored(&fx), (Vec::new(), BTreeMap::new(), 0));
+    }
+
+    #[tokio::test]
+    async fn confirm_refuses_a_missing_folder_an_unknown_show_and_a_failing_source() {
+        let fx = fixture().await;
+        office_folder(&fx);
+
+        let r = confirm(&fx, &CONFIRM.replace("The Office (2005)", "../library")).await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(
+            r.body,
+            r#"{"error":"the Show folder is missing","reason":"folder_missing"}"#
+        );
+
+        let r = confirm(&fx, &CONFIRM.replace(r#""tmdb_id":1"#, r#""tmdb_id":0"#)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.body, r#"{"error":"unknown Show"}"#);
+
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let r = confirm(&fx, CONFIRM).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(r.body, r#"{"error":"metadata source failed"}"#);
+        assert_eq!(stored(&fx).2, 0);
+    }
+
+    #[tokio::test]
+    async fn confirm_refuses_paths_files_and_large_bodies() {
+        let fx = fixture().await;
+        office_folder(&fx);
+        let extra = |field: &str| CONFIRM.replace('}', &format!(",{field}}}"));
+        let padded = |len: usize| format!("{CONFIRM:<len$}");
+        for (body, status) in [
+            (extra(r#""path":"/tv""#), StatusCode::UNPROCESSABLE_ENTITY),
+            (extra(r#""episodes":[]"#), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                CONFIRM.replace(r#""files":2"#, r#""files":["S01E01.mkv"]"#),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            ("not json".to_owned(), StatusCode::BAD_REQUEST),
+            (padded(8 * 1024 + 1), StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let r = confirm(&fx, &body).await;
+            assert_eq!(r.status, status, "{}", body.trim_end());
+        }
+        assert_eq!(stored(&fx).2, 0);
+
+        let r = confirm(&fx, &padded(8 * 1024)).await;
+
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     }
 
     const OFFICE: &str = r#"{"tmdb_id":1,"title":"The Office","first_air_year":2005,"poster_url":"https://img/office.jpg"}"#;
