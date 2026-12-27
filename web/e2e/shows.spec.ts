@@ -303,7 +303,10 @@ test('a User subscribes to a searched Show once, sees its Episodes and unsubscri
   expect(dialogs).toEqual([])
 })
 
-test('two Users keep their own Watched marks', async ({ page, browser }, testInfo) => {
+test('two Users keep their own Watched marks and share New Episodes only', async ({
+  page,
+  browser,
+}, testInfo) => {
   test.skip(
     testInfo.project.name !== 'desktop',
     'Subscriptions are household-wide and the stub has one Show',
@@ -343,6 +346,17 @@ test('two Users keep their own Watched marks', async ({ page, browser }, testInf
     await expect(page.getByRole('checkbox', { name: 'Watched Season 1 Episode 2' })).toHaveCount(0)
     await page.getByRole('button', { name: 'Mark Season 1 unwatched' }).click()
     await expect(box(page)).not.toBeChecked()
+
+    const newOnly = (p: Page) => p.getByRole('checkbox', { name: 'New Episodes only' })
+    const pilot = (p: Page) => p.getByRole('listitem').filter({ hasText: 'Pilot' })
+    await second.reload()
+    await expect(newOnly(second)).not.toBeChecked()
+    await newOnly(second).check()
+    await expect(pilot(second)).toContainText('· Left out')
+    await page.reload()
+    await expect(newOnly(page)).toBeChecked()
+    await newOnly(page).uncheck()
+    await expect(pilot(page)).toContainText('· Wanted')
   } finally {
     await page.request.delete('/api/subscriptions/7')
     await other.close()

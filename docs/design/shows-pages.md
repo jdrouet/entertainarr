@@ -38,6 +38,7 @@ ul  (API order: title, then id)
 /shows/<id>
 h1  The Office (2005)          (title from GET /api/subscriptions; h1 "Episodes" until it loads)
 a   Back to Shows
+label [ ] New Episodes only    (story #303)
 h2  Season 1                   (one h2 per season, ascending; season 0 never comes from the API)
 ol
   li  1. Pilot · 2005-03-24 · In Library
@@ -51,7 +52,7 @@ ol
 - Poster: `<img src={poster_url} alt="" width="46" height="69" loading="lazy">` before the title. `alt=""` because the title next to it already names the Show. When `poster_url` is null, or the image fires `error` (it always does in tests, because image.tmdb.org is unreachable there), render no `<img>`. Track failed ids in a `Set` in component state. A broken-image icon must never show.
 - Search results do not mark Shows that are already subscribed. Subscribing again is safe (200), and the status says so.
 - Dates are the API's ISO `YYYY-MM-DD` string as is. Status and date are text, never color only.
-- On the Episodes page, the Episodes call and the subscriptions call start in parallel.
+- On the Episodes page, the Episodes call, the subscriptions call and the New Episodes only call start in parallel.
 
 ## States and copy
 
@@ -86,7 +87,28 @@ ol
 
 - Search: a resubmit while a search is pending. Each search takes a sequence number (`++searches`). A response whose number is not the latest is dropped, error included. This is the `loads` pattern in `Users.svelte`.
 - Subscriptions list: re-fetched after each subscribe and unsubscribe. Two quick actions overlap. Same pattern with `++loads`.
-- Episodes page: one load per page view, so no overlap.
+- Episodes page: the list is re-fetched by polls and after each action. Same pattern with `++loads`.
+
+## New Episodes only (story #303)
+
+One checkbox on `/shows/<id>`, for every User, the Admin included. Unchecked means the Show wants everything. Checked means it wants new Episodes only. It is one checkbox, like Watched, because radios would send a write on each arrow key.
+
+It reads `GET /api/subscriptions/<id>/new-episodes-only` (`{"wanted_from": "YYYY-MM-DD" | null}`) and writes with `PUT` or `DELETE` on the same path.
+
+| State | What the User sees |
+|---|---|
+| Choice loading, or GET 404 | No checkbox. |
+| GET fails otherwise, or a malformed 200 | Alert `Could not load New Episodes only. Reload the page.` |
+| Pending | New value at once, `aria-disabled="true"`, focus kept, clicks ignored. |
+| 204, on | Status `Only new Episodes are Wanted. Older ones not in the Library are Left out.`, then the list is re-fetched. |
+| 204, off | Status `Every aired Episode not in the Library is Wanted.`, then the list is re-fetched. |
+| Network or other failure | Previous value, alert `Could not change New Episodes only. Try again.`, then the choice and the list are re-fetched. |
+| 404 on a write | The missing-Show view. Polling stops. |
+| 401 | Sign-in page. |
+
+- A 204 drops a pending Search now summary, and a search clicked before it and answered after it marks no row and sets no status, so the switch's status stays.
+- After a failed write, the checkbox stays pending until the choice is re-fetched. If that fetch fails, the previous value and the one alert stay.
+- Starting a new switch clears the previous switch alert and the status.
 
 ## Unsubscribe confirmation
 
@@ -95,6 +117,7 @@ ol
 ## Accessibility
 
 - Tab order on `/shows`: Back to home, Show name, Search, each Subscribe, then each Subscription link and its Unsubscribe button.
+- Tab order on `/shows/<id>`: Back to Shows, New Episodes only, Search now (if shown), then the season buttons and Watched checkboxes (`watched.md`).
 - `<label>` wraps the input. No placeholder is used as a label. `form role="search"` gives a landmark.
 - Accessible names begin with the visible text (WCAG 2.5.3) and include the year, so two Shows with the same title stay distinct.
 - Heading levels: h1 for the page, h2 for each section or season. Episodes are in an `<ol>` because their order matters.
@@ -102,7 +125,7 @@ ol
 
 ## Playwright targets
 
-`getByRole('link', { name: 'Shows' })` · `getByRole('heading', { name: 'Shows' })` · `getByLabel('Show name')` · `getByRole('button', { name: 'Search' })` · `getByRole('button', { name: 'Subscribe to <label>' })` · `getByRole('link', { name: '<label>' })` · `getByRole('button', { name: 'Unsubscribe from <label>' })` · `getByRole('heading', { name: 'Season 1' })` · `getByRole('listitem').filter({ hasText: 'Pilot' })` · `getByRole('status')` / `getByRole('alert')`.
+`getByRole('link', { name: 'Shows' })` · `getByRole('heading', { name: 'Shows' })` · `getByLabel('Show name')` · `getByRole('button', { name: 'Search' })` · `getByRole('button', { name: 'Subscribe to <label>' })` · `getByRole('link', { name: '<label>' })` · `getByRole('button', { name: 'Unsubscribe from <label>' })` · `getByRole('heading', { name: 'Season 1' })` · `getByRole('checkbox', { name: 'New Episodes only' })` · `getByRole('listitem').filter({ hasText: 'Pilot' })` · `getByRole('status')` / `getByRole('alert')`.
 
 ## UI acceptance criteria
 
@@ -113,6 +136,8 @@ ol
 5. Unsubscribe → the row is gone, status `Unsubscribed from <label>.`, and focus is on the "Subscriptions" h2.
 6. `/shows/999999` shows `This Show is not in the Subscriptions.`
 7. At 390px the pages have no horizontal scroll and are fully keyboard-operable.
+8. Check `New Episodes only` → the status reads `Only new Episodes are Wanted. Older ones not in the Library are Left out.`, older rows not in the Library read `Left out`, and the checkbox keeps focus. Another User who opens the Show sees it checked. Uncheck it → the `Left out` rows read `Wanted`.
+9. A failed switch returns the checkbox to its previous value and shows `Could not change New Episodes only. Try again.`
 
 ## Affected surfaces (hints)
 

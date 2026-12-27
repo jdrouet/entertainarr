@@ -25,9 +25,10 @@ Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `downloa
 ```
 h1  The Office (2005)
 a   Back to Shows
+label [ ] New Episodes only
 button "Search now"           (only when at least one Episode is Wanted)
-p role=status                 (search-now result and completion summary)
-p role=alert                  (search-now or refresh error)
+p role=status                 (search-now result, completion summary and switch result)
+p role=alert                  (search-now, New Episodes only or refresh error)
 h2  Season 1
 ol
   li  1. Pilot · 2005-03-24 · In Library
@@ -46,9 +47,9 @@ ol
 
 ## Refresh
 
-- **When:** while any `wanted` or `left_out` Episode is `searching` or `downloading`, re-fetch the Episode list 5 s after the previous response arrives (a chained `setTimeout`, not `setInterval`, so requests never overlap). Polling stops when no Episode is in either state, and the `$effect` cleanup clears the timer when the page unmounts. A successful "Search now" re-fetches the list at once.
+- **When:** while any `wanted` or `left_out` Episode is `searching` or `downloading`, re-fetch the Episode list 5 s after the previous response arrives (a chained `setTimeout`, not `setInterval`, so requests never overlap). Polling stops when no Episode is in either state, and the `$effect` cleanup clears the timer when the page unmounts. A successful "Search now" or New Episodes only switch re-fetches the list at once.
 - **Stale responses:** every load takes `++loads` (the `Users.svelte` pattern). A response whose number is not the latest is dropped, errors included. A refresh that the button triggers therefore cannot be overwritten by an earlier poll.
-- **Search now:** on 202, every Wanted Episode without a `downloading` state is marked `searching` at once, and the status counts them. Completion is the first latest list with no `searching` row while the page awaits a result, whether or not `searching` was ever seen. The counts cover only the marked Episodes. A failed POST reverts the marks with a load. An `import_failed` Episode does not poll, and Search now does not mark it, because the server skips every Episode with a sent download.
+- **Search now:** on 202, every Wanted Episode without a `downloading` state is marked `searching` at once, and the status counts them. Completion is the first latest list with no `searching` row while the page awaits a result, whether or not `searching` was ever seen. A successful New Episodes only switch drops the pending result. A search clicked before such a switch succeeds and answered after it marks no row and starts no summary. The counts cover only the marked Episodes. A failed POST reverts the marks with a load. An `import_failed` Episode does not poll, and Search now does not mark it, because the server skips every Episode with a sent download.
 - **Failed refresh** (network or non-2xx after the first load): keep the last list on screen, show the alert `Could not refresh the Episodes. Retrying.`, and keep polling at 5 s. The next successful load clears the alert. A failure of the first load is unchanged from the existing spec.
 
 ## States and copy
@@ -58,7 +59,7 @@ ol
 | Search now | no Wanted Episode | No button. |
 | Search now | idle | Button `Search now`. |
 | Search now | POST pending, or any Episode `searching` | Button has `aria-disabled="true"`, keeps focus, and ignores clicks. Do not use `disabled`, because it would drop focus to `<body>` for the whole search. |
-| Search now | 202 | Status `Searching for <n> Wanted Episodes…`, then an immediate re-fetch. |
+| Search now | 202 | Status `Searching for <n> Wanted Episodes…`, then an immediate re-fetch. After a successful switch since the click, only the re-fetch. |
 | Search now | 404 | Same as the Episodes 404: `This Show is not in the Subscriptions.` |
 | Search now | other or network | Alert `Could not start the search. Try again.` The button is enabled again. |
 | Search done | last `searching` Episode leaves that state | Status `Search finished: <d> downloading, <n> with no release found.` Add `, <f> failed` when f > 0. |
@@ -74,8 +75,8 @@ ol
 
 ## Accessibility
 
-- Tab order: Back to Shows, then Search now. The list has no other controls.
-- Only the single `role="status"` is a live region (polite). The `<ol>` is not live. Per-Episode changes and progress updates are not announced, so a 5 s poll does not interrupt a screen reader user. The user hears one message when the search starts and one when it ends.
+- Tab order: Back to Shows, New Episodes only, then Search now. The controls in the list are in `watched.md`.
+- Only the single `role="status"` is a live region (polite). The `<ol>` is not live. Per-Episode changes and progress updates are not announced, so a 5 s poll does not interrupt a screen reader user. The user hears one message when the search starts and one when it ends, unless a successful New Episodes only switch happens in between.
 - Alerts use `role="alert"` (assertive) and are reserved for failures.
 - `aria-disabled` buttons keep the default focus ring and remain in the tab order.
 - At 390 px, the line with the state wraps (`overflow-wrap: anywhere` is already on `li`), and nothing scrolls horizontally.
