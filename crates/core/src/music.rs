@@ -173,8 +173,8 @@ pub trait AlbumStore: Send + Sync + 'static {
         search: &LastSearch,
     ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Atomically claims the Album under `hash`; `true` only for the one caller that finds it
-    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Album.
-    /// A won claim records `Sent(hash)` at `at`, with no import error.
+    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Album or
+    /// one in the Library. A won claim records `Sent(hash)` at `at`, with no import error.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -1264,6 +1264,46 @@ mod tests {
         pass(&rig).expect("pass");
         assert_eq!(added(&rig), [hash(1)]);
         assert_eq!(last(&rig, 10), Some(at_now(SearchOutcome::Failed)));
+    }
+
+    /// Files an Album in the Library after each search.
+    struct FilingPause {
+        store: FakeAlbumStore,
+        id: MusicBrainzId,
+    }
+
+    impl Pause for FilingPause {
+        fn pause(&self) -> impl Future<Output = ()> + Send {
+            self.store
+                .library
+                .lock()
+                .expect("lock")
+                .push(self.id.clone());
+            std::future::ready(())
+        }
+    }
+
+    #[test]
+    fn album_filed_during_the_pass_is_not_sent() {
+        let rig = rig(vec![
+            (album(10, "OK Computer", Some(1997)), "Radiohead"),
+            (album(11, "Kid A", Some(2000)), "Radiohead"),
+        ]);
+        offers(
+            &rig,
+            vec![
+                offer("Radiohead - OK Computer FLAC", 1, 9),
+                offer("Radiohead - Kid A FLAC", 2, 9),
+            ],
+        );
+        let pause = FilingPause {
+            store: rig.store.clone(),
+            id: mbid(11),
+        };
+        block_on(rig.downloads.search_wanted(&pause)).expect("pass");
+        assert_eq!(added(&rig), [hash(1)]);
+        assert_eq!(queried(&rig), [mbid(10), mbid(11)]);
+        assert_eq!(last(&rig, 11), None);
     }
 
     #[test]

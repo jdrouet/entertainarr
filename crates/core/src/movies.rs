@@ -101,8 +101,8 @@ pub trait MovieStore: Send + Sync + 'static {
         search: &LastSearch,
     ) -> impl Future<Output = Result<(), Error>> + Send;
     /// Atomically claims the Movie under `hash`; `true` only for the one caller that finds it
-    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Movie.
-    /// A won claim starts without an import error.
+    /// unclaimed. Of concurrent claims, exactly one wins. `false` for a claimed or unknown Movie or
+    /// one in the Library. A won claim starts without an import error.
     ///
     /// # Errors
     /// Returns an error if the store cannot be written.
@@ -1113,8 +1113,9 @@ mod tests {
                 return Err(Error::Store);
             }
             let stored = self.stored(id);
+            let in_library = self.library.lock().expect("lock").contains(&id);
             let mut searches = self.searches.lock().expect("lock");
-            if !stored || sent(&searches, id).is_some() {
+            if !stored || in_library || sent(&searches, id).is_some() {
                 return Ok(false);
             }
             set(
@@ -1787,6 +1788,17 @@ mod tests {
         assert_eq!(last(&rig, 1), Some(at_june_1(SearchOutcome::Failed)));
         let again = block_on(rig.store.claim_movie_download(tmdb(1), &hash(1), JUNE_1));
         assert!(again.expect("claim"));
+    }
+
+    #[test]
+    fn movie_filed_during_its_search_is_not_sent() {
+        let rig = rig();
+        one_offer(&rig);
+        let task = search(&rig, 1).expect("search").expect("started");
+        rig.store.library.lock().expect("lock").push(tmdb(1));
+        block_on(task).expect("run");
+        assert_eq!(added(&rig), Vec::new());
+        assert_eq!(last(&rig, 1), None);
     }
 
     #[test]

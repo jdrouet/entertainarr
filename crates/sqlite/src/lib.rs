@@ -426,7 +426,8 @@ impl ShowStore for Sqlite {
         sqlx::query(
             "UPDATE episodes SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
              import_error = NULL, missing_since = NULL \
-             WHERE show_id = ?3 AND season = ?4 AND number = ?5 AND torrent_hash IS NULL",
+             WHERE show_id = ?3 AND season = ?4 AND number = ?5 AND torrent_hash IS NULL \
+             AND in_library = 0",
         )
         .bind(hash.as_str())
         .bind(at)
@@ -735,7 +736,7 @@ impl MovieStore for Sqlite {
         sqlx::query(
             "UPDATE movies SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
              import_error = NULL, missing_since = NULL \
-             WHERE tmdb_id = ?3 AND torrent_hash IS NULL",
+             WHERE tmdb_id = ?3 AND torrent_hash IS NULL AND in_library = 0",
         )
         .bind(hash.as_str())
         .bind(at)
@@ -1192,7 +1193,7 @@ impl AlbumStore for Sqlite {
         sqlx::query(
             "UPDATE albums SET torrent_hash = ?1, searched_at = ?2, search_failed = 0, \
              import_error = NULL, missing_since = NULL \
-             WHERE mbid = ?3 AND torrent_hash IS NULL",
+             WHERE mbid = ?3 AND torrent_hash IS NULL AND in_library = 0",
         )
         .bind(hash.as_str())
         .bind(at)
@@ -3018,6 +3019,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_of_an_episode_in_the_library_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        let not_found = at(10, SearchOutcome::NotFound);
+        store
+            .record_search(tmdb(1), s1(), e1(), &not_found)
+            .await
+            .expect("record");
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "UPDATE episodes SET in_library = 1",
+        )
+        .await;
+        let claimed = store
+            .claim_download(tmdb(1), s1(), e1(), &infohash('a'), 30)
+            .await
+            .expect("claim");
+        assert_eq!(
+            (claimed, searches_of(&store).await),
+            (false, vec![(s1(), e1(), not_found)])
+        );
+    }
+
+    #[tokio::test]
     async fn released_claim_is_failed_and_claimable_again() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store_with_episodes(&dir).await;
@@ -3899,6 +3924,22 @@ mod tests {
         assert_eq!(
             movie_searches_sorted(&store).await,
             [(1, at(5, SearchOutcome::Sent(infohash('a'))))]
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_of_a_movie_in_the_library_is_refused() {
+        let (_dir, path, store) = store_with_movies(&[1]).await;
+        let not_found = at(10, SearchOutcome::NotFound);
+        store
+            .record_movie_search(tmdb(1), &not_found)
+            .await
+            .expect("record");
+        raw_exec(&path, "UPDATE movies SET in_library = 1").await;
+        let claimed = claim_movie(&store, 1, 'a', 30).await;
+        assert_eq!(
+            (claimed, movie_searches_sorted(&store).await),
+            (false, vec![(1, not_found)])
         );
     }
 
@@ -5493,6 +5534,22 @@ mod tests {
 
     fn sent(n: u8, at_seconds: i64, hash: char) -> (MusicBrainzId, LastSearch) {
         (mbid(n), at(at_seconds, SearchOutcome::Sent(infohash(hash))))
+    }
+
+    #[tokio::test]
+    async fn claim_of_an_album_in_the_library_is_refused() {
+        let (_dir, path, store) = store_with_albums(&[10]).await;
+        let not_found = at(10, SearchOutcome::NotFound);
+        store
+            .record_album_search(&mbid(10), &not_found)
+            .await
+            .expect("record");
+        raw_exec(&path, "UPDATE albums SET in_library = 1").await;
+        let claimed = claim_album(&store, 10, 'a', 30).await;
+        assert_eq!(
+            (claimed, album_searches_sorted(&store).await),
+            (false, vec![(mbid(10), not_found)])
+        );
     }
 
     #[tokio::test]

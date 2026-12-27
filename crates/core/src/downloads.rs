@@ -807,6 +807,26 @@ mod tests {
     }
 
     #[test]
+    fn episode_filed_during_its_search_is_not_sent() {
+        let rig = rig();
+        offer_both(&rig);
+        let task = block_on(rig.downloads.search(show_id()))
+            .expect("search")
+            .expect("started");
+        rig.store
+            .rows
+            .lock()
+            .expect("lock")
+            .get_mut(&7)
+            .expect("show")
+            .1[0]
+            .1 = true;
+        block_on(task).expect("run");
+        assert_eq!(added(&rig), [hash(2)]);
+        assert_eq!(log(&rig), ["claim", "claim", "add"]);
+    }
+
+    #[test]
     fn two_runners_sharing_a_store_send_one_add_per_episode() {
         let a = rig();
         offer_both(&a);
