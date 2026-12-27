@@ -187,6 +187,21 @@ impl ShowStore for FakeStore {
             from.map_or(WantedEpisodes::Everything, WantedEpisodes::AiringFrom)
         }))
     }
+    async fn set_wanted_episodes(&self, id: TmdbId, wanted: WantedEpisodes) -> Result<bool, Error> {
+        if self.wanted_episodes(id).await?.is_none() {
+            return Ok(false);
+        }
+        let mut wanted_from = self.wanted_from.lock().expect("lock");
+        match wanted {
+            WantedEpisodes::Everything => {
+                wanted_from.remove(&id.get());
+            }
+            WantedEpisodes::AiringFrom(from) => {
+                wanted_from.entry(id.get()).or_insert(from);
+            }
+        }
+        Ok(true)
+    }
     async fn searches(
         &self,
         id: TmdbId,

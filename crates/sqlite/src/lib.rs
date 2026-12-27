@@ -359,6 +359,28 @@ impl ShowStore for Sqlite {
             .transpose()
     }
 
+    async fn set_wanted_episodes(
+        &self,
+        id: TmdbId,
+        wanted: WantedEpisodes,
+    ) -> Result<bool, CoreError> {
+        let from = match wanted {
+            WantedEpisodes::Everything => None,
+            WantedEpisodes::AiringFrom(from) => Some(from.to_string()),
+        };
+        sqlx::query(
+            "UPDATE shows \
+             SET wanted_from = CASE WHEN ?2 IS NULL THEN NULL ELSE COALESCE(wanted_from, ?2) END \
+             WHERE tmdb_id = ?1",
+        )
+        .bind(i64::from(id.get()))
+        .bind(from)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() > 0)
+        .map_err(store_err)
+    }
+
     async fn delete_show(&self, id: TmdbId) -> Result<bool, CoreError> {
         sqlx::query("DELETE FROM shows WHERE tmdb_id = ?1")
             .bind(i64::from(id.get()))
@@ -6653,5 +6675,92 @@ mod tests {
             wanted_of(&store, 1).await,
             Some(WantedEpisodes::AiringFrom(from))
         );
+    }
+
+    fn airing_from(day: &str) -> WantedEpisodes {
+        WantedEpisodes::AiringFrom(AirDate::parse(day).expect("date"))
+    }
+
+    async fn set_wanted(store: &Sqlite, id: u32, wanted: WantedEpisodes) -> bool {
+        store
+            .set_wanted_episodes(tmdb(id), wanted)
+            .await
+            .expect("set")
+    }
+
+    #[tokio::test]
+    async fn first_date_is_kept_until_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        let (first, second) = (airing_from("2024-06-15"), airing_from("2024-06-20"));
+
+        assert!(set_wanted(&store, 1, first).await);
+        assert!(set_wanted(&store, 1, second).await);
+        assert_eq!(wanted_of(&store, 1).await, Some(first));
+        assert!(set_wanted(&store, 1, WantedEpisodes::Everything).await);
+        assert_eq!(wanted_of(&store, 1).await, Some(WantedEpisodes::Everything));
+        assert!(set_wanted(&store, 1, second).await);
+        assert_eq!(wanted_of(&store, 1).await, Some(second));
+        assert!(!set_wanted(&store, 2, first).await);
+    }
+
+    #[tokio::test]
+    async fn choice_survives_reopening_a_refresh_and_a_migration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_with_episodes(&dir).await;
+        claim(&store, 1, 1, 1, 'a').await;
+        let from = airing_from("2024-06-15");
+        assert!(set_wanted(&store, 1, from).await);
+        drop(store);
+
+        let store = open_in(&dir).await;
+        assert_eq!(wanted_of(&store, 1).await, Some(from));
+        let episodes = vec![episode(1, 1, "a", Some("2024-06-01"))];
+        assert!(
+            store
+                .update_episodes(tmdb(1), &episodes)
+                .await
+                .expect("refresh")
+        );
+        assert_eq!(wanted_of(&store, 1).await, Some(from));
+        store
+            .migrate_show(&show(1, "Show", episodes), &[])
+            .await
+            .expect("migrate");
+        assert_eq!(wanted_of(&store, 1).await, Some(from));
+        assert_eq!(
+            searches_of(&store).await,
+            [(s1(), e1(), at(10, SearchOutcome::Sent(infohash('a'))))]
+        );
+    }
+
+    #[tokio::test]
+    async fn resubscribing_wants_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let added = show(1, "Show", vec![]);
+        assert!(store.insert_show(&added).await.expect("insert"));
+        assert!(set_wanted(&store, 1, airing_from("2024-06-15")).await);
+        store.delete_show(tmdb(1)).await.expect("delete");
+
+        let inserted = store.insert_show(&added).await.expect("insert again");
+
+        assert_eq!(wanted_of(&store, 1).await, Some(WantedEpisodes::Everything));
+        assert!(inserted);
+    }
+
+    #[tokio::test]
+    async fn subscribing_again_keeps_the_choice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let added = show(1, "Show", vec![]);
+        assert!(store.insert_show(&added).await.expect("insert"));
+        let from = airing_from("2024-06-15");
+        assert!(set_wanted(&store, 1, from).await);
+
+        let inserted = store.insert_show(&added).await.expect("insert again");
+
+        assert_eq!(wanted_of(&store, 1).await, Some(from));
+        assert!(!inserted);
     }
 }

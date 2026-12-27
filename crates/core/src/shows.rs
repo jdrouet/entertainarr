@@ -365,6 +365,16 @@ pub trait ShowStore: Send + Sync + 'static {
         &self,
         id: TmdbId,
     ) -> impl Future<Output = Result<Option<WantedEpisodes>, Error>> + Send;
+    /// Sets which Episodes the Show wants; `false` if it is not stored. `AiringFrom` keeps the date
+    /// of a Show that already has one. Atomic.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be written.
+    fn set_wanted_episodes(
+        &self,
+        id: TmdbId,
+        wanted: WantedEpisodes,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Removes the Show and its Episodes only; `false` for an unknown id.
     ///
     /// # Errors
@@ -461,15 +471,23 @@ pub struct Subscriptions<M, S, I, C> {
     metadata: M,
     store: S,
     downloads: Arc<Downloads<S, I, C>>,
+    now: fn() -> i64,
 }
 
 impl<M: Metadata, S: ShowStore, I: Indexer, C: TorrentClient> Subscriptions<M, S, I, C> {
+    /// `now` supplies the unix time in seconds.
     #[must_use]
-    pub fn new(metadata: M, store: S, downloads: Arc<Downloads<S, I, C>>) -> Self {
+    pub fn new(
+        metadata: M,
+        store: S,
+        downloads: Arc<Downloads<S, I, C>>,
+        now: fn() -> i64,
+    ) -> Self {
         Self {
             metadata,
             store,
             downloads,
+            now,
         }
     }
 
@@ -540,6 +558,42 @@ impl<M: Metadata, S: ShowStore, I: Indexer, C: TorrentClient> Subscriptions<M, S
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Which Episodes the Show's Subscription wants.
+    ///
+    /// # Errors
+    /// `UnknownShow` if not subscribed, or a store error.
+    pub async fn wanted_episodes(&self, id: TmdbId) -> Result<WantedEpisodes, Error> {
+        self.store
+            .wanted_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)
+    }
+
+    /// Leaves out Episodes that aired before today's UTC date. Already on: the date stays.
+    ///
+    /// # Errors
+    /// `UnknownShow` if not subscribed, `Clock` if the clock is out of range, or a store error.
+    pub async fn want_new_episodes(&self, id: TmdbId) -> Result<(), Error> {
+        let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
+        self.set_wanted(id, WantedEpisodes::AiringFrom(today)).await
+    }
+
+    /// Makes every aired Episode not in the Library Wanted again. Starts no search.
+    ///
+    /// # Errors
+    /// `UnknownShow` if not subscribed, or a store error.
+    pub async fn want_every_episode(&self, id: TmdbId) -> Result<(), Error> {
+        self.set_wanted(id, WantedEpisodes::Everything).await
+    }
+
+    async fn set_wanted(&self, id: TmdbId, wanted: WantedEpisodes) -> Result<(), Error> {
+        if self.store.set_wanted_episodes(id, wanted).await? {
+            Ok(())
+        } else {
+            Err(Error::UnknownShow)
+        }
     }
 
     /// Unsubscribes from a Show, deleting it and its Episodes. No file is deleted.
@@ -657,7 +711,7 @@ mod tests {
         let client = FakeClient::default();
         let downloads = downloads_over(&store, &indexer, &client);
         (
-            Subscriptions::new(metadata.clone(), store.clone(), downloads),
+            Subscriptions::new(metadata.clone(), store.clone(), downloads, now),
             metadata,
             store,
             indexer,
@@ -1162,5 +1216,86 @@ mod tests {
         block_on(subs.subscribe(id(1396))).expect("subscribe");
         subs.store.fail_updates = true;
         assert!(matches!(block_on(subs.refresh()), Err(Error::Store)));
+    }
+
+    /// Five days after `NOW`, 2024-06-20.
+    fn later() -> i64 {
+        NOW + 5 * 86_400
+    }
+
+    fn subscribed() -> Subs {
+        let (subs, _, _) = subs();
+        block_on(subs.subscribe(id(1396))).expect("subscribe");
+        subs
+    }
+
+    fn wanted(subs: &Subs) -> WantedEpisodes {
+        block_on(subs.wanted_episodes(id(1396))).expect("wanted")
+    }
+
+    fn from(day: &str) -> WantedEpisodes {
+        WantedEpisodes::AiringFrom(date(day))
+    }
+
+    #[test]
+    fn switching_to_new_episodes_only_dates_the_show_today() {
+        let subs = subscribed();
+        block_on(subs.want_new_episodes(id(1396))).expect("switch");
+        assert_eq!(wanted(&subs), from("2024-06-15"));
+    }
+
+    #[test]
+    fn switching_again_on_a_later_day_keeps_the_first_date() {
+        let mut subs = subscribed();
+        block_on(subs.want_new_episodes(id(1396))).expect("first");
+        subs.now = later;
+        block_on(subs.want_new_episodes(id(1396))).expect("again");
+        assert_eq!(wanted(&subs), from("2024-06-15"));
+    }
+
+    #[test]
+    fn switching_to_everything_and_back_uses_the_new_day() {
+        let mut subs = subscribed();
+        block_on(subs.want_new_episodes(id(1396))).expect("first");
+        block_on(subs.want_every_episode(id(1396))).expect("everything");
+        subs.now = later;
+        block_on(subs.want_new_episodes(id(1396))).expect("back");
+        assert_eq!(wanted(&subs), from("2024-06-20"));
+    }
+
+    #[test]
+    fn everything_makes_left_out_episodes_wanted() {
+        let subs = subscribed();
+        let statuses = || {
+            let rows = block_on(subs.downloads.episodes(id(1396))).expect("episodes");
+            rows.into_iter().map(|row| row.1).collect::<Vec<_>>()
+        };
+        block_on(subs.want_new_episodes(id(1396))).expect("new only");
+        let left_out = EpisodeStatus::LeftOut;
+        assert_eq!(statuses(), [left_out, left_out, EpisodeStatus::NotAired]);
+        block_on(subs.want_every_episode(id(1396))).expect("everything");
+        let wanted = EpisodeStatus::Wanted;
+        assert_eq!(statuses(), [wanted, wanted, EpisodeStatus::NotAired]);
+    }
+
+    #[test]
+    fn switching_an_unknown_show_is_an_error() {
+        let (subs, _, _) = subs();
+        for result in [
+            block_on(subs.want_new_episodes(id(1396))),
+            block_on(subs.want_every_episode(id(1396))),
+            block_on(subs.wanted_episodes(id(1396))).map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(Error::UnknownShow)), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn switching_with_a_clock_out_of_range_changes_nothing() {
+        let mut subs = subscribed();
+        subs.now = || i64::MAX;
+        let result = block_on(subs.want_new_episodes(id(1396)));
+        assert!(matches!(result, Err(Error::Clock)), "{result:?}");
+        assert_eq!(wanted(&subs), WantedEpisodes::Everything);
     }
 }
