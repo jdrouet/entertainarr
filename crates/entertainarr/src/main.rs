@@ -268,6 +268,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
         DiskLibrary::new(config.library_tv.clone()),
         config.library_tv.clone(),
+        now,
     ));
     let lost = LostDownloads::new(store.clone(), lost_client, now);
     let imports = EpisodeImports::new(

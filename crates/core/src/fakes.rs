@@ -151,12 +151,36 @@ impl LibraryScanStore for FakeStore {
     }
     async fn save_scanned_show(
         &self,
-        _show: &Show,
-        _files: &[(SeasonNumber, EpisodeNumber, String)],
-        _wanted: Option<WantedEpisodes>,
+        show: &Show,
+        files: &[(SeasonNumber, EpisodeNumber, String)],
+        wanted: Option<WantedEpisodes>,
     ) -> Result<Option<SavedShow>, Error> {
         self.log.lock().expect("lock").push("save_scanned");
-        Ok(None)
+        let id = show.summary.id;
+        if let Some(wanted) = wanted
+            && self.insert_show(show).await?
+        {
+            self.set_wanted_episodes(id, wanted).await?;
+        }
+        if !self.update_episodes(id, &show.episodes).await? {
+            return Ok(None);
+        }
+        let mut added = 0;
+        for (season, number, path) in files {
+            let mut rows = self.rows.lock().expect("lock");
+            let mut episodes = rows.get_mut(&id.get()).into_iter().flat_map(|(_, e)| e);
+            if let Some((_, in_library)) =
+                episodes.find(|(e, _)| (e.season, e.number) == (*season, *number))
+                && !*in_library
+            {
+                *in_library = true;
+                let key = (id.get(), *season, *number);
+                self.paths.lock().expect("lock").insert(key, path.clone());
+                added += 1;
+            }
+        }
+        let wanted = self.wanted_episodes(id).await?.ok_or(Error::Store)?;
+        Ok(Some(SavedShow { added, wanted }))
     }
 }
 
