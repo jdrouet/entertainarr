@@ -1,6 +1,9 @@
 //! Reading a Show and its Episodes from the names of a TV Library folder and its files.
 
-use crate::{EpisodeNumber, SeasonNumber};
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+
+use crate::{EpisodeNumber, Error, SeasonNumber};
 
 /// The longest range written without an `E`, where the number may be a resolution instead.
 const BARE_RANGE_MAX: u16 = 50;
@@ -132,6 +135,49 @@ fn digits(text: &str) -> Option<(&str, &str)> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
     (end > 0).then(|| text.split_at(end))
+}
+
+/// Why a Library scan, or the confirmation of one Show folder, was refused. No text names a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ScanRefusal {
+    #[error("the TV Library folder is missing")]
+    LibraryMissing,
+    #[error("the TV Library folder has no Show folder")]
+    LibraryEmpty,
+    #[error("the TV Library folder cannot be read")]
+    LibraryUnreadable,
+    #[error("the Show folder is missing")]
+    FolderMissing,
+    #[error("the Show folder cannot be read")]
+    FolderUnreadable,
+    #[error("the Show folder has fewer files than at the scan")]
+    FewerFiles,
+    #[error("the Show folder now matches another Show")]
+    MatchChanged,
+    #[error("the Show is no longer subscribed to")]
+    NotSubscribed,
+}
+
+/// What one Show folder holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowFolder {
+    /// Relative to the folder, in no set order.
+    pub files: Vec<PathBuf>,
+}
+
+/// Port that reads the Show folders of the TV Library folder, changing nothing.
+pub trait ShowFolders: Send + Sync + 'static {
+    /// The names of the Show folders, in no set order.
+    ///
+    /// # Errors
+    /// Returns [`Error::ScanRefused`] if the TV Library folder is missing or cannot be read.
+    fn names(&self) -> impl Future<Output = Result<Vec<OsString>, Error>> + Send;
+    /// All the files of one Show folder, never a partial list.
+    ///
+    /// # Errors
+    /// Returns [`Error::ScanRefused`] if the TV Library folder or the Show folder is missing or
+    /// cannot be read.
+    fn read(&self, name: &OsStr) -> impl Future<Output = Result<ShowFolder, Error>> + Send;
 }
 
 #[cfg(test)]
