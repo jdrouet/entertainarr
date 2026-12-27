@@ -414,6 +414,7 @@ impl From<&EpisodeView> for EpisodeBody {
                 EpisodeStatus::Library => "library",
                 EpisodeStatus::Wanted => "wanted",
                 EpisodeStatus::NotAired => "not_aired",
+                EpisodeStatus::LeftOut => "left_out",
             },
             download: download.clone().map(DownloadBody::from),
             watched: *watched,
@@ -1282,7 +1283,7 @@ async fn search_now<T: ShowStore, I: Indexer, C: TorrentClient>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::path::PathBuf;
@@ -1295,7 +1296,8 @@ mod tests {
         Episode, EpisodeQuery, InfoHash, LastSearch, LidarrAlbum, LidarrArtist, Movie,
         MovieDownloads, MovieQuery, MovieStore, MovieSummary, PasswordHash, Person, PersonSummary,
         RadarrMovie, Release, ReleaseRules, SearchOutcome, SeasonNumber, Session, Show, SonarrFile,
-        SonarrShow, TokenName, Torrent, TvdbId, User, UserId, Username, hash_password,
+        SonarrShow, TokenName, Torrent, TvdbId, User, UserId, Username, WantedEpisodes,
+        hash_password,
     };
     use tower::ServiceExt;
 
@@ -1467,6 +1469,7 @@ mod tests {
     struct FakeShows {
         rows: Arc<Mutex<Stored>>,
         searches: Arc<Mutex<StoredSearches>>,
+        wanted_from: Arc<Mutex<BTreeMap<u32, AirDate>>>,
         down: Arc<AtomicBool>,
     }
 
@@ -1532,7 +1535,16 @@ mod tests {
             let mut rows = self.rows.lock().expect("lock");
             let before = rows.len();
             rows.retain(|(s, _)| s.id != id);
+            self.wanted_from.lock().expect("lock").remove(&id.get());
             Ok(rows.len() < before)
+        }
+        async fn wanted_episodes(&self, id: TmdbId) -> Result<Option<WantedEpisodes>, Error> {
+            let rows = self.rows.lock().expect("lock");
+            let wanted_from = self.wanted_from.lock().expect("lock");
+            Ok(rows.iter().any(|(s, _)| s.id == id).then(|| {
+                let from = wanted_from.get(&id.get()).copied();
+                from.map_or(WantedEpisodes::Everything, WantedEpisodes::AiringFrom)
+            }))
         }
         async fn searches(
             &self,

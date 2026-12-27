@@ -191,8 +191,8 @@ impl<S: ShowStore, C: TorrentClient, L: Library> EpisodeImports<S, C, L> {
         }
     }
 
-    /// One pass over the Wanted Episodes with a sent download. An import that fails keeps the
-    /// Episode Wanted and claimed with its error, and the next pass tries it again.
+    /// One pass over the Episodes with a sent download, Wanted or Left out. An import that fails
+    /// keeps the Episode claimed with its error, and the next pass tries it again.
     ///
     /// # Errors
     /// Returns an error if the store or the torrent client's progress call fails.
@@ -1421,5 +1421,22 @@ mod tests {
         rig.store.fail_records = true;
         assert!(matches!(pass(&rig), Err(Error::Store)));
         assert_eq!(calls(&rig), ["progress", "files"]);
+    }
+
+    #[test]
+    fn sent_download_of_a_left_out_episode_is_imported() {
+        let rig = rig(&[(1, 1, "Pilot")]);
+        let id = TmdbId::new(7).expect("id");
+        let aired = Episode {
+            air_date: AirDate::parse("2008-01-20"),
+            ..episode(1, 1, "Pilot")
+        };
+        block_on(rig.store.update_episodes(id, &[aired])).expect("update");
+        send(&rig, 1, 1, 1);
+        let from = AirDate::parse("2024-06-15").expect("date");
+        rig.store.wanted_from.lock().expect("lock").insert(7, from);
+        listed(&rig, 1, 100, mkv(1));
+        pass(&rig).expect("pass");
+        assert_eq!(imported(&rig), [(1, 1)]);
     }
 }

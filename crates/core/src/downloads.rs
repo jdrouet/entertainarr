@@ -25,7 +25,7 @@ pub struct Downloads<S, I, C> {
     searching: Mutex<BTreeMap<TmdbId, BTreeSet<Key>>>,
 }
 
-/// Where a Wanted Episode or Movie stands in its download.
+/// Where a Wanted Episode or Movie, or a Left out Episode with a sent Release, stands in its download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Download {
     Searching,
@@ -139,12 +139,17 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             .show_episodes(id)
             .await?
             .ok_or(Error::UnknownShow)?;
+        let wanted = self
+            .store
+            .wanted_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)?;
         let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
         let searches = self.store.searches(id).await?;
         let todo: Vec<Key> = episodes
             .into_iter()
             .filter(|(e, in_library)| {
-                EpisodeStatus::of(*in_library, e.air_date, today) == EpisodeStatus::Wanted
+                EpisodeStatus::of(*in_library, e.air_date, today, wanted) == EpisodeStatus::Wanted
                     && !searches.iter().any(|(season, number, last)| {
                         (*season, *number) == (e.season, e.number)
                             && matches!(last.outcome, SearchOutcome::Sent(_))
@@ -179,8 +184,9 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         Ok(Some((running, summary, todo)))
     }
 
-    /// Each Episode with its status and, if Wanted, its download state. Progress comes live
-    /// from the torrent client, and reads `None` when the client does not answer.
+    /// Each Episode with its status and, if Wanted, or if Left out with a sent Release, its
+    /// download state. Progress comes live from the torrent client, and reads `None` when the
+    /// client does not answer.
     ///
     /// # Errors
     /// `UnknownShow` if not subscribed, `Clock` if the clock is out of range, or a store error.
@@ -195,6 +201,11 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             .await?
             .ok_or(Error::UnknownShow)?;
         let today = AirDate::from_unix_secs(now).ok_or(Error::Clock)?;
+        let wanted = self
+            .store
+            .wanted_episodes(id)
+            .await?
+            .ok_or(Error::UnknownShow)?;
         // Snapshot before reading the store: a run stores each result before unmarking it.
         let running = self
             .searching
@@ -206,7 +217,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         let searches = self.store.searches(id).await?;
         let mut rows = Vec::new();
         for (e, in_library) in episodes {
-            let status = EpisodeStatus::of(in_library, e.air_date, today);
+            let status = EpisodeStatus::of(in_library, e.air_date, today, wanted);
             let last = searches
                 .iter()
                 .find(|(season, number, _)| (*season, *number) == (e.season, e.number))
@@ -215,7 +226,13 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
                 (EpisodeStatus::Wanted, _) if running.contains(&(e.season, e.number)) => {
                     (Some(Download::Searching), None)
                 }
-                (EpisodeStatus::Wanted, Some(last)) => match &last.outcome {
+                (EpisodeStatus::LeftOut, Some(last))
+                    if !matches!(last.outcome, SearchOutcome::Sent(_)) =>
+                {
+                    (None, None)
+                }
+                (EpisodeStatus::Wanted | EpisodeStatus::LeftOut, Some(last)) => match &last.outcome
+                {
                     SearchOutcome::Sent(hash) => match &last.import_error {
                         Some(error) => (
                             Some(Download::ImportFailed {
@@ -1416,5 +1433,92 @@ mod tests {
         add_show(&rig, 8, "Dexter", vec![episode(1, Some("2024-06-01"))]);
         assert!(matches!(search_wanted(&rig), Err(Error::Store)));
         assert_eq!(queried_shows(&rig), [7]);
+    }
+
+    fn leave_out_before(rig: &Rig, date: &str) {
+        let date = AirDate::parse(date).expect("date");
+        rig.store.wanted_from.lock().expect("lock").insert(7, date);
+    }
+
+    #[test]
+    fn left_out_episodes_are_not_searched() {
+        let episodes = vec![
+            episode(1, Some("2024-06-01")),
+            episode(2, Some("2024-06-15")),
+        ];
+        let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+        leave_out_before(&rig, "2024-06-15");
+        run(&rig.downloads);
+        search_wanted(&rig).expect("pass");
+        assert_eq!(queried(&rig), [(1, 2), (1, 2)]);
+    }
+
+    #[test]
+    fn a_show_with_only_left_out_episodes_starts_no_search() {
+        let rig = rig();
+        leave_out_before(&rig, "2024-06-15");
+        let task = block_on(rig.downloads.search(show_id())).expect("search");
+        assert!(task.is_none(), "a search started");
+    }
+
+    #[test]
+    fn left_out_episode_shows_only_a_sent_download() {
+        let episodes = (1..=4).map(|n| episode(n, Some("2024-06-01"))).collect();
+        let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+        claim(&rig, 1, 1);
+        claim(&rig, 2, 2);
+        fail_import(&rig, 2, 2, "disk full");
+        store_search(&rig, 3, SearchOutcome::NotFound);
+        store_search(&rig, 4, SearchOutcome::Failed);
+        *rig.client.listed.lock().expect("lock") = vec![(hash(1), 42)];
+        leave_out_before(&rig, "2024-06-15");
+        let rows = block_on(rig.downloads.episodes(show_id())).expect("episodes");
+        let rows: Vec<_> = rows.into_iter().map(|r| (r.1, r.2)).collect();
+        assert_eq!(
+            rows,
+            [
+                Some(downloading(Some(42))),
+                Some(import_failed("disk full")),
+                None,
+                None
+            ]
+            .map(|download| (EpisodeStatus::LeftOut, download))
+        );
+    }
+
+    #[test]
+    fn episode_whose_lost_download_was_released_is_not_searched() {
+        let episodes = vec![episode(1, Some("2024-06-01"))];
+        let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+        let (season, number) = key(1, 1);
+        let released = LastSearch {
+            at: 3600,
+            outcome: SearchOutcome::Failed,
+            import_error: None,
+        };
+        block_on(
+            rig.store
+                .record_search(show_id(), season, number, &released),
+        )
+        .expect("record");
+        leave_out_before(&rig, "2024-06-15");
+        let rows = block_on(rig.downloads.episodes(show_id())).expect("episodes");
+        let rows: Vec<_> = rows.into_iter().map(|r| (r.1, r.2)).collect();
+        assert_eq!(rows, [(EpisodeStatus::LeftOut, None)]);
+        search_wanted(&rig).expect("pass");
+        assert_eq!(queried(&rig), Vec::new());
+    }
+
+    #[test]
+    fn unreadable_choice_is_an_error_not_everything() {
+        let store = FakeStore {
+            fail_wanted: true,
+            ..FakeStore::default()
+        };
+        let rig = rig_with(store, FakeIndexer::default(), two_wanted());
+        let search = block_on(rig.downloads.search(show_id())).map(|task| task.is_some());
+        assert!(matches!(search, Err(Error::Store)), "search: {search:?}");
+        let rows = block_on(rig.downloads.episodes(show_id())).map(|rows| rows.len());
+        assert!(matches!(rows, Err(Error::Store)), "episodes: {rows:?}");
     }
 }

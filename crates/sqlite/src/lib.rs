@@ -12,7 +12,7 @@ use entertainarr_core::{
     Job, LastSearch, LidarrMigrationStore, Movie, MovieStore, MovieSummary, MusicBrainzId,
     PasswordHash, PersonStore, RadarrMigrationStore, ScheduleStore, SearchOutcome, SeasonNumber,
     SentDownloadStore, Session, SessionStore, Show, ShowStore, ShowSummary, SonarrMigrationStore,
-    TmdbId, TokenName, User, UserId, UserStore, Username, WatchedStore,
+    TmdbId, TokenName, User, UserId, UserStore, Username, WantedEpisodes, WatchedStore,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, SqlitePool};
@@ -342,6 +342,21 @@ impl ShowStore for Sqlite {
             })
             .collect::<Result<_, _>>()
             .map(Some)
+    }
+
+    async fn wanted_episodes(&self, id: TmdbId) -> Result<Option<WantedEpisodes>, CoreError> {
+        let stored: Option<Option<String>> =
+            sqlx::query_scalar("SELECT wanted_from FROM shows WHERE tmdb_id = ?1")
+                .bind(i64::from(id.get()))
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(store_err)?;
+        stored
+            .map(|text| {
+                let from = air_date(text)?;
+                Ok(from.map_or(WantedEpisodes::Everything, WantedEpisodes::AiringFrom))
+            })
+            .transpose()
     }
 
     async fn delete_show(&self, id: TmdbId) -> Result<bool, CoreError> {
@@ -1646,8 +1661,8 @@ mod tests {
                 .fetch_one(&mut raw(&path).await)
                 .await
                 .expect("migrations table");
-        assert_eq!(applied, 20);
-        assert_eq!(succeeded, 20);
+        assert_eq!(applied, 21);
+        assert_eq!(succeeded, 21);
     }
 
     #[tokio::test]
@@ -6530,5 +6545,113 @@ mod tests {
         .await;
         assert_eq!(unset, 3);
         assert_eq!(outcomes_of_each(&store).await, all_sent());
+    }
+
+    async fn wanted_of(store: &Sqlite, id: u32) -> Option<WantedEpisodes> {
+        store.wanted_episodes(tmdb(id)).await.expect("wanted")
+    }
+
+    #[tokio::test]
+    async fn wanted_from_migration_keeps_existing_shows_wanting_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = migrate_before(&dir, "0021").await;
+        raw_exec(
+            &path,
+            "INSERT INTO shows (tmdb_id, title) VALUES (1, 'Old'); \
+             INSERT INTO episodes (show_id, season, number, title, air_date) \
+             VALUES (1, 1, 1, 'Pilot', '2020-01-02')",
+        )
+        .await;
+
+        let store = Sqlite::open(&path).await.expect("upgrade");
+
+        assert_eq!(wanted_of(&store, 1).await, Some(WantedEpisodes::Everything));
+        assert_eq!(
+            episodes_of(&store, 1).await,
+            Some(vec![(episode(1, 1, "Pilot", Some("2020-01-02")), false)])
+        );
+    }
+
+    #[tokio::test]
+    async fn new_and_migrated_shows_want_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let added = show(1, "Added", vec![]);
+        assert!(store.insert_show(&added).await.expect("insert"));
+        let migrated = show(2, "Migrated", vec![]);
+        store.migrate_show(&migrated, &[]).await.expect("migrate");
+        for id in [1, 2] {
+            assert_eq!(
+                wanted_of(&store, id).await,
+                Some(WantedEpisodes::Everything)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_date_is_read_and_an_unreadable_one_is_a_store_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let path = dir.path().join("db.sqlite");
+        let added = show(1, "Added", vec![]);
+        assert!(store.insert_show(&added).await.expect("insert"));
+
+        raw_exec(&path, "UPDATE shows SET wanted_from = '2024-06-15'").await;
+        let from = AirDate::parse("2024-06-15").expect("date");
+        assert_eq!(
+            wanted_of(&store, 1).await,
+            Some(WantedEpisodes::AiringFrom(from))
+        );
+
+        raw_exec(&path, "UPDATE shows SET wanted_from = 'soon'").await;
+        let result = store.wanted_episodes(tmdb(1)).await;
+        assert!(matches!(result, Err(CoreError::Store)), "{result:?}");
+        assert_eq!(wanted_of(&store, 2).await, None);
+    }
+
+    #[tokio::test]
+    async fn lost_download_of_a_left_out_episode_is_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let aired = episode(1, 1, "Pilot", Some("2024-06-01"));
+        let added = show(1, "Show", vec![aired.clone()]);
+        assert!(store.insert_show(&added).await.expect("insert"));
+        claim(&store, 1, 1, 1, 'a').await;
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "UPDATE shows SET wanted_from = '2024-06-15'",
+        )
+        .await;
+        let hash = infohash('a');
+        let missing = std::slice::from_ref(&hash);
+
+        for (at, lost_before) in [(0, -3600), (3599, -1)] {
+            store
+                .record_missing(missing, at, lost_before)
+                .await
+                .expect("missing");
+        }
+        assert_eq!(store.sent_downloads().await.expect("sent"), missing);
+        let searches = store.searches(tmdb(1)).await.expect("searches");
+        assert_eq!(searches[0].2.outcome, SearchOutcome::Sent(hash.clone()));
+
+        store.record_missing(missing, 3600, 0).await.expect("lost");
+
+        assert_eq!(store.sent_downloads().await.expect("sent"), []);
+        assert_eq!(episodes_of(&store, 1).await, Some(vec![(aired, false)]));
+        let released = LastSearch {
+            at: 3600,
+            outcome: SearchOutcome::Failed,
+            import_error: None,
+        };
+        assert_eq!(
+            store.searches(tmdb(1)).await.expect("searches"),
+            [(s1(), e1(), released)]
+        );
+        let from = AirDate::parse("2024-06-15").expect("date");
+        assert_eq!(
+            wanted_of(&store, 1).await,
+            Some(WantedEpisodes::AiringFrom(from))
+        );
     }
 }
