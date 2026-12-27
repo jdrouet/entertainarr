@@ -5,7 +5,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::imports::{VIDEO_EXTENSIONS, is_sample, known_extension};
-use crate::{EpisodeNumber, Error, SeasonNumber, Show, TvdbId, library_file};
+use crate::{
+    EpisodeNumber, Error, SeasonNumber, Show, TmdbId, TvdbId, WantedEpisodes, library_file,
+};
 
 /// The longest range written without an `E`, where the number may be a resolution instead.
 const BARE_RANGE_MAX: u16 = 50;
@@ -189,6 +191,48 @@ pub trait ShowFolders: Send + Sync + 'static {
 
 /// An Episode that is in the Library, with its file's path if one is recorded.
 pub type StoredEpisode = (SeasonNumber, EpisodeNumber, Option<String>);
+
+/// What is stored for a subscribed Show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredShow {
+    pub wanted: WantedEpisodes,
+    pub library: Vec<StoredEpisode>,
+}
+
+/// What saving a scanned Show did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedShow {
+    /// The Episodes this save put in the Library.
+    pub added: usize,
+    pub wanted: WantedEpisodes,
+}
+
+/// The Subscriptions a Library scan reads and saves.
+pub trait LibraryScanStore: Send + Sync + 'static {
+    /// `None` if the Show is not subscribed to.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] if the store cannot be read or holds an unreadable value.
+    fn stored_show(
+        &self,
+        id: TmdbId,
+    ) -> impl Future<Output = Result<Option<StoredShow>, Error>> + Send;
+
+    /// Atomically saves the Show's Episodes and puts each file's Episode in the Library unless it is
+    /// there already. `wanted` is used only when this call subscribes; `None` never subscribes and
+    /// returns `Ok(None)`, with nothing changed, for a Show that is not stored.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] if the store fails. Nothing is saved then.
+    fn save_scanned_show(
+        &self,
+        show: &Show,
+        files: &[(SeasonNumber, EpisodeNumber, String)],
+        wanted: Option<WantedEpisodes>,
+    ) -> impl Future<Output = Result<Option<SavedShow>, Error>> + Send;
+}
 
 /// Why a video is listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

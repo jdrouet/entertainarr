@@ -40,8 +40,9 @@ pub use imports::{
     cover_art, main_video, track_stems,
 };
 pub use library_scan::{
-    FileEpisodes, FileIssue, FolderFiles, ListedFile, ScanRefusal, ShowFolder, ShowFolders,
-    StoredEpisode, choose_files, file_episodes, folder_title, same_title,
+    FileEpisodes, FileIssue, FolderFiles, LibraryScanStore, ListedFile, SavedShow, ScanRefusal,
+    ShowFolder, ShowFolders, StoredEpisode, StoredShow, choose_files, file_episodes, folder_title,
+    same_title,
 };
 pub use lidarr_migration::{
     LidarrAlbum, LidarrArtist, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore,
