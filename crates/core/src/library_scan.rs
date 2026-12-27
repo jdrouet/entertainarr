@@ -1,12 +1,17 @@
 //! Reading a Show and its Episodes from the names of a TV Library folder and its files.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::{EpisodeNumber, Error, SeasonNumber, TvdbId};
+use crate::imports::{VIDEO_EXTENSIONS, is_sample, known_extension};
+use crate::{EpisodeNumber, Error, SeasonNumber, Show, TvdbId, library_file};
 
 /// The longest range written without an `E`, where the number may be a resolution instead.
 const BARE_RANGE_MAX: u16 = 50;
+
+/// How many of a file's numbers that the Show lacks are listed one by one.
+const MISSING_LISTED_MAX: usize = 20;
 
 /// The title and year of a folder named like `The Wire (2002)`.
 #[must_use]
@@ -182,9 +187,198 @@ pub trait ShowFolders: Send + Sync + 'static {
     fn read(&self, name: &OsStr) -> impl Future<Output = Result<ShowFolder, Error>> + Send;
 }
 
+/// An Episode that is in the Library, with its file's path if one is recorded.
+pub type StoredEpisode = (SeasonNumber, EpisodeNumber, Option<String>);
+
+/// Why a video is listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileIssue {
+    NoNumber,
+    NotOnTmdb,
+    /// Another file is used for these Episodes.
+    Extra,
+    /// Season 0.
+    Special,
+    /// The path cannot be stored.
+    BadName,
+}
+
+/// A video of a Show folder that the review names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFile {
+    /// Relative to the Show folder.
+    pub path: String,
+    pub issue: FileIssue,
+    pub episodes: Vec<(SeasonNumber, EpisodeNumber)>,
+    /// Missing numbers beyond the first 20, for `NotOnTmdb` only.
+    pub more: usize,
+}
+
+/// What the files of one Show folder give.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderFiles {
+    /// All the videos, listed ones included.
+    pub count: usize,
+    /// The Episodes to put in the Library, each with its file's full path.
+    pub add: Vec<(SeasonNumber, EpisodeNumber, String)>,
+    pub listed: Vec<ListedFile>,
+}
+
+impl ListedFile {
+    fn new(path: String, issue: FileIssue, episodes: Vec<(SeasonNumber, EpisodeNumber)>) -> Self {
+        Self {
+            path,
+            issue,
+            episodes,
+            more: 0,
+        }
+    }
+}
+
+/// A video that holds Episodes of the Show.
+struct Video {
+    path: String,
+    full: String,
+    episodes: Vec<(SeasonNumber, EpisodeNumber)>,
+}
+
+/// Chooses over all the folders of one Show together, giving one result per folder, in order.
+#[must_use]
+pub fn choose_files(
+    library: &Path,
+    folders: &[(&str, &ShowFolder)],
+    show: &Show,
+    stored: &[StoredEpisode],
+) -> Vec<FolderFiles> {
+    let known: BTreeSet<_> = show.episodes.iter().map(|e| (e.season, e.number)).collect();
+    let stored: BTreeMap<_, _> = stored
+        .iter()
+        .map(|(season, number, path)| ((*season, *number), path.as_deref()))
+        .collect();
+    let (mut chosen, videos): (Vec<_>, Vec<_>) = folders
+        .iter()
+        .map(|(name, folder)| read_folder(library, name, folder, &known))
+        .unzip();
+
+    let mut used = BTreeMap::new();
+    for video in videos.iter().flatten() {
+        for episode in &video.episodes {
+            let path = stored.get(episode).copied().flatten();
+            // The stored file first, then by path with samples last.
+            let rank = |v: &Video| {
+                let sample = is_sample(Path::new(&v.path));
+                (path != Some(v.full.as_str()), sample)
+            };
+            let best = used.entry(*episode).or_insert(video);
+            if (rank(video), Path::new(&video.full)) < (rank(best), Path::new(&best.full)) {
+                *best = video;
+            }
+        }
+    }
+
+    for (files, videos) in chosen.iter_mut().zip(&videos) {
+        for video in videos {
+            let mut extra = Vec::new();
+            for &(season, number) in &video.episodes {
+                let episode = (season, number);
+                if used.get(&episode).is_some_and(|v| v.full != video.full) {
+                    extra.push(episode);
+                } else if !stored.contains_key(&episode) {
+                    files.add.push((season, number, video.full.clone()));
+                }
+            }
+            if !extra.is_empty() {
+                let listed = ListedFile::new(video.path.clone(), FileIssue::Extra, extra);
+                files.listed.push(listed);
+            }
+        }
+        files.add.sort();
+        files
+            .listed
+            .sort_by(|a, b| (Path::new(&a.path), a.issue).cmp(&(Path::new(&b.path), b.issue)));
+    }
+    chosen
+}
+
+/// What each file of one folder gives on its own, and the videos still to choose among.
+fn read_folder(
+    library: &Path,
+    name: &str,
+    folder: &ShowFolder,
+    known: &BTreeSet<(SeasonNumber, EpisodeNumber)>,
+) -> (FolderFiles, Vec<Video>) {
+    let mut files = FolderFiles::default();
+    let mut videos = Vec::new();
+    for file in &folder.files {
+        if known_extension(file, &VIDEO_EXTENSIONS).is_none() {
+            continue;
+        }
+        files.count += 1;
+        let path = file.to_string_lossy().into_owned();
+        let (full, numbers) = match numbered(library, name, file) {
+            Ok(numbered) => numbered,
+            Err(issue) => {
+                files.listed.push(ListedFile::new(path, issue, Vec::new()));
+                continue;
+            }
+        };
+        let season = numbers.season;
+        let spans = numbers.spans();
+        let episodes: Vec<_> = spans
+            .iter()
+            .flat_map(|&(from, to)| known.range((season, from)..=(season, to)))
+            .copied()
+            .collect();
+        let total: usize = spans
+            .iter()
+            .map(|(from, to)| usize::from(to.get() - from.get()) + 1)
+            .sum();
+        let missing = total - episodes.len();
+        if missing > 0 {
+            let first: Vec<_> = spans
+                .iter()
+                .flat_map(|(from, to)| from.get()..=to.get())
+                .map(|number| (season, EpisodeNumber::new(number)))
+                .filter(|episode| !known.contains(episode))
+                .take(MISSING_LISTED_MAX)
+                .collect();
+            let more = missing - first.len();
+            let listed = ListedFile::new(path.clone(), FileIssue::NotOnTmdb, first);
+            files.listed.push(ListedFile { more, ..listed });
+        }
+        videos.push(Video {
+            path,
+            full,
+            episodes,
+        });
+    }
+    (files, videos)
+}
+
+/// A video's full path and numbering, or why it cannot be used.
+fn numbered(library: &Path, name: &str, file: &Path) -> Result<(String, FileEpisodes), FileIssue> {
+    let full = library.join(name).join(file);
+    let full = full
+        .to_str()
+        .and_then(|full| library_file(full, None, library))
+        .ok_or(FileIssue::BadName)?;
+    let numbers = file
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .and_then(file_episodes)
+        .ok_or(FileIssue::NoNumber)?;
+    if numbers.season == SeasonNumber::new(0) {
+        return Err(FileIssue::Special);
+    }
+    Ok((full, numbers))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
     use super::*;
+    use crate::{Episode, ShowSummary, TmdbId};
 
     #[test]
     fn a_folder_name_gives_its_title_and_year() {
@@ -294,5 +488,218 @@ mod tests {
             let expected = expected.map(|(season, spans)| (season, spans.to_vec()));
             assert_eq!(found, expected, "{stem}");
         }
+    }
+
+    /// Runs over folders of a Show that has the given `(season, first, last)` Episodes.
+    fn choose<P: AsRef<Path>>(
+        folders: &[(&str, &[P])],
+        episodes: &[(u16, u16, u16)],
+        stored: &[StoredEpisode],
+    ) -> Vec<FolderFiles> {
+        let show = Show {
+            summary: ShowSummary {
+                id: TmdbId::new(1).expect("id"),
+                title: "Show".to_owned(),
+                first_air_date: None,
+                poster_url: None,
+                origin_country: None,
+            },
+            episodes: episodes
+                .iter()
+                .flat_map(|&(season, first, last)| {
+                    (first..=last).map(move |number| Episode {
+                        season: SeasonNumber::new(season),
+                        number: EpisodeNumber::new(number),
+                        title: String::new(),
+                        air_date: None,
+                    })
+                })
+                .collect(),
+        };
+        let owned: Vec<_> = folders
+            .iter()
+            .map(|(_, files)| ShowFolder {
+                files: files.iter().map(|f| f.as_ref().to_owned()).collect(),
+                tvdb_id: None,
+            })
+            .collect();
+        let folders = folders.iter().zip(&owned);
+        let folders: Vec<_> = folders.map(|((name, _), folder)| (*name, folder)).collect();
+        choose_files(Path::new("/data/tv"), &folders, &show, stored)
+    }
+
+    /// Season, number and the path under the TV Library folder.
+    fn added(files: &FolderFiles) -> Vec<(u16, u16, &str)> {
+        let add = files.add.iter();
+        add.map(|(s, n, path)| (s.get(), n.get(), path.trim_start_matches("/data/tv/")))
+            .collect()
+    }
+
+    fn entry(path: &str, issue: FileIssue, episodes: &[(u16, u16)]) -> ListedFile {
+        let episodes = episodes.iter();
+        let episodes = episodes.map(|&(s, n)| (SeasonNumber::new(s), EpisodeNumber::new(n)));
+        ListedFile::new(path.to_owned(), issue, episodes.collect())
+    }
+
+    fn pilot(path: Option<String>) -> StoredEpisode {
+        (SeasonNumber::new(1), EpisodeNumber::new(1), path)
+    }
+
+    fn season_one(numbers: impl IntoIterator<Item = u16>) -> Vec<(u16, u16)> {
+        numbers.into_iter().map(|n| (1, n)).collect()
+    }
+
+    #[test]
+    fn a_range_adds_every_episode_tmdb_knows() {
+        let file = "S01E05-E12.mkv";
+        let got = choose(&[("Show", &[file])], &[(1, 1, 10)], &[]);
+        let expected: Vec<_> = (5..=10).map(|n| (1, n, "Show/S01E05-E12.mkv")).collect();
+        assert_eq!(added(&got[0]), expected);
+        let missing = entry(file, FileIssue::NotOnTmdb, &season_one([11, 12]));
+        assert_eq!(got[0].listed, [missing]);
+
+        let got = choose(&[("Show", &["S01E05-E10.mkv"])], &[(1, 1, 10)], &[]);
+        assert_eq!(got[0].listed, []);
+    }
+
+    #[test]
+    fn a_range_longer_than_fifty_is_added_whole() {
+        let got = choose(&[("Show", &["S01E01-E75.mkv"])], &[(1, 1, 75)], &[]);
+        assert_eq!(got[0].add.len(), 75);
+        assert_eq!(got[0].listed, []);
+    }
+
+    #[test]
+    fn a_huge_range_lists_few_missing_numbers() {
+        // TMDB repeating an Episode must not change the count.
+        let ten: &[_] = &[(1, 1, 10), (1, 1, 1)];
+        let twenty = season_one(11..=30);
+        let spanned = season_one((1..=15).chain(20..=24));
+        for (file, episodes, numbers, more) in [
+            ("S01E01-E65535.mkv", ten, twenty.clone(), 65505),
+            ("S01E01-E30.mkv", ten, twenty.clone(), 0),
+            ("S01E01-E31.mkv", ten, twenty, 1),
+            ("S01E01-E15E20-E35.mkv", &[(2, 1, 1)], spanned, 11),
+        ] {
+            let got = choose(&[("Show", &[file])], episodes, &[]);
+            let expected = entry(file, FileIssue::NotOnTmdb, &numbers);
+            assert_eq!(got[0].listed, [ListedFile { more, ..expected }], "{file}");
+        }
+    }
+
+    #[test]
+    fn second_file_for_an_episode_is_extra() {
+        let files: &[&str] = &["c S01E03-E04.mkv", "b S01E02-E03.mkv", "a S01E01-E02.mkv"];
+        let got = choose(&[("Show", files)], &[(1, 1, 3)], &[]);
+        assert_eq!(
+            added(&got[0]),
+            [
+                (1, 1, "Show/a S01E01-E02.mkv"),
+                (1, 2, "Show/a S01E01-E02.mkv"),
+                (1, 3, "Show/b S01E02-E03.mkv"),
+            ]
+        );
+        assert_eq!(
+            got[0].listed,
+            [
+                entry(files[1], FileIssue::Extra, &[(1, 2)]),
+                entry(files[0], FileIssue::NotOnTmdb, &[(1, 4)]),
+                entry(files[0], FileIssue::Extra, &[(1, 3)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_of_one_show_are_chosen_together() {
+        let got = choose(
+            &[
+                ("Fallout (2024)", &["S01E01.mkv", "S01E02.mkv"]),
+                ("Fallout", &["S01E01.mkv"]),
+                ("empty", &[]),
+            ],
+            &[(1, 1, 2)],
+            &[],
+        );
+        assert_eq!(added(&got[0]), [(1, 2, "Fallout (2024)/S01E02.mkv")]);
+        let extra = entry("S01E01.mkv", FileIssue::Extra, &[(1, 1)]);
+        assert_eq!(got[0].listed, [extra]);
+        assert_eq!(added(&got[1]), [(1, 1, "Fallout/S01E01.mkv")]);
+        assert_eq!(got[1].listed, []);
+        assert_eq!(got[2], FolderFiles::default());
+    }
+
+    #[test]
+    fn the_stored_file_is_the_used_one() {
+        let files: &[&str] = &["Sample/S01E01.mkv", "a S01E01.mkv", "b S01E01.mkv"];
+        for (stored, extra) in [
+            (Some("b S01E01.mkv"), [files[0], files[1]]),
+            (Some("Sample/S01E01.mkv"), [files[1], files[2]]),
+            (Some("gone.mkv"), [files[0], files[2]]),
+            (None, [files[0], files[2]]),
+        ] {
+            let path = stored.map(|file| format!("/data/tv/Show/{file}"));
+            let got = choose(&[("Show", files)], &[(1, 1, 1)], &[pilot(path)]);
+            let extra = extra.map(|file| entry(file, FileIssue::Extra, &[(1, 1)]));
+            assert_eq!(got[0].listed, extra, "{stored:?}");
+            assert_eq!(added(&got[0]), [], "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn an_imported_episode_with_one_file_is_not_extra() {
+        for path in [None, Some("/data/tv/Other/S01E01.mkv".to_owned())] {
+            let got = choose(&[("Show", &["S01E01.mkv"])], &[(1, 1, 1)], &[pilot(path)]);
+            assert_eq!(got[0].listed, []);
+            assert_eq!(added(&got[0]), []);
+        }
+    }
+
+    #[test]
+    fn a_sample_beside_the_real_file_is_the_extra_one() {
+        let files: &[&str] = &["Sample/S01E01.mkv", "Show - S01E01.mkv"];
+        let got = choose(&[("Show", files)], &[(1, 1, 1)], &[]);
+        assert_eq!(added(&got[0]), [(1, 1, "Show/Show - S01E01.mkv")]);
+        let extra = entry(files[0], FileIssue::Extra, &[(1, 1)]);
+        assert_eq!(got[0].listed, [extra]);
+    }
+
+    #[test]
+    fn an_episode_titled_the_sample_is_added() {
+        for file in ["Show - S01E05 - The Sample.mkv", "Sample/S01E05.mkv"] {
+            let got = choose(&[("Show", &[file])], &[(1, 5, 5)], &[]);
+            assert_eq!(got[0].add.len(), 1, "{file}");
+            assert_eq!(got[0].listed, [], "{file}");
+        }
+    }
+
+    #[test]
+    fn unusable_files_are_listed_with_their_reason() {
+        let mut files = [
+            "trailer.mkv",
+            "S02E01.mkv",
+            "S00E01.mkv",
+            "../S01E01.mkv",
+            "Season 1/S01E01.MKV",
+            "show.nfo",
+            "poster.jpg",
+            "S01E02.srt",
+            "S01E02",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        files.push(OsString::from_vec(b"x\xff S01E01.mkv".to_vec()));
+        let got = choose(&[("Show", &files)], &[(0, 1, 1), (1, 1, 2)], &[]);
+        assert_eq!(
+            got[0].listed,
+            [
+                entry("../S01E01.mkv", FileIssue::BadName, &[]),
+                entry("S00E01.mkv", FileIssue::Special, &[]),
+                entry("S02E01.mkv", FileIssue::NotOnTmdb, &[(2, 1)]),
+                entry("trailer.mkv", FileIssue::NoNumber, &[]),
+                entry("x\u{fffd} S01E01.mkv", FileIssue::BadName, &[]),
+            ]
+        );
+        assert_eq!(added(&got[0]), [(1, 1, "Show/Season 1/S01E01.MKV")]);
+        assert_eq!(got[0].count, 6);
     }
 }
