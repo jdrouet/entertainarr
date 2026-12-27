@@ -7,6 +7,7 @@
 use std::cell::Cell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,10 +19,10 @@ use crate::{
     Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, LidarrArtist, LidarrMigrationStore,
     LidarrSource, Metadata, Movie, MovieQuery, MovieSummary, MusicBrainzId, MusicMetadata, Person,
     PersonSummary, Principal, RadarrMigrationStore, RadarrMovie, RadarrSource, Release,
-    ScheduleStore, SearchOutcome, SeasonNumber, SentDownloadStore, Show, ShowStore, ShowSummary,
-    SonarrMigrationStore, SonarrShow, SonarrSource, TagReader, TmdbId, Torrent, TorrentClient,
-    TorrentSource, TrackTags, TvdbId, TvdbLookup, User, UserId, Username, WantedEpisodes,
-    WatchedStore,
+    ScanRefusal, ScheduleStore, SearchOutcome, SeasonNumber, SentDownloadStore, Show, ShowFolder,
+    ShowFolders, ShowStore, ShowSummary, ShowsByYear, SonarrMigrationStore, SonarrShow,
+    SonarrSource, TagReader, TmdbId, Torrent, TorrentClient, TorrentSource, TrackTags, TvdbId,
+    TvdbLookup, User, UserId, Username, WantedEpisodes, WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -859,6 +860,44 @@ pub(crate) struct FakeMetadata {
     pub(crate) finds: Arc<Mutex<Vec<TvdbId>>>,
     /// TVDB ids whose find fails.
     pub(crate) fail_finds: Vec<u32>,
+    /// The title and year of each `shows_by_year` call.
+    pub(crate) by_year: Arc<Mutex<Vec<(String, u16)>>>,
+}
+
+impl ShowsByYear for FakeMetadata {
+    async fn shows_by_year(&self, title: &str, year: u16) -> Result<Vec<ShowSummary>, Error> {
+        let call = (title.to_owned(), year);
+        self.by_year.lock().expect("lock").push(call);
+        if self.fail {
+            return Err(Error::Metadata);
+        }
+        Ok(self.results.clone())
+    }
+}
+
+/// Show folders port fake: each folder's answer, and one count of every call.
+#[derive(Clone, Default)]
+pub(crate) struct FakeFolders {
+    pub(crate) rows: Vec<(OsString, Result<ShowFolder, ScanRefusal>)>,
+    /// Refuses `names`.
+    pub(crate) refusal: Option<ScanRefusal>,
+    pub(crate) calls: Arc<AtomicUsize>,
+}
+
+impl ShowFolders for FakeFolders {
+    async fn names(&self) -> Result<Vec<OsString>, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.refusal {
+            Some(refusal) => Err(Error::ScanRefused(refusal)),
+            None => Ok(self.rows.iter().map(|(name, _)| name.clone()).collect()),
+        }
+    }
+    async fn read(&self, name: &OsStr) -> Result<ShowFolder, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let row = self.rows.iter().find(|(row, _)| row == name);
+        let answer = row.map_or(Err(ScanRefusal::FolderMissing), |(_, a)| a.clone());
+        answer.map_err(Error::ScanRefused)
+    }
 }
 
 impl Metadata for FakeMetadata {
