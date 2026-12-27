@@ -363,6 +363,39 @@ test('two Users keep their own Watched marks and share New Episodes only', async
   }
 })
 
+// Here, not with the other scan tests: a real Subscription must not overlap the journey above.
+test('saving a scanned folder adds its files to the Library', async ({ page }, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'desktop',
+    'Subscriptions are household-wide and the stub has one such Show',
+  )
+  await signInAsAdmin(page)
+  await page.goto('/library-scan')
+  const scan = page.getByRole('button', { name: 'Scan the TV Library folder' })
+  const listed = (section: string) => page.locator(`h3:text-is("${section}") + ul > li`)
+  try {
+    await scan.click()
+    await expect(
+      page.getByRole('checkbox', { name: 'Stub Other (2019) from by_nfo' }),
+    ).toBeChecked()
+    await page.getByRole('button', { name: 'Save selected Shows' }).click()
+    await expect(listed('Saved')).toHaveText([
+      'Stub Other (2019) from by_nfo: 2 Episodes added to the Library. Episodes wanted: New Episodes only.',
+    ])
+
+    const episodes = await page.request.get('/api/subscriptions/8/episodes')
+    expect(await episodes.json()).toMatchObject([
+      { status: 'library' },
+      { status: 'library' },
+      { status: 'left_out' },
+    ])
+    await scan.click()
+    await expect(listed('Nothing to add')).toContainText(['Stub Other (2019) from by_nfo'])
+  } finally {
+    await page.request.delete('/api/subscriptions/8')
+  }
+})
+
 test('subscribing a Show already in the Subscriptions adds no second row', async ({ page }) => {
   const dup = fake(104, 'Dup', 2004)
   await fakeSubscriptions(page, [dup], { post: 200 })
