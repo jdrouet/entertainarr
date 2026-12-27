@@ -121,7 +121,8 @@
 <a href="/">Back to home</a>
 <p>
   Every Episode sonarr has no file for becomes Wanted and is downloaded, including Episodes in
-  seasons sonarr did not monitor.
+  seasons sonarr did not monitor, except the Left out Episodes of a Show already set to new Episodes
+  only.
 </p>
 <form onsubmit={run}>
   <label>

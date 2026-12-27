@@ -302,6 +302,44 @@ stop
 start
 wait_episodes "restart"
 
+# New Episodes only: any User switches it, and a left-out Episode is not searched.
+switch() {
+  s=$(req "$1" /api/subscriptions/7/new-episodes-only -H "cookie: $alice_cookie" -H "$json") || fail "$2 request"
+  expect_status "$3" "$s" "$2"
+}
+search_now() {
+  s=$(req POST /api/subscriptions/7/search -H "cookie: $cookie" -H "$json") || fail "$1 request"
+  expect_status 202 "$s" "$1"
+}
+prowlarr_queries() {
+  grep -c 'GET /api/v1/search' "$dir/download-stub.log"
+}
+everything=$settled
+settled=${settled//'"status":"wanted"'/'"status":"left_out"'}
+settled=${settled//'{"state":"not_found","searched_at":0}'/null}
+switch PUT "switch to new Episodes only" 204
+wait_episodes "new Episodes only"
+
+stop
+start
+wait_episodes "restart with new Episodes only"
+switch GET "choice after restart" 200
+grep -qE '^\{"wanted_from":"[0-9]{4}-[0-9]{2}-[0-9]{2}"\}$' "$dir/b" || fail "choice after restart: unexpected body: $(cat "$dir/b")"
+
+queries=$(prowlarr_queries)
+search_now "search with every Episode left out"
+# A search records its Episodes before the 202 and shows as searching once everything is Wanted,
+# so the next wait cannot pass before a wrongly started one has finished.
+switch DELETE "switch to everything" 204
+settled=$everything
+wait_episodes "everything"
+search_now "search after switching back"
+wait_episodes "search after switching back"
+# S02E01 alone is searched, by id and by title.
+seen=$(prowlarr_queries)
+[ "$seen" = "$((queries + 2))" ] || fail "left-out Episodes: want $((queries + 2)) Prowlarr queries, got $seen"
+expect_adds "search after switching back"
+
 s=$(req DELETE /api/subscriptions/7 -H "cookie: $cookie" -H "$json") || fail "unsubscribe request"
 expect_status 204 "$s" "unsubscribe"
 s=$(req GET /api/subscriptions -H "cookie: $cookie") || fail "list subscriptions after unsubscribe request"

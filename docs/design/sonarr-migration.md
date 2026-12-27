@@ -18,7 +18,7 @@ When the household switches from sonarr, the Admin wants to run the Migration on
 ```
 h1  Migrate from sonarr
 a   Back to home
-p   Every Episode sonarr has no file for becomes Wanted and is downloaded, including Episodes in seasons sonarr did not monitor.
+p   Every Episode sonarr has no file for becomes Wanted and is downloaded, including Episodes in seasons sonarr did not monitor, except the Left out Episodes of a Show already set to new Episodes only.
 form
   label sonarr URL  [input name=url type=url autocomplete=off required]
   label API key     [input name=api_key type=password autocomplete=off required]

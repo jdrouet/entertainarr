@@ -50,7 +50,7 @@ _Avoid_: record, release
 ### Library
 
 **Subscription**:
-A household-wide request to keep a Show, Movie, Person or Artist complete in the Library; any User may create one.
+A household-wide request to keep a Show, Movie, Person or Artist complete in the Library; any User may create one. A Subscription to a Show covers all its Episodes, or only new ones: any User may switch it.
 _Avoid_: follow, watchlist, monitor
 
 **Person Subscription**:
@@ -66,8 +66,12 @@ The media files the household owns, shared by every User.
 _Avoid_: collection, media folder
 
 **Wanted**:
-An Episode, Movie or Album covered by a Subscription and missing from the Library.
+An Episode, Movie or Album covered by a Subscription and missing from the Library. An Episode that is Left out is not Wanted.
 _Avoid_: missing, needed
+
+**Left out**:
+An Episode missing from the Library that aired before the day its Show was switched to new Episodes only. It is shown and never searched; a download already sent for it continues and is imported.
+_Avoid_: skipped, ignored, unmonitored
 
 **Released**:
 A Movie whose digital or physical release date has passed.
@@ -82,7 +86,7 @@ Moving a completed download into the Library under its canonical name and folder
 _Avoid_: post-processing, move
 
 **Migration**:
-A one-time switch from sonarr, radarr or lidarr: their Shows, Movies and Artists become Subscriptions, and the Episode, Movie and Album files they have on disk are marked as in the Library. No file is moved; Episodes, Movies and Albums with no file become Wanted, as for any Subscription.
+A one-time switch from sonarr, radarr or lidarr: their Shows, Movies and Artists become Subscriptions, and the Episode, Movie and Album files they have on disk are marked as in the Library. No file is moved; Episodes, Movies and Albums with no file become Wanted, as for any Subscription, except the Left out Episodes of a Show already set to new Episodes only.
 _Avoid_: import, sync, schema migration
 
 **Needs check**:

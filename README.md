@@ -96,9 +96,9 @@ In a compose file, write each `$` in the hash as `$$`, because compose interpola
 
 The Admin opens **Migrate from sonarr** on the home page and enters sonarr's URL and API key. The key is used for that one run and never stored. When sonarr's container sees the Library at another path, also give sonarr's path prefix and the entertainarr prefix for the same folder, inside `library.tv`.
 
-Every sonarr series that TMDB knows becomes a Show Subscription. Episodes with a file are marked in the Library and not searched. Series that TMDB cannot match, or with a file that has no path or a path outside `library.tv`, are listed and not migrated. Files whose season and Episode number match no TMDB Episode are listed too and are not added to the Library. If sonarr numbers an Episode differently from TMDB, the TMDB Episode that file holds stays Wanted and may be downloaded again.
+Every sonarr series that TMDB knows becomes a Show Subscription. Episodes with a file are marked in the Library and not searched. Series that TMDB cannot match, or with a file that has no path or a path outside `library.tv`, are listed and not migrated. Files whose season and Episode number match no TMDB Episode are listed too and are not added to the Library. If sonarr numbers an Episode differently from TMDB, the TMDB Episode that file holds is not marked in the Library and may be downloaded again.
 
-Every aired Episode sonarr has no file for becomes Wanted and is searched, including seasons sonarr did not monitor. Episodes that have not aired become Wanted when they air. Specials are not migrated. Running the migration again duplicates nothing and adds only what is new.
+Every aired Episode sonarr has no file for becomes Wanted and is searched, including seasons sonarr did not monitor, except the Left out Episodes of a Show already set to new Episodes only. Episodes that have not aired become Wanted when they air. Specials are not migrated. Running the migration again duplicates nothing and adds only what is new.
 
 The run is one request and can take minutes with many series. A reverse proxy with a short timeout may cut it, and running it again resumes.
 
@@ -219,7 +219,7 @@ Every five minutes, and once at boot, the app copies each completed download int
 - **Permissions.** The app runs as uid 1000. That user must be able to write in the TV, Movie and music folders and read the downloads.
 - **Existing folders.** An import looks for `Show Name (Year)`, `Movie Title (Year)` or `Artist/Album (Year)`. A folder with another name is not reused, and the app creates a second folder next to it. Rename existing folders to that pattern first.
 - **Leftover files.** A process killed during a copy can leave a `.entertainarr-*` temporary file in a Season, Movie or Album folder. It is safe to delete. The next import of that Episode, Movie or Album still succeeds.
-- **Failures.** A failed import shows its error on the Episode, in the Movie list or on the Album, and is retried on the next pass. The Episode or Album stays Wanted.
+- **Failures.** A failed import shows its error on the Episode, in the Movie list or on the Album, and is retried on the next pass. The Album stays Wanted, and the Episode stays Wanted or Left out.
 
 Upgrading from a version without `library.tv`, `library.movies` or `library.music`: the app does not start until you set them.
 
