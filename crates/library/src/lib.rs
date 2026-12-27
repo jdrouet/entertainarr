@@ -1,15 +1,19 @@
-//! Library adapter: copies files into a folder on disk, never leaving a partial file.
+//! Library adapter: copies files into a folder on disk, never leaving a partial file, and lists its
+//! Show folders.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use entertainarr_core::{Error, Library, LibraryPath, TagReader, TrackTags};
+use entertainarr_core::{
+    Error, Library, LibraryPath, ScanRefusal, ShowFolder, ShowFolders, TagReader, TrackTags,
+};
 use lofty::config::ParseOptions;
 use lofty::prelude::{Accessor, TaggedFileExt};
 use lofty::probe::Probe;
@@ -43,6 +47,86 @@ impl Library for DiskLibrary {
             .map_err(|_| Error::Library(INTERRUPTED.to_owned()))?
             .map_err(Error::Library)
     }
+}
+
+impl ShowFolders for DiskLibrary {
+    async fn names(&self) -> Result<Vec<OsString>, Error> {
+        let root = self.root.clone();
+        scanning(move || names_blocking(&root)).await
+    }
+
+    async fn read(&self, name: &OsStr) -> Result<ShowFolder, Error> {
+        let root = self.root.clone();
+        let name = name.to_os_string();
+        scanning(move || read_blocking(&root, &name)).await
+    }
+}
+
+async fn scanning<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ScanRefusal> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or(Err(ScanRefusal::LibraryUnreadable))
+        .map_err(Error::ScanRefused)
+}
+
+/// Follows a link, because the Admin may configure one as the root.
+fn scan_root(root: &Path) -> Result<(), ScanRefusal> {
+    match fs::metadata(root) {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => Err(ScanRefusal::LibraryMissing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(ScanRefusal::LibraryMissing),
+        Err(_) => Err(ScanRefusal::LibraryUnreadable),
+    }
+}
+
+fn names_blocking(root: &Path) -> Result<Vec<OsString>, ScanRefusal> {
+    scan_root(root)?;
+    let unreadable = |_: io::Error| ScanRefusal::LibraryUnreadable;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        // `file_type` follows no link.
+        if entry.file_type().map_err(unreadable)?.is_dir() {
+            names.push(entry.file_name());
+        }
+    }
+    Ok(names)
+}
+
+fn read_blocking(root: &Path, name: &OsStr) -> Result<ShowFolder, ScanRefusal> {
+    scan_root(root)?;
+    let folder = root.join(name);
+    match fs::symlink_metadata(&folder) {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return Err(ScanRefusal::FolderMissing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ScanRefusal::FolderMissing),
+        Err(_) => return Err(ScanRefusal::FolderUnreadable),
+    }
+    let files = files_below(&folder).map_err(|_| ScanRefusal::FolderUnreadable)?;
+    Ok(ShowFolder { files })
+}
+
+/// Paths relative to `folder`, without links, dot-named folders or `._` sidecar files.
+fn files_below(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(folder.join(&parent))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            let path = parent.join(&name);
+            let name = name.as_encoded_bytes();
+            if kind.is_dir() && !name.starts_with(b".") {
+                pending.push(path);
+            } else if kind.is_file() && !name.starts_with(b"._") {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 fn regular_file(path: &Path) -> Result<(), String> {
@@ -148,7 +232,11 @@ fn os_text(error: &io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use std::time::SystemTime;
 
     use entertainarr_core::{Episode, EpisodeNumber, SeasonNumber, ShowSummary, TmdbId};
 
@@ -493,5 +581,216 @@ mod tests {
             };
             assert_eq!(message, NOT_A_FILE, "{row}");
         }
+    }
+
+    fn put(root: &Path, file: impl AsRef<Path>) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        fs::write(path, b"video").expect("file");
+    }
+
+    async fn folder_names(library: &DiskLibrary) -> Vec<OsString> {
+        let mut names = library.names().await.expect("names");
+        names.sort();
+        names
+    }
+
+    async fn files(library: &DiskLibrary, name: impl AsRef<OsStr>) -> Vec<PathBuf> {
+        let mut files = library.read(name.as_ref()).await.expect("read").files;
+        files.sort();
+        files
+    }
+
+    fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> ScanRefusal {
+        match result {
+            Err(Error::ScanRefused(refusal)) => refusal,
+            other => unreachable!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    struct Locked(PathBuf);
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, Permissions::from_mode(0o755)).expect("unlock");
+        }
+    }
+
+    /// Mode 000 until dropped; `None` when the process can open the path anyway, as root does.
+    fn lock(path: PathBuf) -> Option<Locked> {
+        fs::set_permissions(&path, Permissions::from_mode(0o000)).expect("lock");
+        let locked = Locked(path);
+        File::open(&locked.0).is_err().then_some(locked)
+    }
+
+    type Tree = BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime, u32)>;
+
+    fn tree(path: &Path, found: &mut Tree) {
+        let metadata = fs::symlink_metadata(path).expect("metadata");
+        let contents = metadata
+            .is_file()
+            .then(|| fs::read(path).expect("contents"));
+        let modified = metadata.modified().expect("mtime");
+        let mode = metadata.permissions().mode();
+        found.insert(path.to_path_buf(), (contents, modified, mode));
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).expect("read_dir") {
+                tree(&entry.expect("entry").path(), found);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_changes_nothing_on_disk() {
+        let fx = Fixture::new();
+        put(&fx.root, "Show/Season 01/a.mkv");
+        put(&fx.root, "Show/tvshow.nfo");
+        let mut before = Tree::new();
+        tree(&fx.root, &mut before);
+        // So that a write moves an mtime even on a coarse filesystem clock.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        folder_names(&fx.library).await;
+        files(&fx.library, "Show").await;
+        let mut after = Tree::new();
+        tree(&fx.root, &mut after);
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn media_files_are_not_opened() {
+        let fx = Fixture::new();
+        put(&fx.root, "Show/a.mkv");
+        let Some(_locked) = lock(fx.root.join("Show/a.mkv")) else {
+            return;
+        };
+        assert_eq!(files(&fx.library, "Show").await, [Path::new("a.mkv")]);
+    }
+
+    #[tokio::test]
+    async fn links_are_not_followed() {
+        let fx = Fixture::new();
+        let dir = fx.root.parent().expect("parent");
+        put(dir, "outside/outside.mkv");
+        put(&fx.root, "Show/real.mkv");
+        symlink(dir.join("outside"), fx.root.join("Linked Show")).expect("show link");
+        symlink(dir.join("outside"), fx.root.join("Show/Season 01")).expect("folder link");
+        symlink(&fx.source, fx.root.join("Show/linked.mkv")).expect("file link");
+        assert_eq!(folder_names(&fx.library).await, ["Show"]);
+        assert_eq!(files(&fx.library, "Show").await, [Path::new("real.mkv")]);
+
+        symlink(&fx.root, dir.join("linked root")).expect("root link");
+        let linked = DiskLibrary::new(dir.join("linked root"));
+        assert_eq!(folder_names(&linked).await, ["Show"]);
+        assert_eq!(files(&linked, "Show").await, [Path::new("real.mkv")]);
+    }
+
+    #[tokio::test]
+    async fn dot_named_shows_and_videos_are_listed() {
+        let fx = Fixture::new();
+        for file in [
+            ".hack sign/.S01E01.mkv",
+            ".hack sign/.Trash/a.mkv",
+            ".hack sign/._a.mkv",
+            ".hack sign/Season 01/.Trash/b.mkv",
+            ".hack sign/Season 01/._b.mkv",
+            "loose.mkv",
+        ] {
+            put(&fx.root, file);
+        }
+        assert_eq!(folder_names(&fx.library).await, [".hack sign"]);
+        assert_eq!(
+            files(&fx.library, ".hack sign").await,
+            [Path::new(".S01E01.mkv")]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_season_makes_the_folder_unreadable() {
+        let fx = Fixture::new();
+        put(&fx.root, "Show/Season 01/a.mkv");
+        put(&fx.root, "Show/Season 02/b.mkv");
+        let Some(_locked) = lock(fx.root.join("Show/Season 02")) else {
+            return;
+        };
+        let read = fx.library.read(OsStr::new("Show")).await;
+        assert_eq!(refusal(read), ScanRefusal::FolderUnreadable);
+    }
+
+    #[tokio::test]
+    async fn deeply_nested_files_are_listed() {
+        let fx = Fixture::new();
+        // Not UTF-8: names must come back byte for byte.
+        let show = OsStr::from_bytes(b"Show \xff");
+        let video = Path::new("1/2/3/4/5/6/7/8/9/10/11/12").join(OsStr::from_bytes(b"\xfe.mkv"));
+        put(&fx.root.join(show), &video);
+        assert_eq!(folder_names(&fx.library).await, [show]);
+        assert_eq!(files(&fx.library, show).await, [video]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_is_absent_a_link_or_a_file_is_missing() {
+        let fx = Fixture::new();
+        put(&fx.root, "Show/a.mkv");
+        put(&fx.root, "a file");
+        symlink(fx.root.join("Show"), fx.root.join("a link")).expect("symlink");
+        for name in ["absent", "a link", "a file"] {
+            let read = fx.library.read(OsStr::new(name)).await;
+            assert_eq!(refusal(read), ScanRefusal::FolderMissing, "{name}");
+        }
+        fs::remove_dir_all(&fx.root).expect("remove root");
+        let read = fx.library.read(OsStr::new("Show")).await;
+        assert_eq!(refusal(read), ScanRefusal::LibraryMissing);
+    }
+
+    #[tokio::test]
+    async fn missing_or_unreadable_root_is_refused() {
+        let fx = Fixture::new();
+        let dir = fx.root.parent().expect("parent");
+        symlink(dir.join("nowhere"), dir.join("dangling")).expect("symlink");
+        for (row, root) in [
+            ("absent", dir.join("absent")),
+            ("dangling link", dir.join("dangling")),
+            ("file", fx.source.clone()),
+        ] {
+            let names = DiskLibrary::new(root).names().await;
+            assert_eq!(refusal(names), ScanRefusal::LibraryMissing, "{row}");
+        }
+
+        if let Some(_locked) = lock(fx.root.clone()) {
+            let names = fx.library.names().await;
+            assert_eq!(refusal(names), ScanRefusal::LibraryUnreadable, "locked");
+        }
+        put(dir, "parent/root/Show/a.mkv");
+        if let Some(_locked) = lock(dir.join("parent")) {
+            let names = DiskLibrary::new(dir.join("parent/root")).names().await;
+            assert_eq!(refusal(names), ScanRefusal::LibraryUnreadable, "behind");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_show_folder_is_unreadable() {
+        let fx = Fixture::new();
+        put(&fx.root, "Show/a.mkv");
+        if let Some(_locked) = lock(fx.root.join("Show")) {
+            let read = fx.library.read(OsStr::new("Show")).await;
+            assert_eq!(refusal(read), ScanRefusal::FolderUnreadable, "locked");
+        }
+        // Names list at 0444, but nothing below the root can be looked up.
+        fs::set_permissions(&fx.root, Permissions::from_mode(0o444)).expect("lock");
+        let _locked = Locked(fx.root.clone());
+        if fs::symlink_metadata(fx.root.join("Show")).is_err() {
+            let read = fx.library.read(OsStr::new("Show")).await;
+            assert_eq!(refusal(read), ScanRefusal::FolderUnreadable, "behind");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_regular_files_and_real_folders_are_listed() {
+        let fx = Fixture::new();
+        put(&fx.root, "Show/a.mkv");
+        let _in_root = UnixListener::bind(fx.root.join("socket")).expect("socket");
+        let _in_show = UnixListener::bind(fx.root.join("Show/s.mkv")).expect("socket");
+        assert_eq!(folder_names(&fx.library).await, ["Show"]);
+        assert_eq!(files(&fx.library, "Show").await, [Path::new("a.mkv")]);
     }
 }

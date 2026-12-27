@@ -39,7 +39,9 @@ pub use imports::{
     DownloadedFile, EpisodeImports, Library, LibraryPath, TagReader, TrackTags, album_tracks,
     cover_art, main_video, track_stems,
 };
-pub use library_scan::{FileEpisodes, file_episodes, folder_title, same_title};
+pub use library_scan::{
+    FileEpisodes, ScanRefusal, ShowFolder, ShowFolders, file_episodes, folder_title, same_title,
+};
 pub use lidarr_migration::{
     LidarrAlbum, LidarrArtist, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore,
     LidarrSource,
@@ -196,6 +198,9 @@ pub enum Error {
     /// The User has no access token with this id.
     #[error("unknown access token")]
     UnknownAccessToken,
+    /// A Library scan or a confirmation was refused.
+    #[error("{0}")]
+    ScanRefused(ScanRefusal),
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
