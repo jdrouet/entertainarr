@@ -1,4 +1,4 @@
-//! SQLite adapter for the core session, user, access token, Show, sonarr Migration, Movie, Person, Artist, Watched, schedule and sent download ports.
+//! SQLite adapter for the core session, user, access token, Show, sonarr Migration, Library scan, Movie, Person, Artist, Watched, schedule and sent download ports.
 #![cfg_attr(
     test,
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
@@ -9,10 +9,11 @@ use std::path::Path;
 use entertainarr_core::{
     AccessToken, AccessTokenId, AccessTokenStore, AirDate, Album, AlbumState, AlbumStore, Artist,
     ArtistStore, ArtistSummary, CountryCode, Episode, EpisodeNumber, Error as CoreError, InfoHash,
-    Job, LastSearch, LidarrMigrationStore, Movie, MovieStore, MovieSummary, MusicBrainzId,
-    PasswordHash, PersonStore, RadarrMigrationStore, ScheduleStore, SearchOutcome, SeasonNumber,
-    SentDownloadStore, Session, SessionStore, Show, ShowStore, ShowSummary, SonarrMigrationStore,
-    TmdbId, TokenName, User, UserId, UserStore, Username, WantedEpisodes, WatchedStore,
+    Job, LastSearch, LibraryScanStore, LidarrMigrationStore, Movie, MovieStore, MovieSummary,
+    MusicBrainzId, PasswordHash, PersonStore, RadarrMigrationStore, SavedShow, ScheduleStore,
+    SearchOutcome, SeasonNumber, SentDownloadStore, Session, SessionStore, Show, ShowStore,
+    ShowSummary, SonarrMigrationStore, StoredShow, TmdbId, TokenName, User, UserId, UserStore,
+    Username, WantedEpisodes, WatchedStore,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, SqlitePool};
@@ -345,18 +346,7 @@ impl ShowStore for Sqlite {
     }
 
     async fn wanted_episodes(&self, id: TmdbId) -> Result<Option<WantedEpisodes>, CoreError> {
-        let stored: Option<Option<String>> =
-            sqlx::query_scalar("SELECT wanted_from FROM shows WHERE tmdb_id = ?1")
-                .bind(i64::from(id.get()))
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(store_err)?;
-        stored
-            .map(|text| {
-                let from = air_date(text)?;
-                Ok(from.map_or(WantedEpisodes::Everything, WantedEpisodes::AiringFrom))
-            })
-            .transpose()
+        stored_wanted(&self.pool, id).await
     }
 
     async fn set_wanted_episodes(
@@ -565,25 +555,118 @@ impl SonarrMigrationStore for Sqlite {
             .await
             .map_err(store_err)?;
         insert_summary(&mut tx, &show.summary).await?;
-        for episode in &show.episodes {
-            upsert_episode(&mut tx, id, episode).await?;
-        }
-        for (season, number, path) in files {
-            // A path set by an earlier run, or an Import's NULL, is kept.
-            sqlx::query(
-                "UPDATE episodes SET in_library = 1, library_path = ?1 \
-                 WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND in_library = 0",
-            )
-            .bind(path)
-            .bind(id)
-            .bind(i64::from(season.get()))
-            .bind(i64::from(number.get()))
-            .execute(&mut *tx)
-            .await
-            .map_err(store_err)?;
-        }
+        add_files(&mut tx, id, show, files).await?;
         tx.commit().await.map_err(store_err)
     }
+}
+
+impl LibraryScanStore for Sqlite {
+    async fn stored_show(&self, id: TmdbId) -> Result<Option<StoredShow>, CoreError> {
+        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        let Some(wanted) = stored_wanted(&mut *tx, id).await? else {
+            return Ok(None);
+        };
+        let rows: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT season, number, library_path FROM episodes \
+             WHERE show_id = ?1 AND in_library = 1",
+        )
+        .bind(i64::from(id.get()))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(store_err)?;
+        let library = rows
+            .into_iter()
+            .map(|(season, number, path)| {
+                Ok((
+                    SeasonNumber::new(narrow(season)?),
+                    EpisodeNumber::new(narrow(number)?),
+                    path,
+                ))
+            })
+            .collect::<Result<_, CoreError>>()?;
+        Ok(Some(StoredShow { wanted, library }))
+    }
+
+    async fn save_scanned_show(
+        &self,
+        show: &Show,
+        files: &[(SeasonNumber, EpisodeNumber, String)],
+        wanted: Option<WantedEpisodes>,
+    ) -> Result<Option<SavedShow>, CoreError> {
+        let id = show.summary.id;
+        let key = i64::from(id.get());
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_err)?;
+        if let Some(wanted) = wanted {
+            if insert_summary(&mut tx, &show.summary).await?
+                && let WantedEpisodes::AiringFrom(from) = wanted
+            {
+                sqlx::query("UPDATE shows SET wanted_from = ?2 WHERE tmdb_id = ?1")
+                    .bind(key)
+                    .bind(from.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(store_err)?;
+            }
+        } else if stored_wanted(&mut *tx, id).await?.is_none() {
+            return Ok(None);
+        }
+        let added = add_files(&mut tx, key, show, files).await?;
+        let wanted = stored_wanted(&mut *tx, id).await?.ok_or(CoreError::Store)?;
+        tx.commit().await.map_err(store_err)?;
+        Ok(Some(SavedShow { added, wanted }))
+    }
+}
+
+/// `None` if the Show is not stored.
+async fn stored_wanted(
+    db: impl sqlx::SqliteExecutor<'_>,
+    id: TmdbId,
+) -> Result<Option<WantedEpisodes>, CoreError> {
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT wanted_from FROM shows WHERE tmdb_id = ?1")
+            .bind(i64::from(id.get()))
+            .fetch_optional(db)
+            .await
+            .map_err(store_err)?;
+    stored
+        .map(|text| {
+            let from = air_date(text)?;
+            Ok(from.map_or(WantedEpisodes::Everything, WantedEpisodes::AiringFrom))
+        })
+        .transpose()
+}
+
+/// Saves the Show's Episodes and returns how many the files put in the Library.
+async fn add_files(
+    tx: &mut sqlx::SqliteConnection,
+    id: i64,
+    show: &Show,
+    files: &[(SeasonNumber, EpisodeNumber, String)],
+) -> Result<usize, CoreError> {
+    for episode in &show.episodes {
+        upsert_episode(tx, id, episode).await?;
+    }
+    let mut added = 0;
+    for (season, number, path) in files {
+        // A path set by an earlier run, or an Import's NULL, is kept.
+        let updated = sqlx::query(
+            "UPDATE episodes SET in_library = 1, library_path = ?1 \
+             WHERE show_id = ?2 AND season = ?3 AND number = ?4 AND in_library = 0",
+        )
+        .bind(path)
+        .bind(id)
+        .bind(i64::from(season.get()))
+        .bind(i64::from(number.get()))
+        .execute(&mut *tx)
+        .await
+        .map_err(store_err)?;
+        added += usize::from(updated.rows_affected() > 0);
+    }
+    Ok(added)
 }
 
 impl RadarrMigrationStore for Sqlite {
@@ -2617,6 +2700,240 @@ mod tests {
                 0,
                 "{name}"
             );
+        }
+    }
+
+    /// Saves and returns the count added with the stored choice.
+    async fn save(
+        store: &Sqlite,
+        show: &Show,
+        files: &[MigrationFile],
+        wanted: Option<WantedEpisodes>,
+    ) -> Option<(usize, WantedEpisodes)> {
+        let saved = store.save_scanned_show(show, files, wanted).await;
+        saved.expect("save").map(|s| (s.added, s.wanted))
+    }
+
+    fn from_date(date: &str) -> WantedEpisodes {
+        WantedEpisodes::AiringFrom(AirDate::parse(date).expect("date"))
+    }
+
+    fn numbered_show(title: &str, numbers: &[u16]) -> Show {
+        let episodes = numbers.iter().map(|&n| episode(1, n, title, None));
+        show(1, title, episodes.collect())
+    }
+
+    async fn fresh() -> (tempfile::TempDir, std::path::PathBuf, Sqlite) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite");
+        let store = open_in(&dir).await;
+        (dir, path, store)
+    }
+
+    async fn totals(path: &Path) -> (i64, i64) {
+        let shows = count(path, "SELECT COUNT(*) FROM shows").await;
+        (shows, count(path, "SELECT COUNT(*) FROM episodes").await)
+    }
+
+    #[tokio::test]
+    async fn scanned_show_is_saved_with_its_choice_and_paths() {
+        for wanted in [from_date("2024-05-01"), WantedEpisodes::Everything] {
+            let (_dir, path, store) = fresh().await;
+            let other = show(2, "Other", vec![episode(9, 1, "o", None)]);
+            save(&store, &other, &[file(9, 1, "/o")], Some(wanted)).await;
+            let ours = numbered_show("Show", &[1, 2, 3, 4]);
+            let files = [file(1, 1, "/a"), file(1, 2, "/b")];
+
+            let result = save(&store, &ours, &files, Some(wanted)).await;
+
+            assert_eq!(wanted_of(&store, 1).await, Some(wanted));
+            assert_eq!(result, Some((2, wanted)));
+            let rows = [
+                row(1, 1, 1, Some("/a")),
+                row(1, 2, 1, Some("/b")),
+                row(1, 3, 0, None),
+                row(1, 4, 0, None),
+            ];
+            assert_eq!(library_rows(&path, 1).await, rows);
+            raw_exec(&path, "UPDATE episodes SET in_library = 1 WHERE number = 3").await;
+            let stored = store.stored_show(tmdb(1)).await.expect("stored");
+            let mut stored = stored.expect("subscribed");
+            stored.library.sort();
+            let library = [(1, Some("/a")), (2, Some("/b")), (3, None)].map(|(number, path)| {
+                let number = EpisodeNumber::new(number);
+                (SeasonNumber::new(1), number, path.map(String::from))
+            });
+            assert_eq!(stored.library, library);
+            assert_eq!(stored.wanted, wanted);
+            assert_eq!(store.stored_show(tmdb(3)).await.expect("unknown"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_again_keeps_choice_and_paths_and_adds_new_files() {
+        let day = from_date("2024-05-01");
+        let all = WantedEpisodes::Everything;
+        let rows = [
+            (day, Some(all)),
+            (all, Some(day)),
+            (day, Some(from_date("2025-01-01"))),
+            (day, None),
+        ];
+        for (first, sent) in rows {
+            let (_dir, path, store) = fresh().await;
+            let before = numbered_show("Show", &[1, 2, 3]);
+            let files = [file(1, 1, "/a"), file(1, 2, "/b")];
+            save(&store, &before, &files, Some(first)).await;
+            raw_exec(&path, "UPDATE episodes SET in_library = 1 WHERE number = 3").await;
+
+            let later = numbered_show("Show", &[1, 2, 3, 4, 5]);
+            let files = [
+                file(1, 1, "/other"),
+                file(1, 2, "/b"),
+                file(1, 3, "/c"),
+                file(1, 4, "/d"),
+                file(1, 9, "/e"),
+            ];
+            let result = save(&store, &later, &files, sent).await;
+
+            let expected = [
+                row(1, 1, 1, Some("/a")),
+                row(1, 2, 1, Some("/b")),
+                row(1, 3, 1, None),
+                row(1, 4, 1, Some("/d")),
+                row(1, 5, 0, None),
+            ];
+            assert_eq!(library_rows(&path, 1).await, expected, "{sent:?}");
+            assert_eq!(result, Some((1, first)), "{sent:?}");
+            assert_eq!(wanted_of(&store, 1).await, Some(first), "{sent:?}");
+            let again = save(&store, &later, &files, sent).await;
+            assert_eq!(again, Some((0, first)), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vanished_file_keeps_its_episode_in_the_library() {
+        let (_dir, path, store) = fresh().await;
+        let all = WantedEpisodes::Everything;
+        let files = [file(1, 1, "/a"), file(1, 2, "/b")];
+        save(&store, &numbered_show("Show", &[1, 2]), &files, Some(all)).await;
+
+        let without_two = numbered_show("Show", &[1, 3]);
+        let result = save(&store, &without_two, &[file(1, 3, "/c")], None).await;
+
+        assert_eq!(
+            library_rows(&path, 1).await,
+            [
+                row(1, 1, 1, Some("/a")),
+                row(1, 2, 1, Some("/b")),
+                row(1, 3, 1, Some("/c"))
+            ]
+        );
+        assert_eq!(result, Some((1, all)));
+    }
+
+    #[tokio::test]
+    async fn a_show_no_longer_stored_is_refused_without_a_choice() {
+        let (_dir, path, store) = fresh().await;
+        let ours = numbered_show("Show", &[1]);
+        let files = [file(1, 1, "/a")];
+        for deleted in [false, true] {
+            if deleted {
+                save(&store, &ours, &files, Some(WantedEpisodes::Everything)).await;
+                assert!(store.delete_show(tmdb(1)).await.expect("delete"));
+            }
+
+            let result = save(&store, &ours, &files, None).await;
+
+            assert_eq!(totals(&path).await, (0, 0));
+            assert_eq!(result, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_saves_at_once_store_the_show_once() {
+        let (_dir, path, store) = fresh().await;
+        let ours = numbered_show("Show", &[1, 2]);
+        let files = [file(1, 1, "/a"), file(1, 2, "/b")];
+        let all = Some(WantedEpisodes::Everything);
+
+        let (one, two) = tokio::join!(
+            save(&store, &ours, &files, all),
+            save(&store, &ours, &files, all)
+        );
+
+        assert_eq!(one.expect("saved").0 + two.expect("saved").0, 2);
+        assert_eq!(totals(&path).await, (1, 2));
+    }
+
+    const REFUSE_SECOND_EPISODE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON episodes \
+        WHEN NEW.number = 2 BEGIN SELECT RAISE(ABORT, 'no'); END";
+    const REFUSE_SECOND_PATH: &str = "CREATE TRIGGER refuse BEFORE UPDATE OF library_path \
+        ON episodes WHEN NEW.number = 2 BEGIN SELECT RAISE(ABORT, 'no'); END";
+
+    #[tokio::test]
+    async fn failed_save_changes_nothing() {
+        let day = from_date("2024-05-01");
+        let files = [file(1, 1, "/a"), file(1, 2, "/b")];
+        let new_show = [
+            "CREATE TRIGGER refuse BEFORE INSERT ON shows BEGIN SELECT RAISE(ABORT, 'no'); END",
+            REFUSE_SECOND_EPISODE,
+            "CREATE TRIGGER refuse BEFORE UPDATE OF wanted_from ON shows \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+            REFUSE_SECOND_PATH,
+        ];
+        for trigger in new_show {
+            let (_dir, path, store) = fresh().await;
+            raw_exec(&path, trigger).await;
+            let ours = numbered_show("Show", &[1, 2]);
+
+            let result = store.save_scanned_show(&ours, &files, Some(day)).await;
+
+            assert_eq!(totals(&path).await, (0, 0), "{trigger}");
+            assert!(matches!(result, Err(CoreError::Store)), "{trigger}");
+            raw_exec(&path, "DROP TRIGGER refuse").await;
+            let retried = save(&store, &ours, &files, Some(day)).await;
+            assert_eq!(retried, Some((2, day)), "{trigger}");
+        }
+        for trigger in [REFUSE_SECOND_EPISODE, REFUSE_SECOND_PATH] {
+            let (_dir, path, store) = fresh().await;
+            save(&store, &numbered_show("Old", &[1, 2]), &[], Some(day)).await;
+            let before = episodes_of(&store, 1).await;
+            raw_exec(&path, trigger).await;
+            let renamed = numbered_show("New", &[1, 2, 3]);
+            let all = Some(WantedEpisodes::Everything);
+
+            let result = store.save_scanned_show(&renamed, &files, all).await;
+
+            assert_eq!(episodes_of(&store, 1).await, before, "{trigger}");
+            assert_eq!(
+                library_rows(&path, 1).await,
+                [row(1, 1, 0, None), row(1, 2, 0, None)],
+                "{trigger}"
+            );
+            assert_eq!(wanted_of(&store, 1).await, Some(day), "{trigger}");
+            assert!(matches!(result, Err(CoreError::Store)), "{trigger}");
+            raw_exec(&path, "DROP TRIGGER refuse").await;
+            let retried = save(&store, &renamed, &files, all).await;
+            assert_eq!(retried, Some((2, day)), "{trigger}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_stored_choice_fails_a_scanned_show() {
+        let (_dir, path, store) = fresh().await;
+        let ours = numbered_show("Show", &[1]);
+        save(&store, &ours, &[], Some(WantedEpisodes::Everything)).await;
+        raw_exec(&path, "UPDATE shows SET wanted_from = 'soon'").await;
+
+        let read = store.stored_show(tmdb(1)).await;
+        assert!(matches!(read, Err(CoreError::Store)), "{read:?}");
+        for sent in [None, Some(WantedEpisodes::Everything)] {
+            let result = store
+                .save_scanned_show(&ours, &[file(1, 1, "/a")], sent)
+                .await;
+            assert!(matches!(result, Err(CoreError::Store)), "{result:?}");
+            assert_eq!(library_rows(&path, 1).await, [row(1, 1, 0, None)]);
         }
     }
 
