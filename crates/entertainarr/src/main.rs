@@ -12,9 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use entertainarr_core::{
     AccessTokens, Admin, AlbumDownloads, AlbumImports, Artists, Auth, Downloads, EpisodeImports,
-    Error, IMPORT_INTERVAL_SECS, Job, LidarrMigration, LostDownloads, MovieDownloads, MovieImports,
-    MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS, RadarrMigration, Schedule, ScheduleStore,
-    SonarrMigration, Subscriptions, Watching, follow_downloads, hash_password, search_wanted,
+    Error, IMPORT_INTERVAL_SECS, Job, LibraryScan, LidarrMigration, LostDownloads, MovieDownloads,
+    MovieImports, MovieWatching, Movies, Pause, REFRESH_INTERVAL_SECS, RadarrMigration, Schedule,
+    ScheduleStore, SonarrMigration, Subscriptions, Watching, follow_downloads, hash_password,
+    search_wanted,
 };
 use entertainarr_http::router;
 use entertainarr_library::{DiskLibrary, DiskTags};
@@ -262,6 +263,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Lidarr::new()?,
         config.library_music.clone(),
     ));
+    let library_scan = Arc::new(LibraryScan::new(
+        Tmdb::new(&config.tmdb_base_url, config.tmdb_access_token.as_str())?,
+        store.clone(),
+        DiskLibrary::new(config.library_tv.clone()),
+        config.library_tv.clone(),
+    ));
     let lost = LostDownloads::new(store.clone(), lost_client, now);
     let imports = EpisodeImports::new(
         store.clone(),
@@ -332,6 +339,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             sonarr_migration,
             radarr_migration,
             lidarr_migration,
+            library_scan,
             &config.web_dir,
         ),
     )
