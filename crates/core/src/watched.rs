@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::downloads::{Download, Downloads};
 use crate::releases::{Indexer, TorrentClient};
 use crate::shows::{
-    AirDate, Episode, EpisodeNumber, EpisodeStatus, SeasonNumber, ShowStore, TmdbId,
+    AirDate, Episode, EpisodeNumber, EpisodeStatus, SeasonNumber, ShowStore, TmdbId, WantedEpisodes,
 };
 use crate::{Error, Principal, UserId};
 
@@ -174,9 +174,11 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
             .iter()
             .find(|(e, _)| (e.season, e.number) == (season, number))
             .ok_or(Error::UnknownEpisode)?;
+        // Wanted and Left out are equally markable, so the Show's choice is not read.
+        let wanted = WantedEpisodes::Everything;
         if !markable(
             season,
-            EpisodeStatus::of(*in_library, episode.air_date, today),
+            EpisodeStatus::of(*in_library, episode.air_date, today, wanted),
         ) {
             return Err(Error::NotMarkable);
         }
@@ -222,11 +224,16 @@ impl<S: ShowStore, W: WatchedStore, I: Indexer, C: TorrentClient> Watching<S, W,
             .await?
             .ok_or(Error::UnknownShow)?;
         let today = AirDate::from_unix_secs(now).ok_or(Error::Clock)?;
+        // Wanted and Left out are equally markable, so the Show's choice is not read.
+        let wanted = WantedEpisodes::Everything;
         let keys: Vec<Key> = episodes
             .iter()
             .filter(|(e, in_library)| {
                 e.season == season
-                    && markable(e.season, EpisodeStatus::of(*in_library, e.air_date, today))
+                    && markable(
+                        e.season,
+                        EpisodeStatus::of(*in_library, e.air_date, today, wanted),
+                    )
             })
             .map(|(e, _)| (e.season, e.number))
             .collect();
@@ -648,5 +655,17 @@ mod tests {
             unmark_season(&rig, &alice(), 99, 1),
             Err(Error::UnknownShow)
         ));
+    }
+
+    #[test]
+    fn left_out_episodes_can_be_marked_and_are_next() {
+        let store = seeded();
+        let from = AirDate::parse("2024-01-02").expect("date");
+        store.wanted_from.lock().expect("lock").insert(7, from);
+        let rig = rig_with(store, FakeWatched::default(), now);
+        assert_eq!(nexts(&views(&rig, &alice())), [(1, 1)]);
+        mark(&rig, &alice(), 7, k(1, 1)).expect("mark");
+        mark_season(&rig, &bob(), 7, 1).expect("season");
+        assert_eq!(watched(&views(&rig, &bob()))[0], (1, 1));
     }
 }

@@ -13,14 +13,15 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use crate::{
-    AddError, Album, AlbumQuery, AlbumState, AlbumStore, Artist, ArtistStore, ArtistSummary,
-    DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error, Indexer, InfoHash,
-    Job, LastSearch, Library, LibraryPath, LidarrArtist, LidarrMigrationStore, LidarrSource,
-    Metadata, Movie, MovieQuery, MovieSummary, MusicBrainzId, MusicMetadata, Person, PersonSummary,
-    Principal, RadarrMigrationStore, RadarrMovie, RadarrSource, Release, ScheduleStore,
-    SearchOutcome, SeasonNumber, SentDownloadStore, Show, ShowStore, ShowSummary,
+    AddError, AirDate, Album, AlbumQuery, AlbumState, AlbumStore, Artist, ArtistStore,
+    ArtistSummary, DownloadLink, DownloadedFile, Episode, EpisodeNumber, EpisodeQuery, Error,
+    Indexer, InfoHash, Job, LastSearch, Library, LibraryPath, LidarrArtist, LidarrMigrationStore,
+    LidarrSource, Metadata, Movie, MovieQuery, MovieSummary, MusicBrainzId, MusicMetadata, Person,
+    PersonSummary, Principal, RadarrMigrationStore, RadarrMovie, RadarrSource, Release,
+    ScheduleStore, SearchOutcome, SeasonNumber, SentDownloadStore, Show, ShowStore, ShowSummary,
     SonarrMigrationStore, SonarrShow, SonarrSource, TagReader, TmdbId, Torrent, TorrentClient,
-    TorrentSource, TrackTags, TvdbId, TvdbLookup, User, UserId, Username, WatchedStore,
+    TorrentSource, TrackTags, TvdbId, TvdbLookup, User, UserId, Username, WantedEpisodes,
+    WatchedStore,
 };
 
 type Rows = Arc<Mutex<BTreeMap<u32, (ShowSummary, Vec<(Episode, bool)>)>>>;
@@ -85,11 +86,14 @@ impl SentDownloadStore for FakeSentDownloads {
 pub(crate) struct FakeStore {
     pub(crate) rows: Rows,
     pub(crate) searches: Searches,
+    /// A stored Show with no entry wants everything.
+    pub(crate) wanted_from: Arc<Mutex<BTreeMap<u32, AirDate>>>,
     pub(crate) log: Log,
     pub(crate) fail: bool,
     pub(crate) fail_records: bool,
     pub(crate) fail_updates: bool,
     pub(crate) lose_claims: bool,
+    pub(crate) fail_wanted: bool,
     /// Listed by `list_shows` but with no stored Episodes.
     pub(crate) ghosts: Vec<ShowSummary>,
     /// Runs at the start of `show_episodes`.
@@ -169,7 +173,19 @@ impl ShowStore for FakeStore {
         if self.fail {
             return Err(Error::Store);
         }
+        self.wanted_from.lock().expect("lock").remove(&id.get());
         Ok(self.rows.lock().expect("lock").remove(&id.get()).is_some())
+    }
+    async fn wanted_episodes(&self, id: TmdbId) -> Result<Option<WantedEpisodes>, Error> {
+        if self.fail || self.fail_wanted {
+            return Err(Error::Store);
+        }
+        let rows = self.rows.lock().expect("lock");
+        let wanted_from = self.wanted_from.lock().expect("lock");
+        Ok(rows.contains_key(&id.get()).then(|| {
+            let from = wanted_from.get(&id.get()).copied();
+            from.map_or(WantedEpisodes::Everything, WantedEpisodes::AiringFrom)
+        }))
     }
     async fn searches(
         &self,

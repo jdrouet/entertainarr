@@ -203,24 +203,50 @@ pub struct Show {
     pub episodes: Vec<Episode>,
 }
 
-/// Where an Episode stands: in the Library, to look for, or not out yet.
+/// Which Episodes a Show's Subscription wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WantedEpisodes {
+    Everything,
+    AiringFrom(AirDate),
+}
+
+impl WantedEpisodes {
+    /// Whether an Episode with this air date aired too early to be wanted. No air date: `false`.
+    #[must_use]
+    pub fn leaves_out(self, air_date: Option<AirDate>) -> bool {
+        match self {
+            Self::Everything => false,
+            Self::AiringFrom(from) => air_date.is_some_and(|date| date < from),
+        }
+    }
+}
+
+/// Where an Episode stands: in the Library, to look for, not out yet, or Left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpisodeStatus {
     Library,
     Wanted,
     NotAired,
+    LeftOut,
 }
 
 impl EpisodeStatus {
     /// An Episode aired on `today` already counts as aired; one with no air date has not.
     #[must_use]
-    pub fn of(in_library: bool, air_date: Option<AirDate>, today: AirDate) -> Self {
+    pub fn of(
+        in_library: bool,
+        air_date: Option<AirDate>,
+        today: AirDate,
+        wanted: WantedEpisodes,
+    ) -> Self {
         if in_library {
             Self::Library
-        } else if air_date.is_some_and(|date| date <= today) {
-            Self::Wanted
-        } else {
+        } else if air_date.is_none_or(|date| date > today) {
             Self::NotAired
+        } else if wanted.leaves_out(air_date) {
+            Self::LeftOut
+        } else {
+            Self::Wanted
         }
     }
 }
@@ -331,6 +357,14 @@ pub trait ShowStore: Send + Sync + 'static {
         &self,
         id: TmdbId,
     ) -> impl Future<Output = Result<Option<Vec<(Episode, bool)>>, Error>> + Send;
+    /// `None` if the Show is not stored.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read or holds an unreadable date.
+    fn wanted_episodes(
+        &self,
+        id: TmdbId,
+    ) -> impl Future<Output = Result<Option<WantedEpisodes>, Error>> + Send;
     /// Removes the Show and its Episodes only; `false` for an unknown id.
     ///
     /// # Errors
@@ -990,7 +1024,28 @@ mod tests {
         ] {
             let air_date = air_date.map(date);
             assert_eq!(
-                EpisodeStatus::of(in_library, air_date, today),
+                EpisodeStatus::of(in_library, air_date, today, WantedEpisodes::Everything),
+                expected,
+                "{in_library} {air_date:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn episode_aired_before_the_shows_date_is_left_out() {
+        let today = date("2024-06-15");
+        let wanted = WantedEpisodes::AiringFrom(date("2024-06-10"));
+        for (in_library, air_date, expected) in [
+            (false, Some("2024-06-09"), EpisodeStatus::LeftOut),
+            (false, Some("2024-06-10"), EpisodeStatus::Wanted),
+            (false, Some("2024-06-15"), EpisodeStatus::Wanted),
+            (false, Some("2024-06-16"), EpisodeStatus::NotAired),
+            (false, None, EpisodeStatus::NotAired),
+            (true, Some("2024-06-09"), EpisodeStatus::Library),
+        ] {
+            let air_date = air_date.map(date);
+            assert_eq!(
+                EpisodeStatus::of(in_library, air_date, today, wanted),
                 expected,
                 "{in_library} {air_date:?}"
             );
