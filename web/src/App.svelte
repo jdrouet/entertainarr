@@ -3,6 +3,7 @@
   import Albums from './Albums.svelte'
   import Artists from './Artists.svelte'
   import Episodes from './Episodes.svelte'
+  import LibraryScan from './LibraryScan.svelte'
   import LidarrMigration from './LidarrMigration.svelte'
   import Movies from './Movies.svelte'
   import Shows from './Shows.svelte'
@@ -16,6 +17,7 @@
   const sonarr = location.pathname === '/sonarr'
   const radarr = location.pathname === '/radarr'
   const lidarr = location.pathname === '/lidarr'
+  const libraryScan = location.pathname === '/library-scan'
   const shows = location.pathname === '/shows'
   const movies = location.pathname === '/movies'
   const artists = location.pathname === '/artists'
@@ -128,6 +130,13 @@
       <LidarrMigration />
     {:else}
       <h1>Only the Admin can migrate from lidarr.</h1>
+      <a href="/">Back to home</a>
+    {/if}
+  {:else if me !== null && libraryScan}
+    {#if me.admin}
+      <LibraryScan />
+    {:else}
+      <h1>Only the Admin can scan the Library.</h1>
       <a href="/">Back to home</a>
     {/if}
   {:else if me !== null && shows}
