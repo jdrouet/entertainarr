@@ -475,8 +475,13 @@ mod tests {
     use std::task::{Context, Waker};
 
     use crate::block_on;
-    use crate::fakes::{FakeClient, FakeIndexer, FakeStore, hash};
-    use crate::{CountryCode, DownloadLink, Episode, Release};
+    use crate::fakes::{
+        FakeClient, FakeFolders, FakeIndexer, FakeMetadata, FakeStore, admin, hash,
+    };
+    use crate::{
+        ConfirmFolder, CountryCode, DownloadLink, Episode, LibraryScan, Release, Show, ShowFolder,
+        TvdbId,
+    };
 
     const NOW: i64 = 1_718_452_800;
 
@@ -846,6 +851,42 @@ mod tests {
         block_on(task).expect("run");
         assert_eq!(added(&rig), [hash(2)]);
         assert_eq!(log(&rig), ["claim", "claim", "add"]);
+    }
+
+    #[test]
+    fn confirmed_episode_is_not_sent_by_a_running_search() {
+        let rig = rig();
+        offer_both(&rig);
+        let task = block_on(rig.downloads.search(show_id()))
+            .expect("search")
+            .expect("started");
+        let show = Show {
+            summary: summary("Breaking Bad"),
+            episodes: two_wanted().into_iter().map(|(e, _)| e).collect(),
+        };
+        let metadata = FakeMetadata {
+            shows: Arc::new(Mutex::new(vec![show])),
+            tvdb: BTreeMap::from([(80, 7)]),
+            ..FakeMetadata::default()
+        };
+        let folder = ShowFolder {
+            files: vec!["S01E01.mkv".into()],
+            tvdb_id: TvdbId::new(80),
+        };
+        let folders = FakeFolders {
+            rows: vec![("bb".into(), Ok(folder))],
+            ..FakeFolders::default()
+        };
+        let scan = LibraryScan::new(metadata, rig.store.clone(), folders, "/tv".into(), now);
+        let request = ConfirmFolder {
+            folder: "bb",
+            files_seen: 1,
+            show: show_id(),
+            new_episodes_only: None,
+        };
+        block_on(scan.confirm(&admin(), &request)).expect("confirm");
+        block_on(task).expect("run");
+        assert_eq!(added(&rig), [hash(2)]);
     }
 
     #[test]

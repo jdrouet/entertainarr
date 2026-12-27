@@ -2808,7 +2808,7 @@ mod tests {
             down: Arc::clone(metadata_down),
         };
         let root = PathBuf::from("/scan-library");
-        LibraryScan::new(metadata, shows.clone(), folders.clone(), root)
+        LibraryScan::new(metadata, shows.clone(), folders.clone(), root, || 1_000_000)
     }
 
     #[expect(clippy::too_many_lines, reason = "the fixture wires every fake once")]

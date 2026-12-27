@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::imports::{VIDEO_EXTENSIONS, is_sample, known_extension};
 use crate::shows::show_by_tvdb;
 use crate::{
-    EpisodeNumber, Error, Metadata, Principal, SeasonNumber, Show, ShowSummary, ShowsByYear,
-    TmdbId, TvdbId, TvdbLookup, WantedEpisodes, library_file,
+    AirDate, EpisodeNumber, Error, Metadata, Principal, SeasonNumber, Show, ShowSummary,
+    ShowsByYear, TmdbId, TvdbId, TvdbLookup, WantedEpisodes, library_file,
 };
 
 /// The longest range written without an `E`, where the number may be a resolution instead.
@@ -450,6 +450,18 @@ pub struct ScannedFolder {
     pub outcome: FolderOutcome,
 }
 
+/// The Admin's answer for one scanned folder.
+#[derive(Debug)]
+pub struct ConfirmFolder<'a> {
+    pub folder: &'a str,
+    /// The number of videos the scan showed.
+    pub files_seen: usize,
+    /// The Show the scan showed.
+    pub show: TmdbId,
+    /// `None` for a Show shown as subscribed to: it never subscribes.
+    pub new_episodes_only: Option<bool>,
+}
+
 /// The Admin's scan of the TV Library folder, one Show per folder.
 #[derive(Debug)]
 pub struct LibraryScan<M, S, F> {
@@ -457,6 +469,7 @@ pub struct LibraryScan<M, S, F> {
     store: S,
     folders: F,
     library: PathBuf,
+    now: fn() -> i64,
 }
 
 impl<M, S, F> LibraryScan<M, S, F>
@@ -467,12 +480,13 @@ where
 {
     /// `library` is `library.tv`, the folder `folders` reads.
     #[must_use]
-    pub fn new(metadata: M, store: S, folders: F, library: PathBuf) -> Self {
+    pub fn new(metadata: M, store: S, folders: F, library: PathBuf, now: fn() -> i64) -> Self {
         Self {
             metadata,
             store,
             folders,
             library,
+            now,
         }
     }
 
@@ -506,6 +520,53 @@ where
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)
+    }
+
+    /// Saves the Show of one scanned folder, from the files it holds now.
+    ///
+    /// # Errors
+    /// `Forbidden` for a User, before anything is read. [`Error::ScanRefused`] if the folder is
+    /// missing or unreadable, holds fewer videos or matches another Show than the scan showed, or
+    /// its Show is not subscribed to and no choice is given. `Clock` if the clock is out of range,
+    /// or a metadata or store error.
+    pub async fn confirm(
+        &self,
+        by: &Principal,
+        request: &ConfirmFolder<'_>,
+    ) -> Result<SavedShow, Error> {
+        by.authorize_admin()?;
+        let name = request.folder;
+        // The folder port joins the name to its root as it is, so nothing else may get through.
+        let part = Path::new(name).components().next();
+        if part != Some(Component::Normal(OsStr::new(name))) {
+            return Err(Error::ScanRefused(ScanRefusal::FolderMissing));
+        }
+        let wanted = match request.new_episodes_only {
+            Some(true) => {
+                let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
+                Some(WantedEpisodes::AiringFrom(today))
+            }
+            Some(false) => Some(WantedEpisodes::Everything),
+            None => None,
+        };
+        let folder = self.folders.read(OsStr::new(name)).await?;
+        if video_count(&folder) < request.files_seen {
+            return Err(Error::ScanRefused(ScanRefusal::FewerFiles));
+        }
+        let show = self
+            .match_folder(name, folder.tvdb_id)
+            .await?
+            .filter(|show| show.summary.id == request.show)
+            .ok_or(Error::ScanRefused(ScanRefusal::MatchChanged))?;
+        // The store skips the Episodes already in the Library, so the choice needs none of them.
+        let add: Vec<_> = choose_files(&self.library, &[(name, &folder)], &show, &[])
+            .into_iter()
+            .flat_map(|files| files.add)
+            .collect();
+        self.store
+            .save_scanned_show(&show, &add, wanted)
+            .await?
+            .ok_or(Error::ScanRefused(ScanRefusal::NotSubscribed))
     }
 
     /// The folder with its Show, or its row when it has none.
@@ -559,7 +620,10 @@ where
                 found = self.metadata.show(id).await?;
             }
         }
-        Ok(found)
+        Ok(found.map(|mut show| {
+            show.episodes.retain(|e| e.season.get() != 0);
+            show
+        }))
     }
 
     /// The rows of all the folders of one Show.
@@ -606,7 +670,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::fakes::{FakeFolders, FakeMetadata, FakeStore, admin, alice};
+    use crate::fakes::{FakeFolders, FakeMetadata, FakeStore, admin, alice, clock, set_clock};
     use crate::{AirDate, Episode, ShowStore, block_on};
 
     #[test]
@@ -970,15 +1034,73 @@ mod tests {
         }
     }
 
+    fn library_scan(
+        metadata: &FakeMetadata,
+        store: &FakeStore,
+        folders: &FakeFolders,
+    ) -> LibraryScan<FakeMetadata, FakeStore, FakeFolders> {
+        let (metadata, store, folders) = (metadata.clone(), store.clone(), folders.clone());
+        LibraryScan::new(metadata, store, folders, PathBuf::from("/data/tv"), clock)
+    }
+
     fn scan(
         metadata: &FakeMetadata,
         store: &FakeStore,
         folders: &FakeFolders,
         by: &Principal,
     ) -> Result<Vec<ScannedFolder>, String> {
-        let (metadata, store, folders) = (metadata.clone(), store.clone(), folders.clone());
-        let scan = LibraryScan::new(metadata, store, folders, PathBuf::from("/data/tv"));
+        let scan = library_scan(metadata, store, folders);
         block_on(scan.scan(by)).map_err(|error| error.to_string())
+    }
+
+    /// Confirms as the Admin.
+    fn confirm(
+        metadata: &FakeMetadata,
+        store: &FakeStore,
+        folders: &FakeFolders,
+        request: &ConfirmFolder<'_>,
+    ) -> Result<SavedShow, String> {
+        let scan = library_scan(metadata, store, folders);
+        block_on(scan.confirm(&admin(), request)).map_err(|error| error.to_string())
+    }
+
+    fn request(
+        folder: &str,
+        files_seen: usize,
+        show: u32,
+        only: Option<bool>,
+    ) -> ConfirmFolder<'_> {
+        ConfirmFolder {
+            folder,
+            files_seen,
+            show: TmdbId::new(show).expect("id"),
+            new_episodes_only: only,
+        }
+    }
+
+    /// Every Show row, path and choice of the store.
+    fn state(store: &FakeStore) -> impl PartialEq + std::fmt::Debug + use<> {
+        (
+            store.rows.lock().expect("lock").clone(),
+            store.paths.lock().expect("lock").clone(),
+            store.wanted_from.lock().expect("lock").clone(),
+        )
+    }
+
+    fn paths(store: &FakeStore) -> Vec<(u16, u16, String)> {
+        let paths = store.paths.lock().expect("lock");
+        let paths = paths.iter();
+        paths
+            .map(|((_, season, number), path)| (season.get(), number.get(), path.clone()))
+            .collect()
+    }
+
+    fn log(store: &FakeStore) -> Vec<&'static str> {
+        store.log.lock().expect("lock").clone()
+    }
+
+    fn refused(refusal: ScanRefusal) -> Result<SavedShow, String> {
+        Err(Error::ScanRefused(refusal).to_string())
     }
 
     /// Each folder's name, file count, and Show id or reason to check it.
@@ -1338,20 +1460,185 @@ mod tests {
     #[test]
     fn scan_sends_nothing_to_the_store() {
         let store = subscribed();
-        let state = || {
-            (
-                store.rows.lock().expect("lock").clone(),
-                store.paths.lock().expect("lock").clone(),
-                store.wanted_from.lock().expect("lock").clone(),
-            )
-        };
-        let before = state();
+        let before = state(&store);
         let folders = folders([
             ("the_wire_2002", holding(0, &["S01E03.mkv"])),
             ("Fallout_2024", holding(0, &["S01E01.mkv"])),
         ]);
         scan(&metadata(), &store, &folders, &admin()).expect("scan");
-        assert_eq!(*store.log.lock().expect("lock"), [""; 0]);
-        assert_eq!(state(), before);
+        assert_eq!(log(&store), [""; 0]);
+        assert_eq!(state(&store), before);
+    }
+
+    #[test]
+    fn user_cannot_confirm() {
+        let folders = folders([("the_wire_2002", holding(80, &["S01E01.mkv"]))]);
+        let (metadata, store) = (metadata(), FakeStore::default());
+        let scan = library_scan(&metadata, &store, &folders);
+        let got = block_on(scan.confirm(&alice(), &request("the_wire_2002", 1, 8, Some(true))));
+        assert!(matches!(got, Err(Error::Forbidden)), "{got:?}");
+        assert_eq!(folders.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(asked(&metadata), []);
+        assert_eq!(*metadata.finds.lock().expect("lock"), []);
+        assert_eq!(*metadata.calls.lock().expect("lock"), []);
+        assert_eq!(log(&store), [""; 0]);
+    }
+
+    #[test]
+    fn folder_name_that_is_not_one_component_reads_no_folder() {
+        for name in ["", "..", ".", "../x", "a/b", "/abs", "a/", "./a"] {
+            let folders = folders([(name, holding(80, &["S01E01.mkv"]))]);
+            let request = request(name, 1, 8, Some(false));
+            let got = confirm(&metadata(), &FakeStore::default(), &folders, &request);
+            assert_eq!(got, refused(ScanRefusal::FolderMissing), "{name}");
+            assert_eq!(folders.calls.load(Ordering::SeqCst), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_dot_named_folder_can_be_confirmed() {
+        let hack = summary(9, ".hack//SIGN", "2002-04-04");
+        let metadata = FakeMetadata {
+            results: vec![hack.clone()],
+            shows: Arc::new(Mutex::new(vec![show(hack, &[(1, 1, 3)])])),
+            ..FakeMetadata::default()
+        };
+        let folders = folders([(".hack_sign_2002", holding(0, &["S01E01.mkv"]))]);
+        let store = FakeStore::default();
+        let request = request(".hack_sign_2002", 1, 9, Some(false));
+        confirm(&metadata, &store, &folders, &request).expect("confirm");
+        let path = "/data/tv/.hack_sign_2002/S01E01.mkv".to_owned();
+        assert_eq!(paths(&store), [(1, 1, path)]);
+    }
+
+    #[test]
+    fn confirm_saves_the_files_listed_now() {
+        let files = ["S01E01.mkv", "S01E02.mkv", "show.nfo"];
+        for files_seen in [1, 2] {
+            let folders = folders([("the_wire_2002", holding(0, &files))]);
+            let store = FakeStore::default();
+            let request = request("the_wire_2002", files_seen, 7, Some(false));
+            let got = confirm(&metadata(), &store, &folders, &request);
+            let wanted = WantedEpisodes::Everything;
+            assert_eq!(got, Ok(SavedShow { added: 2, wanted }), "{files_seen}");
+            let path = |number| format!("/data/tv/the_wire_2002/S01E0{number}.mkv");
+            assert_eq!(paths(&store), [(1, 1, path(1)), (1, 2, path(2))]);
+        }
+    }
+
+    #[test]
+    fn fewer_files_than_shown_saves_nothing() {
+        let files = ["S01E01.mkv", "S01E02.mkv", "show.nfo", "poster.jpg"];
+        let folders = folders([("the_wire_2002", holding(80, &files))]);
+        let (metadata, store) = (metadata(), FakeStore::default());
+        let request = request("the_wire_2002", 3, 8, Some(false));
+        let got = confirm(&metadata, &store, &folders, &request);
+        assert_eq!(got, refused(ScanRefusal::FewerFiles));
+        assert_eq!(log(&store), [""; 0]);
+        assert_eq!(asked(&metadata), []);
+        assert_eq!(*metadata.finds.lock().expect("lock"), []);
+        assert_eq!(*metadata.calls.lock().expect("lock"), []);
+    }
+
+    #[test]
+    fn another_match_than_the_one_shown_saves_nothing() {
+        for (name, tvdb_id) in [("the_wire_2002", 80), ("Nothing_1999", 0)] {
+            let folders = folders([(name, holding(tvdb_id, &["S01E01.mkv"]))]);
+            let store = FakeStore::default();
+            let request = request(name, 1, 7, Some(false));
+            let got = confirm(&metadata(), &store, &folders, &request);
+            assert_eq!(got, refused(ScanRefusal::MatchChanged), "{name}");
+            assert_eq!(log(&store), [""; 0], "{name}");
+            assert_eq!(state(&store), state(&FakeStore::default()), "{name}");
+        }
+    }
+
+    #[test]
+    fn new_episodes_only_uses_todays_date() {
+        let folders = folders([("the_wire_2002", holding(0, &[]))]);
+        let today = WantedEpisodes::AiringFrom(AirDate::parse("2024-06-15").expect("date"));
+        for (only, wanted) in [(true, today), (false, WantedEpisodes::Everything)] {
+            set_clock(1_718_452_800);
+            let store = FakeStore::default();
+            let request = request("the_wire_2002", 0, 7, Some(only));
+            let got = confirm(&metadata(), &store, &folders, &request);
+            assert_eq!(got, Ok(SavedShow { added: 0, wanted }), "{only}");
+            let id = TmdbId::new(7).expect("id");
+            let stored = block_on(store.wanted_episodes(id)).expect("wanted");
+            assert_eq!(stored, Some(wanted), "{only}");
+        }
+        set_clock(i64::MAX);
+        let store = FakeStore::default();
+        let only = request("the_wire_2002", 0, 7, Some(true));
+        let got = confirm(&metadata(), &store, &folders, &only);
+        assert_eq!(got, Err(Error::Clock.to_string()));
+        assert_eq!(log(&store), [""; 0]);
+        let every = request("the_wire_2002", 0, 7, Some(false));
+        confirm(&metadata(), &store, &folders, &every).expect("no date needed");
+    }
+
+    #[test]
+    fn a_special_is_not_saved() {
+        let folders = folders([("the_wire_2002", holding(0, &["S00E01.mkv", "S01E01.mkv"]))]);
+        let store = FakeStore::default();
+        let request = request("the_wire_2002", 2, 7, Some(false));
+        let got = confirm(&metadata(), &store, &folders, &request);
+        let rows = store.rows.lock().expect("lock");
+        assert!(rows[&7].1.iter().all(|(e, _)| e.season.get() != 0));
+        assert_eq!(got.map(|saved| saved.added), Ok(1));
+    }
+
+    #[test]
+    fn a_subscribed_show_keeps_its_choice_and_paths() {
+        let files = ["a S01E01.mkv", "b S01E01.mkv", "S01E02.mkv", "S01E03.mkv"];
+        let folders = folders([("the_wire_2002", holding(0, &files))]);
+        let path = |file| format!("/data/tv/the_wire_2002/{file}");
+        let kept = [(1, 1, path("b S01E01.mkv")), (1, 3, path("S01E03.mkv"))];
+        let wanted = airing();
+        for only in [None, Some(false), Some(true)] {
+            let store = subscribed_airing();
+            let request = request("the_wire_2002", 4, 7, only);
+            for added in [1, 0] {
+                let got = confirm(&metadata(), &store, &folders, &request);
+                assert_eq!(got, Ok(SavedShow { added, wanted }), "{only:?}");
+                assert_eq!(paths(&store), kept, "{only:?}");
+                let stored = block_on(store.wanted_episodes(request.show)).expect("wanted");
+                assert_eq!(stored, Some(wanted), "{only:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_show_no_longer_subscribed_is_refused_without_a_choice() {
+        let folders = folders([("the_wire_2002", holding(0, &["S01E01.mkv"]))]);
+        let store = FakeStore::default();
+        let request = request("the_wire_2002", 1, 7, None);
+        let got = confirm(&metadata(), &store, &folders, &request);
+        assert_eq!(got, refused(ScanRefusal::NotSubscribed));
+        assert_eq!(state(&store), state(&FakeStore::default()));
+    }
+
+    #[test]
+    fn confirm_passes_errors_on() {
+        type Setup = fn(&mut FakeMetadata, &mut FakeStore);
+        let fine: Setup = |_, _| {};
+        let read = |refusal| (Err(refusal), fine, Error::ScanRefused(refusal));
+        let rows: [(Answer, Setup, Error); 6] = [
+            read(ScanRefusal::LibraryMissing),
+            read(ScanRefusal::LibraryUnreadable),
+            read(ScanRefusal::FolderMissing),
+            read(ScanRefusal::FolderUnreadable),
+            (holding(0, &[]), |m, _| m.fail = true, Error::Metadata),
+            (holding(0, &[]), |_, s| s.fail = true, Error::Store),
+        ];
+        for (answer, setup, error) in rows {
+            let (mut metadata, mut store) = (metadata(), FakeStore::default());
+            setup(&mut metadata, &mut store);
+            let folders = folders([("the_wire_2002", answer)]);
+            let request = request("the_wire_2002", 0, 7, Some(false));
+            let got = confirm(&metadata, &store, &folders, &request);
+            assert_eq!(got, Err(error.to_string()));
+            assert_eq!(state(&store), state(&FakeStore::default()), "{error}");
+        }
     }
 }
