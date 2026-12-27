@@ -5,6 +5,8 @@
     expect(clippy::expect_used, reason = "a failed expect is the test failure")
 )]
 
+mod nfo;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufReader, Read};
@@ -12,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use entertainarr_core::{
-    Error, Library, LibraryPath, ScanRefusal, ShowFolder, ShowFolders, TagReader, TrackTags,
+    Error, Library, LibraryPath, ScanRefusal, ShowFolder, ShowFolders, TagReader, TrackTags, TvdbId,
 };
 use lofty::config::ParseOptions;
 use lofty::prelude::{Accessor, TaggedFileExt};
@@ -23,6 +25,7 @@ const NOT_A_FILE: &str = "the download's file is not a regular file";
 const MISSING_ROOT: &str = "the Library folder is missing";
 const INTERRUPTED: &str = "the copy was interrupted";
 const TAGS_INTERRUPTED: &str = "the tag read was interrupted";
+const NFO_LIMIT: u64 = 256 * 1024;
 
 /// The Library folder; it must already exist.
 #[derive(Debug, Clone)]
@@ -105,7 +108,24 @@ fn read_blocking(root: &Path, name: &OsStr) -> Result<ShowFolder, ScanRefusal> {
         Err(_) => return Err(ScanRefusal::FolderUnreadable),
     }
     let files = files_below(&folder).map_err(|_| ScanRefusal::FolderUnreadable)?;
-    Ok(ShowFolder { files })
+    let tvdb_id = nfo_id(&folder);
+    Ok(ShowFolder { files, tvdb_id })
+}
+
+/// Any problem with the file means no id: the title can still match the folder.
+fn nfo_id(folder: &Path) -> Option<TvdbId> {
+    let path = folder.join("tvshow.nfo");
+    regular_file(&path).ok()?;
+    let mut limited = File::open(path).ok()?.take(NFO_LIMIT);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut text = text.as_ref();
+    // A read stopped by the limit may end inside a number.
+    if limited.limit() == 0 {
+        text = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    }
+    nfo::tvdb_id(text)
 }
 
 /// Paths relative to `folder`, without links, dot-named folders or `._` sidecar files.
@@ -781,6 +801,79 @@ mod tests {
         if fs::symlink_metadata(fx.root.join("Show")).is_err() {
             let read = fx.library.read(OsStr::new("Show")).await;
             assert_eq!(refusal(read), ScanRefusal::FolderUnreadable, "behind");
+        }
+    }
+
+    async fn read_show(library: &DiskLibrary) -> ShowFolder {
+        library.read(OsStr::new("Show")).await.expect("read")
+    }
+
+    const NFO: &[u8] = br#"<uniqueid type="tvdb">121361</uniqueid>"#;
+
+    #[tokio::test]
+    async fn the_folder_nfo_gives_the_tvdb_id() {
+        let latin_1 = [b"<title>Caf\xe9</title>".as_slice(), NFO].concat();
+        let long = [NFO, &vec![b' '; 300 * 1024]].concat();
+        let url = b"https://www.thetvdb.com/?tab=series&id=121361";
+        let last = [&vec![b' '; 256 * 1024 - NFO.len()], NFO].concat();
+        let rows: [(&str, &[u8]); 5] = [
+            ("plain", NFO),
+            ("latin-1", &latin_1),
+            ("long", &long),
+            ("URL, no newline", url),
+            ("ends at the limit", &last),
+        ];
+        for (row, nfo) in rows {
+            let fx = Fixture::new();
+            put(&fx.root, "Show/a.mkv");
+            fs::write(fx.root.join("Show/tvshow.nfo"), nfo).expect("nfo");
+            let id = read_show(&fx.library).await.tvdb_id;
+            assert_eq!(id, TvdbId::new(121_361), "{row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_nfo_gives_no_id() {
+        let utf_16: Vec<u8> = NFO.iter().flat_map(|byte| [*byte, 0]).collect();
+        let late = [&vec![b' '; 256 * 1024], NFO].concat();
+        let url = b"thetvdb.com/?tab=series&id=121361";
+        // The limit falls after the second digit.
+        let cut = [&vec![b' '; 256 * 1024 - (url.len() - 4)], url.as_slice()].concat();
+        let rows = "absent nested link directory locked utf-16 late cut";
+        for row in rows.split(' ') {
+            let fx = Fixture::new();
+            put(&fx.root, "Show/Season 01/a.mkv");
+            let nfo = fx.root.join("Show/tvshow.nfo");
+            let write = |path: &Path, bytes: &[u8]| fs::write(path, bytes).expect("nfo");
+            let mut locked = None;
+            match row {
+                "nested" => write(&fx.root.join("Show/Season 01/tvshow.nfo"), NFO),
+                "link" => {
+                    write(&fx.source, NFO);
+                    symlink(&fx.source, &nfo).expect("link");
+                }
+                "directory" => fs::create_dir(&nfo).expect("directory"),
+                "locked" => {
+                    write(&nfo, NFO);
+                    locked = lock(nfo.clone());
+                    if locked.is_none() {
+                        continue;
+                    }
+                }
+                "utf-16" => write(&nfo, &utf_16),
+                "late" => write(&nfo, &late),
+                "cut" => write(&nfo, &cut),
+                _ => {}
+            }
+            let read = fx.library.read(OsStr::new("Show")).await.expect(row);
+            assert_eq!(read.tvdb_id, None, "{row}");
+            assert!(
+                read.files.contains(&PathBuf::from("Season 01/a.mkv")),
+                "{row}"
+            );
+            let in_folder = usize::from(!matches!(row, "absent" | "link" | "directory"));
+            assert_eq!(read.files.len(), 1 + in_folder, "{row}");
+            drop(locked);
         }
     }
 

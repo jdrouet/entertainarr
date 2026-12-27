@@ -66,8 +66,8 @@ pub use releases::{
 pub use schedule::{Job, Schedule, ScheduleStore};
 pub use shows::{
     AirDate, CountryCode, Episode, EpisodeNumber, EpisodeStatus, LastSearch, Metadata,
-    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, Subscribed, Subscriptions, TmdbId,
-    TvdbId, TvdbLookup, WantedEpisodes,
+    SearchOutcome, SeasonNumber, Show, ShowStore, ShowSummary, ShowsByYear, Subscribed,
+    Subscriptions, TmdbId, TvdbId, TvdbLookup, WantedEpisodes,
 };
 pub use sonarr_migration::{
     MigrationRequest, NotMigrated, PathMapping, SonarrFile, SonarrMigration, SonarrMigrationReport,

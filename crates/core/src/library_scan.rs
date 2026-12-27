@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::{EpisodeNumber, Error, SeasonNumber};
+use crate::{EpisodeNumber, Error, SeasonNumber, TvdbId};
 
 /// The longest range written without an `E`, where the number may be a resolution instead.
 const BARE_RANGE_MAX: u16 = 50;
@@ -163,6 +163,8 @@ pub enum ScanRefusal {
 pub struct ShowFolder {
     /// Relative to the folder, in no set order.
     pub files: Vec<PathBuf>,
+    /// The id the folder's `tvshow.nfo` gives, if it can be read.
+    pub tvdb_id: Option<TvdbId>,
 }
 
 /// Port that reads the Show folders of the TV Library folder, changing nothing.
