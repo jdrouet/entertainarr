@@ -135,8 +135,10 @@ A failed folder does not stop the run, except on 401 and 403. The report shows t
 | `not_subscribed` | `Someone unsubscribed from it since the scan. Scan again.` |
 | `missing`, `unreadable` | The scan's alert text. |
 | 502 (TMDB) | `TMDB is not responding. Try again later.` |
-| 403 | `Only the Admin can save Shows.` The run stops, and the rows not sent are listed with the same text. |
+| 403 | `Only the Admin can save Shows.` The run stops, and the rows not sent are listed with the same text. The sentence below applies to these lines too. |
 | Cut, network, other status or a malformed body | `No answer. It may have been saved. Scan again to see.` |
+
+A Not saved line gets one more sentence after its text, `Another folder of this Show was saved with Everything, so Episodes in this one may be Wanted and downloaded.`, when another folder of the same Show was saved in this run and the server's answer says Everything. It applies whatever the reason, including to the rows not sent after a 403. The reason is that with Everything, each aired Episode that is not in the Library is Wanted, so an Episode that is only in the folder not saved can be downloaded.
 
 `not_subscribed` exists because the Admin saw no choice for that row: saving it would bring back a Subscription someone just removed, with a choice nobody made. Files added since the scan, with the same match, are not a refusal: the report shows the real count. Fewer files than the page showed are a refusal, because a network mount that lists only some files would make the others Wanted. The server uses the count sent only for this check.
 
@@ -191,7 +193,7 @@ Fields only. The architect names and shapes them.
 4. Each listed-file reason shows its text. A response with 5,000 listed files in one folder renders one closed `<details>`, and Save selected Shows is still reachable by keyboard.
 5. Two folders for one Show follow the section above: subscribed to, they form one group in one section; not subscribed to, both are under To check.
 6. Save sends one request at a time, in page order, only for checked folders, with the folder, the file count, the TMDB id and the choice shown for its Show. During the run the rows are disabled, and both buttons are `aria-disabled` and ignore clicks.
-7. One refused row among several leaves the others saved. The report lists it under Not saved with its reason, and focus is on the Report h2.
+7. One refused row among several leaves the others saved. The report lists it under Not saved with its reason, followed by the sentence of "Save states" when a folder of the same Show was saved with Everything, and focus is on the Report h2.
 8. A 401 during a run sends no further request and opens the sign-in page. A 403 sends no further request and lists the unsent rows as not saved.
 9. Each refused or failed scan shows its alert, no review, and focus on the scan button. Scanning again works.
 10. At 320px nothing scrolls sideways, and every control works by keyboard.
