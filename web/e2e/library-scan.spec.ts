@@ -26,11 +26,17 @@ function listed(path: string, reason: string, numbers: number[] = [], more = 0) 
   return { path, reason, episodes: numbers.map((number) => ({ season: 1, number })), more }
 }
 
+function suggestion(path: string, number: number, other: number, on_tmdb = true) {
+  const episode = (number: number) => ({ season: 1, number })
+  return { path, number: episode(number), on_tmdb, suggested: episode(other) }
+}
+
 type Options = {
   files?: number
   add?: number
   newOnly?: boolean
   listed?: ReturnType<typeof listed>[]
+  suggested?: ReturnType<typeof suggestion>[]
 }
 
 function matched(folder: string, s: ReturnType<typeof show>, o: Options = {}) {
@@ -42,6 +48,7 @@ function matched(folder: string, s: ReturnType<typeof show>, o: Options = {}) {
       new_episodes_only: o.newOnly ?? null,
       episodes_to_add: o.add ?? 1,
       listed: o.listed ?? [],
+      suggested: o.suggested ?? [],
     },
     to_check: null,
   }
@@ -487,6 +494,57 @@ test('a file with another title has its own list and is not called unused', asyn
   await expect(rows(page, 'Nothing to add').locator('details')).toHaveCount(1)
 })
 
+const suggestionNote =
+  'Some files have the title of another Episode than the one they are numbered as. This page lists the suggested Episode of each, but a suggestion does not change what is saved: check these files before you save.'
+
+test('a file with the title of another Episode is listed with the suggested one', async ({
+  page,
+}) => {
+  const group = show(2, 'B')
+  await scanned(
+    page,
+    matched('a', show(1, 'A'), {
+      listed: [listed('one.mkv', 'other_title', [4]), listed('two.mkv', 'not_on_tmdb', [11])],
+      suggested: [suggestion('two.mkv', 11, 4, false), suggestion('one.mkv', 4, 5)],
+    }),
+    matched('b1', group, { suggested: [suggestion('b1.mkv', 1, 2)] }),
+    matched('b2', group),
+    matched('b3', group, { suggested: [suggestion('b3.mkv', 3, 10)] }),
+    matched('c', show(3, 'C'), { add: 0, newOnly: true, suggested: [suggestion('c.mkv', 2, 1)] }),
+    matched('d', show(4, 'D')),
+  )
+
+  await expect(page.locator('summary')).toHaveText([
+    '2 files with a suggested Episode in a',
+    '1 file not fully used in a',
+    '1 file matched by number with another title in a',
+    '1 file with a suggested Episode in b1',
+    '1 file with a suggested Episode in b3',
+    '1 file with a suggested Episode in c',
+  ])
+  const lines = (i: number) => page.locator('details').nth(i).locator('li')
+  await expect(lines(0)).toHaveText([
+    'two.mkv: numbered S01E11, which is not on TMDB, suggested S01E04.',
+    'one.mkv: numbered S01E04, suggested S01E05.',
+  ])
+  await expect(lines(3)).toHaveText(['b1.mkv: numbered S01E01, suggested S01E02.'])
+  await expect(lines(4)).toHaveText(['b3.mkv: numbered S01E03, suggested S01E10.'])
+  await expect(lines(5)).toHaveText(['c.mkv: numbered S01E02, suggested S01E01.'])
+  await expect(page.locator('details[open]')).toHaveCount(0)
+  await expect(page.getByText(suggestionNote, { exact: true })).toHaveCount(1)
+})
+
+test('a suggestion under Nothing to add is listed without the paragraph', async ({ page }) => {
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('c', show(3, 'C'), { add: 0, newOnly: true, suggested: [suggestion('c.mkv', 2, 1)] }),
+  )
+
+  await expect(page.getByText(suggestionNote, { exact: true })).toHaveCount(0)
+  await expect(page.locator('summary')).toHaveText(['1 file with a suggested Episode in c'])
+})
+
 test('a long list of files stays closed until the keyboard opens it', async ({ page }) => {
   const files = Array.from({ length: 5000 }, (_, i) =>
     listed(`file ${String(i + 1)}.mkv`, 'other_title', [1]),
@@ -571,6 +629,9 @@ test('a running scan removes the last answer and ignores a second one', async ({
 test('a failed scan shows one alert and the next scan works', async ({ page }) => {
   const good = matched('a', show(1, 'A'), { listed: [listed('x.mkv', 'extra', [1])] })
   const unmatched = toCheck('b', 'no_match')
+  const other = suggestion('x.mkv', 1, 2)
+  const suggesting = (item: object) =>
+    answer({ ...good, match: { ...good.match, suggested: [item] } })
   const status =
     (code: number, reason = 'x'): Answer =>
     (route) =>
@@ -632,6 +693,15 @@ test('a failed scan shows one alert and the next scan works', async ({ page }) =
       answer({ ...good, match: { ...good.match, listed: [listed('x', 'other_title')] } }),
       failed,
     ],
+    [
+      'no suggested files',
+      answer({ ...good, match: { ...good.match, suggested: undefined } }),
+      failed,
+    ],
+    ['suggestion with on_tmdb as text', suggesting({ ...other, on_tmdb: 'false' }), failed],
+    ['suggestion without its number', suggesting({ ...other, number: null }), failed],
+    ['suggestion without the other Episode', suggesting({ ...other, suggested: null }), failed],
+    ['suggestion with a number as path', suggesting({ ...other, path: 42 }), failed],
     ['no match without a count', answer(toCheck('b', 'no_match', null)), failed],
     ['unreadable with a count', answer(toCheck('b', 'unreadable', 6)), failed],
   ]
@@ -1840,6 +1910,7 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
     matched(long, show(1, long), { listed: [listed(`${long}.mkv`, 'no_number')] }),
     matched(`${long}3`, twice, {
       listed: [listed(`${long}3.mkv`, 'no_number'), listed(`${long}3t.mkv`, 'other_title', [1])],
+      suggested: [suggestion(`${long}3s.mkv`, 1, 2)],
     }),
     matched(`${long}4`, twice),
     toCheck(`${long}2`, 'no_match'),
@@ -1851,6 +1922,7 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   for (const summary of await page.locator('summary').all()) await summary.click()
   await expect(page.getByText(`${long}.mkv`)).toBeVisible()
   await expect(page.getByText(`${long}3.mkv`)).toBeVisible()
+  await expect(page.getByText(`${long}3s.mkv`)).toBeVisible()
   expect(await width()).toBeLessThanOrEqual(320)
   const list = await page.locator('details ul', { hasText: `${long}3t.mkv` }).boundingBox()
   const next = await page
@@ -1862,12 +1934,18 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
     .locator('fieldset li > ul > li')
     .filter({ has: box(page, `${long}g (2001) from ${long}3`) })
   const change = await first.locator('button').boundingBox()
-  const files = await first.locator('details').first().boundingBox()
-  const titled = await first.locator('details').last().boundingBox()
-  const between = (titled?.y ?? 0) - (files?.y ?? 0) - (files?.height ?? 0)
-  expect(between).toBeGreaterThan(0)
-  expect(between).toBeLessThan(8)
-  const gap = (files?.y ?? 0) - (change?.y ?? 0) - (change?.height ?? 0)
+  const [suggestions, files, titled] = await Promise.all(
+    [0, 1, 2].map((i) => first.locator('details').nth(i).boundingBox()),
+  )
+  for (const [upper, lower] of [
+    [suggestions, files],
+    [files, titled],
+  ]) {
+    const between = (lower?.y ?? 0) - (upper?.y ?? 0) - (upper?.height ?? 0)
+    expect(between).toBeGreaterThan(0)
+    expect(between).toBeLessThan(8)
+  }
+  const gap = (suggestions?.y ?? 0) - (change?.y ?? 0) - (change?.height ?? 0)
   expect(gap).toBeGreaterThan(0)
   expect(gap).toBeLessThan(8)
   const counts = await first.locator('p').boundingBox()
@@ -2038,7 +2116,11 @@ test('a changed folder is read alone, selected under its new Show, focused and s
   page,
 }) => {
   const bodies = await saves(page)
-  const read = await previews(page, answer(matched('fallout_2024', harbour, { files: 11, add: 4 })))
+  const suggested = [suggestion('x.mkv', 1, 2)]
+  const read = await previews(
+    page,
+    answer(matched('fallout_2024', harbour, { files: 11, add: 4, suggested })),
+  )
   await searches(page, found(harbour))
   await scanned(
     page,
@@ -2054,6 +2136,11 @@ test('a changed folder is read alone, selected under its new Show, focused and s
   await resultButton(page, harbourName, 'fallout_2024').click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
+  await expect(page.locator('summary')).toHaveText([
+    '1 file with a suggested Episode in fallout_2024',
+  ])
+  await expect(page.locator('details li')).toHaveText(['x.mkv: numbered S01E01, suggested S01E02.'])
+  await expect(page.getByText(suggestionNote, { exact: true })).toHaveCount(1)
   await expect(box(page, 'Harbour Lights (2019) from fallout_2024')).toBeChecked()
   await expect(box(page, 'A (2001) from keep')).not.toBeChecked()
   await expect(choiceOf(page, 'B (2001)').locator('option:checked')).toHaveText('Everything')

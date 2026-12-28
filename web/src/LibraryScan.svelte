@@ -6,6 +6,7 @@
 
   type Episode = { season: number; number: number }
   type ListedFile = { path: string; reason: string; episodes: Episode[]; more: number }
+  type Suggestion = { path: string; number: Episode; on_tmdb: boolean; suggested: Episode }
   type Matched = {
     folder: string
     files: number
@@ -14,6 +15,7 @@
       new_episodes_only: boolean | null
       episodes_to_add: number
       listed: ListedFile[]
+      suggested: Suggestion[]
     }
     to_check: null
     // The Admin chose the Show; the server then skips its own comparison when saving.
@@ -53,6 +55,18 @@
     'more' in v &&
     typeof v.more === 'number'
 
+  const isSuggestion = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'path' in v &&
+    typeof v.path === 'string' &&
+    'number' in v &&
+    isEpisode(v.number) &&
+    'on_tmdb' in v &&
+    typeof v.on_tmdb === 'boolean' &&
+    'suggested' in v &&
+    isEpisode(v.suggested)
+
   const isMatch = (v: unknown) =>
     typeof v === 'object' &&
     v !== null &&
@@ -64,7 +78,10 @@
     typeof v.episodes_to_add === 'number' &&
     'listed' in v &&
     Array.isArray(v.listed) &&
-    v.listed.every(isListedFile)
+    v.listed.every(isListedFile) &&
+    'suggested' in v &&
+    Array.isArray(v.suggested) &&
+    v.suggested.every(isSuggestion)
 
   const isToCheck = (v: unknown, files: unknown) =>
     typeof v === 'object' &&
@@ -159,8 +176,13 @@
     return badNames.length + new Set(others.map((f) => f.path)).size
   }
 
+  const episodeCode = ({ season, number }: Episode) => `S${pad(season)}E${pad(number)}`
+
+  const suggestedText = ({ number, on_tmdb, suggested }: Suggestion) =>
+    `numbered ${episodeCode(number)}, ${on_tmdb ? '' : 'which is not on TMDB, '}suggested ${episodeCode(suggested)}.`
+
   function listedText({ reason, episodes, more }: ListedFile) {
-    const codes = episodes.map((e) => `S${pad(e.season)}E${pad(e.number)}`).join(', ')
+    const codes = episodes.map(episodeCode).join(', ')
     if (reason === 'extra') return `extra file for ${codes}.`
     if (reason === 'other_title') return `matched by number, but its title is not that of ${codes}.`
     if (reason !== 'not_on_tmdb') return lookUp(listedReasons, reason) ?? reason
@@ -468,23 +490,30 @@
   {/if}
 {/snippet}
 
-{#snippet listedDetails(folder: string, listed: ListedFile[])}
+{#snippet listedDetails({ folder, match: { listed, suggested } }: Matched)}
   {@const unused = listed.filter((f) => f.reason !== 'other_title')}
   {@const titled = listed.filter((f) => f.reason === 'other_title')}
-  {@render fileList(`${fileCount(listedFiles(unused))} not fully used in ${folder}`, unused)}
+  {@render fileList(
+    `${fileCount(suggested.length)} with a suggested Episode in ${folder}`,
+    suggested.map((f) => `${f.path}: ${suggestedText(f)}`),
+  )}
+  {@render fileList(
+    `${fileCount(listedFiles(unused))} not fully used in ${folder}`,
+    unused.map((f) => `${f.path}: ${listedText(f)}`),
+  )}
   {@render fileList(
     `${fileCount(listedFiles(titled))} matched by number with another title in ${folder}`,
-    titled,
+    titled.map((f) => `${f.path}: ${listedText(f)}`),
   )}
 {/snippet}
 
-{#snippet fileList(summary: string, files: ListedFile[])}
-  {#if files.length > 0}
+{#snippet fileList(summary: string, lines: string[])}
+  {#if lines.length > 0}
     <details>
       <summary>{summary}</summary>
       <ul>
-        {#each files as file, j (j)}
-          <li>{file.path}: {listedText(file)}</li>
+        {#each lines as line, j (j)}
+          <li>{line}</li>
         {/each}
       </ul>
     </details>
@@ -541,7 +570,7 @@
   {rowName(row)}
   <p>{fileCount(row.files)}. No Episode to add.</p>
   {@render changeShow(row)}
-  {@render listedDetails(row.folder, row.match.listed)}
+  {@render listedDetails(row)}
 {/snippet}
 
 <h1>Library scan</h1>
@@ -600,6 +629,13 @@
       With New Episodes only, Episodes that aired before today and are not added to the Library are
       Left out. With Everything, they are Wanted and searched for.
     </p>
+    {#if review.matched.some((g) => g.folders.some((f) => f.match.suggested.length > 0))}
+      <p>
+        Some files have the title of another Episode than the one they are numbered as. This page
+        lists the suggested Episode of each, but a suggestion does not change what is saved: check
+        these files before you save.
+      </p>
+    {/if}
     <fieldset disabled={busy}>
       <legend><h3>Matched</h3></legend>
       <ul>
@@ -610,7 +646,7 @@
               {@render selectable(folders[0], true)}
               {@render wanted(group, rowName(folders[0]))}
               {@render changeShow(folders[0])}
-              {@render listedDetails(folders[0].folder, folders[0].match.listed)}
+              {@render listedDetails(folders[0])}
             {:else}
               {@render poster(show)}
               {label(show)}
@@ -627,7 +663,7 @@
                   <li>
                     {@render selectable(row, false)}
                     {@render changeShow(row)}
-                    {@render listedDetails(row.folder, row.match.listed)}
+                    {@render listedDetails(row)}
                   </li>
                 {/each}
               </ul>

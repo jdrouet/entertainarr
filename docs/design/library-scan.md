@@ -34,12 +34,16 @@ ul  li  night_ferry: 6 files. No certain match on TMDB.
         button "Choose a Show"
 p   Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest. A new scan discards the choices you have not saved.
 p   With New Episodes only, Episodes that aired before today and are not added to the Library are Left out. With Everything, they are Wanted and searched for.
+p   Some files have the title of another Episode than the one they are numbered as. This page lists the suggested Episode of each, but a suggestion does not change what is saved: check these files before you save.   (only when a folder under Matched has a suggestion)
 fieldset  legend > h3 "Matched"
   ul
     li  label [x] [poster] Fallout (2024) from fallout_2024
         p  10 files. 8 Episodes will be added to the Library.
         label Episodes wanted [select: New Episodes only | Everything]
         button "Change Show"
+        details
+          summary  1 file with a suggested Episode in fallout_2024
+          ul  li  S01/Fallout 2024 - S01E02 - The Beginning.mkv: numbered S01E02, suggested S01E08.
         details
           summary  2 files not fully used in fallout_2024
           ul  li  S01/Fallout 2024 - S01E01 - The End.mp4: extra file for S01E01.
@@ -114,7 +118,7 @@ dialog aria-labelledby=h2
 - **Choice.** One native `<select>` per Show, `New Episodes only` by default. It is one tab stop and shows the current value, and the choice is sent with each folder of the Show. A subscribed Show has no select.
 - **To check** comes first because it is the only section that needs a decision. Each row has **Choose a Show**, except `bad_name` and `unreadable`: the server cannot save those folders.
 - **Change Show.** Each folder under Matched and Nothing to add has **Change Show**, also in a group.
-- **Empty sections.** With no Matched Show, `<p>Nothing to save.</p>` replaces the two explanatory paragraphs, the fieldset and the save button. An empty Nothing to add or To check list keeps its h3 and shows `None.`, as in the Migration reports. The same holds for both report lists.
+- **Empty sections.** With no Matched Show, `<p>Nothing to save.</p>` replaces the explanatory paragraphs, the fieldset and the save button. An empty Nothing to add or To check list keeps its h3 and shows `None.`, as in the Migration reports. The same holds for both report lists.
 - **Counts.** Use the singular for 1: `1 file.`, `1 Episode will be added to the Library.`, `1 file not fully used in …`. For 0: `No Episode will be added to the Library.` and `No Episodes added to the Library.`
 - **No `<form>` in the review.** Its buttons are `type="button"`, so Enter on a checkbox cannot start a save. The dialog has one, so Enter in its field searches.
 
@@ -165,7 +169,7 @@ An alert leaves the status empty. A Show ends with `, TMDB <id>` when another Sh
 
 A refusal behaves like the last row: empty status, nothing moves, and the results can be used again. A refusal that names a folder may name another folder of either Show.
 
-**The Show's other folders.** Their counts and listed files are read again, because an Episode in two folders is counted once. Their checkboxes and the Show's choice stay as they were: a folder is selected unless the Admin cleared it, also in a group that comes from Nothing to add.
+**The Show's other folders.** Their counts, listed files and suggestions are read again, because an Episode in two folders is counted once. Their checkboxes and the Show's choice stay as they were: a folder is selected unless the Admin cleared it, also in a group that comes from Nothing to add.
 
 **The Show left behind.** When it keeps folders on the page, they are read again without the changed folder, after the chosen Show, because a file listed as extra may now be one to add. Both answers apply or neither. The boxes and the choice stay. Its section follows its new counts, and a single folder left is no longer a group.
 
@@ -173,7 +177,7 @@ A refusal behaves like the last row: empty status, nothing moves, and the result
 
 ## Listed files
 
-Two closed native `<details>` per folder, each only when it has a line: `<n> files not fully used in <folder>`, then `<n> files matched by number with another title in <folder>` (`1 file` for one) for `other_title`, whose files are matched by number. Folders under Nothing to add have them too. Each count is the number of different files in its list, and a file with two reasons has two lines, in both lists if one of them is `other_title`. Paths are relative to the Show's folder and in the server's order (by path).
+Three closed native `<details>` per folder, each only when it has a line: `<n> files with a suggested Episode in <folder>` (see "Suggested Episodes"), then `<n> files not fully used in <folder>`, then `<n> files matched by number with another title in <folder>` (`1 file` for one) for `other_title`, whose files are matched by number. Folders under Nothing to add have them too. Each count is the number of different files in its list, and in the last two lists a file with two reasons has two lines, in both of them if one of the reasons is `other_title`. Paths are relative to the Show's folder and in the server's order (by path).
 
 | Reason | Text after `<path>: ` |
 |---|---|
@@ -187,15 +191,21 @@ Two closed native `<details>` per folder, each only when it has a line: `<n> fil
 
 - A range uses every Episode it can. `S01E05-E12` on a season of ten adds S01E05 to S01E10 and lists S01E11, S01E12 as not on TMDB.
 - With two files for one Episode, the file already recorded in the Library is used, else one that does not look like a sample, else one that is not flagged, else the first by path. Each other file is extra. A single file for an Episode already in the Library is never extra, even when the Library holds no path for it (an Import stores none).
-- **Long lists.** Files used without a problem are counted, never listed. The rest, flagged files included, stay closed, so the page length depends on the number of folders, not files. An open list has no focusable item, so Tab skips it. No cap and no paging: every listed file can be read.
+- **Long lists.** Files used without a problem are counted, never listed. The rest, flagged files and files with a suggestion included, stay closed, so the page length depends on the number of folders, not files. An open list has no focusable item, so Tab skips it. No cap and no paging: every listed file can be read.
 
 ## Flagged files
 
 A file is flagged when it holds one Episode, TMDB has that number, and the title in its name is not that Episode's, ignoring case and punctuation. When TMDB has no title for that Episode, or only `TBA` or `Episode` and a number, the file is flagged only if its title is that of another Episode. It is still matched by number. A file recorded in the Library for the Episode with its number is flagged by the same rule. A file with one number that is recorded for another Episode of the Show keeps that Episode: its number is not used, so it is neither flagged nor listed as not on TMDB. A file that holds several Episodes, or whose number TMDB does not have, is never flagged. A flag changes neither the section, the status nor the report, nor the number of Episodes to add for the Show; with two files for one Episode, it can decide which is used. In a group, 4px separate a folder's counts from its Change Show.
 
 - **Title.** The text after the numbering. When the whole text is no Episode's title, release tags at its end are left out: everything from a resolution such as `1080p` or a codec written in one word, such as `x264`, on. The other tags the app knows (sources, audio formats, some language tags, years, a group name in brackets or after another tag) are left out when no other word follows. A year, `WEB` or a similar word that a title can also hold is left out only before a tag that no title holds or a group name, or when it is the whole text.
-- **No title.** Nothing but punctuation, release tags or a group name, `TBA`, or `Episode` and a number, unless it is an Episode's title.
+- **No title.** `TBA`, or `Episode` and a number; or nothing but punctuation, release tags or a group name, unless it is an Episode's title.
 - **Limits.** A title that TMDB writes differently is flagged although it is right: another language, missing accents, `and` for `&`, or a year or word added to it (`Pilot (2020)`, `Pilot Extended`). A wrong title that reads like a tag (`French`) or an attached group (`-extra`) is not flagged.
+
+## Suggested Episodes
+
+A file has a suggestion when its name holds one Episode, its title is that of exactly one Episode of the Show and not of the one with its number, and it is not recorded in the Library for this Show. Specials, and Episodes that TMDB titles only `TBA` or `Episode` and a number, are never suggested. TMDB may not have the number in the name. The line is `<path>: numbered S01E04, suggested S01E05.`, or, when TMDB does not have the number, `<path>: numbered S01E11, which is not on TMDB, suggested S01E04.`
+
+For now a suggestion does not change what is saved: it changes neither the counts, the section, the status nor the report, and the file can also be in the other lists. A file whose number TMDB does not have adds no Episode. When a folder under Matched has a suggestion, the paragraph of "Layout" says so before the fieldset. A suggestion only under Nothing to add shows its list without the paragraph.
 
 ## Which Show a folder has
 
@@ -292,7 +302,7 @@ One `busy` flag covers the scan and the whole save run. While it is set, the sca
 Fields only. The architect names and shapes them.
 
 - **Scan, per folder:** folder name; file count (null when unreadable); outcome (matched or to check).
-  - Matched: TMDB id, title, first-air year, poster URL; current choice (null when not subscribed to); number of Episodes that would be added; listed files, each with path relative to the folder, reason, Episodes (season, number; at most 20 that are not on TMDB, exactly one for `other_title`) and how many more there are; files whose title is that of exactly one other Episode, which the page does not show, each with path, the number in its name, whether TMDB has that number, and that other Episode; a recorded file is never among them.
+  - Matched: TMDB id, title, first-air year, poster URL; current choice (null when not subscribed to); number of Episodes that would be added; listed files, each with path relative to the folder, reason, Episodes (season, number; at most 20 that are not on TMDB, exactly one for `other_title`) and how many more there are; files whose title is that of exactly one other Episode, each with path, the number in its name, whether TMDB has that number, and that other Episode; a file recorded for this Show is never among them.
   - To check: reason.
 - **Scan refused:** reason.
 - **Save sends:** folder name, file count shown, TMDB id shown, and the choice, which is absent for a Show shown as already subscribed to; for a folder whose Show the Admin chose, a flag that says so.
@@ -303,10 +313,10 @@ Fields only. The architect names and shapes them.
 
 ## Accessibility
 
-- Tab order: Back to home, scan button, Choose a Show per To check row, then per Matched row, each where it is shown: for a folder alone in its Show, its checkbox, select, Change Show and both summaries; for a group, the select, then per folder its checkbox, Change Show and both summaries; then Save selected Shows, then under Nothing to add each folder's Change Show and then both summaries. In the dialog, focus starts in the field, then Search, Cancel and each Choose.
+- Tab order: Back to home, scan button, Choose a Show per To check row, then per Matched row, each where it is shown: for a folder alone in its Show, its checkbox, select, Change Show and its summaries; for a group, the select, then per folder its checkbox, Change Show and its summaries; then Save selected Shows, then under Nothing to add each folder's Change Show and then its summaries. In the dialog, focus starts in the field, then Search, Cancel and each Choose.
 - Each row button is named `Choose a Show for <folder>` or `Change Show of <folder>`, and each result button `Choose <label>`, with `, TMDB <id>` when shown. The dialog is named by its h2.
 - After a choice from To check, focus is on the next **Choose a Show** button there, else the previous one, else the Review h2; after a change, on the folder's **Change Show**. The page's status is set after the dialog closes, or it would not be announced.
-- The label text `<Show> from <folder>` is the checkbox's name, so two folders of one Show stay distinct. The select of a Show with one folder has `aria-label="Episodes wanted for <Show> from <folder>"`, because two different Shows can have the same label; in a group it is `Episodes wanted for <Show>`. Both begin with the visible label. Both summaries name their folder.
+- The label text `<Show> from <folder>` is the checkbox's name, so two folders of one Show stay distinct. The select of a Show with one folder has `aria-label="Episodes wanted for <Show> from <folder>"`, because two different Shows can have the same label; in a group it is `Episodes wanted for <Show>`. Both begin with the visible label. Every summary names its folder.
 - The poster has `alt=""` and is not rendered when its URL is null or fails, as on `/shows`.
 - The page's only live regions are the one status and the alert. The dialog has its own pair, because the page's are inert behind it. The status gives one message per folder sent, and one after a choice. The review and report are read from the focused h2.
 - `disabled` on the fieldset cannot drop focus, because the save button is outside it.
@@ -315,7 +325,7 @@ Fields only. The architect names and shapes them.
 
 ## Playwright targets
 
-`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Paper Moons (2020)' })` (a group) · `getByText('2 files not fully used in fallout_2024')` · `getByText('1 file matched by number with another title in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')` · `getByRole('button', { name: 'Choose a Show for night_ferry' })` · `getByRole('button', { name: 'Change Show of fallout_2024' })` · `getByRole('dialog', { name: 'Choose a Show for night_ferry' })`, and inside it `getByRole('textbox', { name: 'Show name' })`, `getByRole('button', { name: 'Choose Harbour Lights (2019)' })`, its status and its alert.
+`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Paper Moons (2020)' })` (a group) · `getByText('1 file with a suggested Episode in fallout_2024')` · `getByText('2 files not fully used in fallout_2024')` · `getByText('1 file matched by number with another title in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')` · `getByRole('button', { name: 'Choose a Show for night_ferry' })` · `getByRole('button', { name: 'Change Show of fallout_2024' })` · `getByRole('dialog', { name: 'Choose a Show for night_ferry' })`, and inside it `getByRole('textbox', { name: 'Show name' })`, `getByRole('button', { name: 'Choose Harbour Lights (2019)' })`, its status and its alert.
 
 ## UI acceptance criteria
 
@@ -334,6 +344,7 @@ Fields only. The architect names and shapes them.
 13. Each folder under Matched and Nothing to add has Change Show. Its dialog names the current Show and does not offer it, and a change follows "Choose the Show of a folder".
 14. A flagged file is in the "matched by number with another title" list of its folder. It is in "not fully used" only when it is also an extra. The number of Episodes to add includes it unless it is an extra or already in the Library. 5,000 flagged files render one closed `<details>`.
 15. In a group, 4px separate a folder's counts from its Change Show.
+16. Each suggestion shows its path, number and suggested Episode, says when TMDB does not have the number, and is listed per folder, also under Nothing to add. The paragraph shows only when a folder under Matched has one.
 
 ## Affected surfaces (hints)
 
