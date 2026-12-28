@@ -3,6 +3,8 @@ import { hold, releaseAndSettle, signInAsAdmin, signInAsNewUser } from './helper
 
 const isScan = (url: URL) => url.pathname === '/api/library-scan'
 const isSave = (url: URL) => url.pathname === '/api/library-scan/shows'
+const previewPath = '/api/library-scan/preview'
+const notRead = 'The files could not be read. Nothing changed. Try again.'
 const noAnswer = 'No answer. It may have been saved. Scan again to see.'
 const adminOnly = 'Only the Admin can save Shows.'
 const siblingWarning =
@@ -67,10 +69,12 @@ const saveButton = (page: Page) => page.getByRole('button', { name: 'Save select
 const report = (page: Page) => page.getByRole('heading', { name: 'Report' })
 const box = (page: Page, name: string) => page.getByRole('checkbox', { name })
 const choiceOf = (page: Page, title: string) => page.getByLabel(`Episodes wanted for ${title}`)
-const searchButton = (page: Page, folder = 'night_ferry') =>
-  page.getByRole('button', { name: `Search TMDB for ${folder}` })
+const chooseButton = (page: Page, folder = 'night_ferry') =>
+  page.getByRole('button', { name: `Choose a Show for ${folder}` })
 const picker = (page: Page, folder = 'night_ferry') =>
-  page.getByRole('dialog', { name: `Search TMDB for ${folder}` })
+  page.getByRole('dialog', { name: `Choose a Show for ${folder}` })
+const resultButton = (page: Page, name: string, folder = 'night_ferry') =>
+  picker(page, folder).getByRole('button', { name: `Choose ${name}`, exact: true })
 const field = (page: Page) => page.getByRole('textbox', { name: 'Show name' })
 
 async function searchFor(page: Page, title: string) {
@@ -101,14 +105,24 @@ const saved =
   (route) =>
     route.fulfill({ json: { episodes_added, new_episodes_only } })
 
-// Answers the saves in order of arrival and returns the bodies sent so far.
-async function saves(page: Page, ...answers: Answer[]) {
+// Answers the requests in order of arrival and returns the bodies sent so far.
+async function posts(page: Page, is: (url: URL) => boolean, rest: Answer, answers: Answer[]) {
   const bodies: object[] = []
-  await page.route(isSave, async (route) => {
+  await page.route(is, async (route) => {
     bodies.push(route.request().postDataJSON() as object)
-    await (answers[bodies.length - 1] ?? saved())(route)
+    await (answers[bodies.length - 1] ?? rest)(route)
   })
   return bodies
+}
+
+const saves = (page: Page, ...answers: Answer[]) => posts(page, isSave, saved(), answers)
+const previews = (page: Page, ...answers: Answer[]) =>
+  posts(page, (url) => url.pathname === previewPath, answer(), answers)
+
+async function choose(page: Page, name: string, folder = 'night_ferry') {
+  await chooseButton(page, folder).click()
+  await searchFor(page, 'a')
+  await resultButton(page, name, folder).click()
 }
 
 function held(then: Answer = saved()) {
@@ -170,8 +184,8 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'apple: 3 files. Its name cannot be read.',
     'b?d: 1 file. Its name cannot be read.',
     'b?d: 2 files. Its name cannot be read.',
-    'night_ferry: 6 files. No certain match on TMDB. Search TMDB',
-    'odd: 2 files. constructor Search TMDB',
+    'night_ferry: 6 files. No certain match on TMDB. Choose a Show',
+    'odd: 2 files. constructor Choose a Show',
     'Zed_folder: This folder cannot be read.',
   ])
   await expect(rows(page, 'Matched')).toHaveText([
@@ -195,15 +209,15 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   await expect(page.getByRole('combobox')).toHaveCount(1)
   await expect(page.getByRole('button')).toHaveText([
     'Scan the TV Library folder',
-    'Search TMDB',
-    'Search TMDB',
+    'Choose a Show',
+    'Choose a Show',
     'Save selected Shows',
   ])
   for (const text of [
     'Each folder in the TV Library folder is read as one Show. Links are not listed. No file is moved, renamed or changed.',
-    'Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest.',
+    'Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest. A new scan discards the choices you have not saved.',
     'With New Episodes only, Episodes that aired before today and are not added to the Library are Left out. With Everything, they are Wanted and searched for.',
-    'These folders are not saved. The next scan lists them again.',
+    'These folders are not saved. Choose a Show for a folder, or leave it: the next scan lists it again.',
   ])
     await expect(page.getByRole('paragraph').filter({ hasText: text })).toHaveText(text)
   await expect(page.locator('details')).toHaveCount(0)
@@ -981,15 +995,15 @@ test('100 folders are chosen and saved by keyboard, with the progress in view', 
   expect(bodies[1]).toMatchObject({ folder: '102', new_episodes_only: false })
 })
 
-test('Search TMDB opens a dialog with an empty search, used by keyboard', async ({ page }) => {
+test('Choose a Show opens a dialog with an empty search, used by keyboard', async ({ page }) => {
   const queries = await searches(page)
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   const dialog = picker(page)
 
   await expect(dialog).toBeVisible()
   await expect(dialog.locator('p:not([role])')).toHaveText([
-    'Name the folder like its Show, as in Title (Year), then scan again.',
+    '6 files.',
     'TMDB answers with 20 Shows at most. If yours is not listed, search for its full title.',
   ])
   await expect(field(page)).toBeFocused()
@@ -1015,17 +1029,17 @@ test('Escape and Cancel close the dialog and give the focus back to its button',
   const texts = await rows(page, 'To check').allTextContents()
 
   // Like a click in Safari, this one does not focus the button.
-  await searchButton(page).dispatchEvent('click')
+  await chooseButton(page).dispatchEvent('click')
   await picker(page).getByLabel('Show name').fill('ferry')
   await expect(picker(page)).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(picker(page)).toHaveCount(0)
-  await expect(searchButton(page)).toBeFocused()
+  await expect(chooseButton(page)).toBeFocused()
 
-  await searchButton(page).click()
+  await chooseButton(page).click()
   await picker(page).getByRole('button', { name: 'Cancel' }).click()
   await expect(picker(page)).toHaveCount(0)
-  await expect(searchButton(page)).toBeFocused()
+  await expect(chooseButton(page)).toBeFocused()
   expect(await rows(page, 'To check').allTextContents()).toEqual(texts)
 })
 
@@ -1039,14 +1053,14 @@ test('the results of a search replace the earlier ones', async ({ page }) => {
     found(show(3, 'Night', 2020, '/posters/ok.png'), show(2, 'Ferry', null, '/posters/ok.png')),
   )
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   const results = picker(page).getByRole('listitem')
   await expect(results).toHaveCount(0)
 
   await searchFor(page, 'Harbour Lights')
-  await expect(results).toHaveText(['Harbour Lights (2019)'])
+  await expect(results).toHaveText(['Harbour Lights (2019) Choose'])
   await searchFor(page, 'Night & Ferry')
-  await expect(results).toHaveText(['Night (2020)', 'Ferry'])
+  await expect(results).toHaveText(['Night (2020) Choose', 'Ferry Choose'])
   await expect(results.locator('img')).toHaveCount(2)
   expect(queries).toEqual(['Harbour Lights', 'Night & Ferry'])
 })
@@ -1061,7 +1075,7 @@ test('a search in progress removes the last answer and can be sent again', async
     second.answer,
   )
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   const dialog = picker(page)
   const search = dialog.getByRole('button', { name: 'Search', exact: true })
   await searchFor(page, 'a')
@@ -1087,26 +1101,26 @@ test('only the answer to the latest search is shown', async ({ page }) => {
   const older = held(found(show(1, 'Older')))
   await searches(page, older.answer, found(show(2, 'Newer')))
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   await searchFor(page, 'older')
   await older.heldHit
   await searchFor(page, 'newer')
   const results = picker(page).getByRole('listitem')
-  await expect(results).toHaveText(['Newer (2001)'])
+  await expect(results).toHaveText(['Newer (2001) Choose'])
 
   await releaseAndSettle(page, '/api/shows', older.release)
-  await expect(results).toHaveText(['Newer (2001)'])
+  await expect(results).toHaveText(['Newer (2001) Choose'])
 })
 
 test('a dialog opened after a cancelled search is empty', async ({ page }) => {
   const slow = held(found(show(1, 'A')))
   await searches(page, slow.answer)
   await scanned(page, toCheck('amber', 'no_match'), toCheck('night_ferry', 'no_match'))
-  await searchButton(page, 'amber').click()
+  await chooseButton(page, 'amber').click()
   await searchFor(page, 'a')
   await slow.heldHit
   await picker(page, 'amber').getByRole('button', { name: 'Cancel' }).click()
-  await searchButton(page).click()
+  await chooseButton(page).click()
 
   await releaseAndSettle(page, '/api/shows', slow.release)
   await expect(picker(page)).toBeVisible()
@@ -1120,9 +1134,9 @@ test('a dialog opened before the last one reports its close stays open', async (
   const cancelThenSearch = (folder: string) =>
     page.evaluate(`
       document.querySelector('dialog button[type="button"]')?.click()
-      document.querySelector('[aria-label="Search TMDB for ${folder}"]')?.click()
+      document.querySelector('[aria-label="Choose a Show for ${folder}"]')?.click()
     `)
-  await searchButton(page, 'amber').click()
+  await chooseButton(page, 'amber').click()
 
   for (const row of ['another row', 'the same row']) {
     await cancelThenSearch('night_ferry')
@@ -1140,7 +1154,7 @@ test('the status counts the Shows, or names the title that found none', async ({
     none.answer,
   )
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   const status = picker(page).getByRole('status')
 
   await searchFor(page, 'abc')
@@ -1167,7 +1181,7 @@ test('a failed search says why until the next search', async ({ page }) => {
   const ok = found(show(1, 'A'))
   await searches(page, ok, ...cases.flatMap(([, failure]) => [failure, ok]))
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   const dialog = picker(page)
   const status = dialog.getByRole('status')
   await searchFor(page, 'a')
@@ -1187,7 +1201,7 @@ test('a failed search says why until the next search', async ({ page }) => {
 test('a search with an expired session goes to sign-in', async ({ page }) => {
   await searches(page, (route) => route.fulfill({ status: 401 }))
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   await searchFor(page, 'a')
 
   await expect(page).toHaveURL(/\/sign-in$/)
@@ -1203,33 +1217,323 @@ test('results that share a label show their TMDB ids', async ({ page }) => {
     ),
   )
   await scanned(page, toCheck('night_ferry', 'no_match'))
-  await searchButton(page).click()
+  await chooseButton(page).click()
   await searchFor(page, 'night ferry')
 
   await expect(picker(page).getByRole('listitem')).toHaveText([
-    'Night Ferry (2020), TMDB 101',
-    'Night Ferry (2020), TMDB 102',
-    'Night Ferry (2019)',
+    'Night Ferry (2020), TMDB 101 Choose',
+    'Night Ferry (2020), TMDB 102 Choose',
+    'Night Ferry (2019) Choose',
   ])
 })
 
-test('Search TMDB is ignored while a save runs', async ({ page }) => {
+test('Choose a Show is ignored while a save runs', async ({ page }) => {
   const first = held()
   await saves(page, first.answer)
   await scanned(page, matched('a', show(1, 'A')), toCheck('night_ferry', 'no_match'))
   await saveButton(page).click()
   await first.heldHit
 
-  await expect(searchButton(page)).toHaveAttribute('aria-disabled', 'true')
-  await searchButton(page).click({ force: true })
-  await searchButton(page).press('Enter')
+  await expect(chooseButton(page)).toHaveAttribute('aria-disabled', 'true')
+  await chooseButton(page).click({ force: true })
+  await chooseButton(page).press('Enter')
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
   first.release()
   await expect(report(page)).toBeVisible()
   await button(page).click()
-  await searchButton(page).click()
+  await chooseButton(page).click()
   await expect(picker(page)).toBeVisible()
+})
+
+const harbour = show(8, 'Harbour Lights', 2019)
+const harbourName = 'Harbour Lights (2019)'
+
+test('choosing a Show reads the folder and moves it, selected, to Matched', async ({ page }) => {
+  const bodies = await saves(page)
+  const read = await previews(
+    page,
+    answer(
+      matched('night_ferry', harbour, { files: 7, add: 5, listed: [listed('x.mkv', 'no_number')] }),
+    ),
+  )
+  await searches(page, found(harbour))
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('b', show(2, 'B')),
+    toCheck('night_ferry', 'no_match'),
+  )
+  await box(page, 'A (2001) from a').uncheck()
+  await choiceOf(page, 'B (2001)').selectOption('Everything')
+  await chooseButton(page).click()
+  await searchFor(page, 'a')
+  await expect(resultButton(page, harbourName)).toBeVisible()
+  await picker(page).getByRole('button', { name: 'Cancel' }).focus()
+  await page.keyboard.press('Tab')
+  await expect(resultButton(page, harbourName)).toBeFocused()
+  await page.keyboard.press('Enter')
+
+  await expect(rows(page, 'Matched').nth(2)).toContainText(
+    'Harbour Lights (2019) from night_ferry 7 files. 5 Episodes will be added to the Library.',
+  )
+  expect(read).toEqual([{ tmdb_id: 8, folders: [{ folder: 'night_ferry', files: 6 }] }])
+  await expect(box(page, 'Harbour Lights (2019) from night_ferry')).toBeChecked()
+  await expect(choiceOf(page, harbourName).locator('option:checked')).toHaveText(
+    'New Episodes only',
+  )
+  await expect(page.locator('summary')).toHaveText('1 file not fully used in night_ferry')
+  await expect(page.locator('h3:text-is("To check") + p')).toHaveText('None.')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(review(page)).toBeFocused()
+  await expect(page.getByRole('status')).toHaveText(
+    'night_ferry is matched to Harbour Lights (2019). 7 files. 5 Episodes will be added to the Library.',
+  )
+  await expect(box(page, 'A (2001) from a')).not.toBeChecked()
+  await expect(choiceOf(page, 'B (2001)').locator('option:checked')).toHaveText('Everything')
+  expect(bodies).toEqual([])
+})
+
+test('a chosen folder is placed like a scanned one', async ({ page }) => {
+  await previews(
+    page,
+    answer(matched('amber', show(1, 'A'), { files: 6, add: 0, newOnly: true })),
+    answer(matched('night_ferry', harbour, { files: 6, add: 0 })),
+  )
+  await searches(page, found(show(1, 'A')), found(harbour))
+  await scanned(page, toCheck('amber', 'no_match'), toCheck('night_ferry', 'no_match'))
+
+  await choose(page, 'A (2001)', 'amber')
+  await expect(rows(page, 'Nothing to add')).toHaveText([
+    'A (2001) from amber 6 files. No Episode to add.',
+  ])
+  await expect(page.getByRole('status')).toHaveText(
+    'amber is matched to A (2001). 6 files. No Episode to add.',
+  )
+
+  await choose(page, harbourName)
+  await expect(rows(page, 'Matched')).toContainText(['from night_ferry'])
+  await expect(page.getByRole('status')).toHaveText(
+    'night_ferry is matched to Harbour Lights (2019). 6 files. No Episode will be added to the Library.',
+  )
+})
+
+test('only a chosen folder is saved as picked, until the next scan', async ({ page }) => {
+  const bodies = await saves(page)
+  const fitting = matched('night_ferry', harbour, { files: 7 })
+  await previews(page, answer(fitting))
+  await searches(page, found(harbour))
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    toCheck('night_ferry', 'no_match'),
+    toCheck('other', 'no_match'),
+  )
+  await box(page, 'A (2001) from a').uncheck()
+  await saveButton(page).click()
+  await expect(page.getByRole('alert')).toHaveText('Select at least one Show.')
+
+  await choose(page, harbourName)
+  await expect(box(page, 'Harbour Lights (2019) from night_ferry')).toBeVisible()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await box(page, 'A (2001) from a').check()
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  const plain = { folder: 'a', files: 2, tmdb_id: 1, new_episodes_only: true }
+  const sent = { folder: 'night_ferry', files: 7, tmdb_id: 8, new_episodes_only: true }
+  expect(bodies).toEqual([plain, { ...sent, picked: true }])
+
+  bodies.length = 0
+  await page.route(isScan, answer(fitting))
+  await button(page).click()
+  await expect(review(page)).toBeFocused()
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  expect(bodies).toEqual([sent])
+})
+
+test('choosing moves only the row it was opened from', async ({ page }) => {
+  await previews(page, answer(matched('x?', harbour, { files: 6 })))
+  await searches(page, found(harbour))
+  await scanned(page, toCheck('x?', 'bad_name', 2), toCheck('x?', 'no_match'))
+  await choose(page, harbourName, 'x?')
+
+  await expect(rows(page, 'To check')).toHaveText(['x?: 2 files. Its name cannot be read.'])
+  await expect(rows(page, 'Matched')).toHaveCount(1)
+})
+
+test('a preview that fails or does not fit moves nothing', async ({ page }) => {
+  const good = matched('night_ferry', harbour, { files: 6 })
+  const failures: [string, Answer][] = [
+    ['409', (route) => route.fulfill({ status: 409, json: { reason: 'fewer_files' } })],
+    ['500', (route) => route.fulfill({ status: 500 })],
+    ['network cut', (route) => route.abort()],
+    ['not JSON', (route) => route.fulfill({ body: '<html>' })],
+    ['other folder', answer({ ...good, folder: 'other' })],
+    ['other Show', answer(matched('night_ferry', show(9, 'B')))],
+    ['two rows', answer(good, matched('other', show(9, 'B')))],
+    ['no row', answer()],
+    ['row to check', answer(toCheck('night_ferry', 'no_match'))],
+    ['malformed row', answer({ ...good, match: { ...good.match, listed: undefined } })],
+  ]
+  const last = held(answer(good))
+  const read = await previews(page, ...failures.map(([, failure]) => failure), last.answer)
+  await searches(page, found(harbour))
+  await scanned(page, toCheck('night_ferry', 'no_match'))
+  await chooseButton(page).click()
+  await searchFor(page, 'a')
+  const dialog = picker(page)
+  const result = resultButton(page, harbourName)
+
+  for (const [i, [name]] of failures.entries()) {
+    await result.click()
+    await expect.poll(() => read.length).toBe(i + 1)
+    await expect(dialog.getByRole('alert'), name).toHaveText(notRead)
+    await expect(dialog.getByRole('status'), name).toHaveText('')
+    await expect(dialog.getByRole('listitem'), name).toHaveCount(1)
+    await expect(result, name).not.toHaveAttribute('aria-disabled')
+    await expect(page.locator('fieldset'), name).toHaveCount(0)
+  }
+  await result.click()
+  await last.heldHit
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  last.release()
+  await expect(rows(page, 'Matched')).toHaveCount(1)
+})
+
+test('at 320px, a choice low in the list shows its status, then its alert', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  const late = held((route) => route.fulfill({ status: 500 }))
+  await previews(page, late.answer)
+  await searches(page, found(...Array.from({ length: 20 }, (_, i) => show(i + 1, `S${String(i)}`))))
+  await scanned(page, toCheck('night_ferry', 'no_match'))
+  await chooseButton(page).click()
+  await searchFor(page, 'a')
+  const dialog = picker(page)
+  const last = resultButton(page, 'S19 (2001)')
+  await last.focus()
+  await page.keyboard.press('Enter')
+  await late.heldHit
+
+  await expect(dialog.getByRole('status')).toBeInViewport()
+  await expect(last).toBeFocused()
+
+  await dialog.getByRole('listitem').last().scrollIntoViewIfNeeded()
+  await expect(dialog.getByRole('status')).not.toBeInViewport()
+  late.release()
+  await expect(dialog.getByRole('alert')).toBeInViewport()
+  await expect(last).toBeFocused()
+})
+
+test('a preview with an expired session goes to sign-in', async ({ page }) => {
+  await previews(page, (route) => route.fulfill({ status: 401 }))
+  await searches(page, found(harbour))
+  await scanned(page, toCheck('night_ferry', 'no_match'))
+  await choose(page, harbourName)
+
+  await expect(page).toHaveURL(/\/sign-in$/)
+})
+
+test('a pending preview ignores another choice and another search', async ({ page }) => {
+  const first = held((route) => route.fulfill({ status: 500 }))
+  const read = await previews(page, first.answer)
+  const both = found(harbour, show(9, 'B'))
+  const queries = await searches(page, both, both)
+  await scanned(page, toCheck('night_ferry', 'no_match'))
+  await choose(page, harbourName)
+  await first.heldHit
+  const dialog = picker(page)
+  const search = dialog.getByRole('button', { name: 'Search', exact: true })
+  const chosen = resultButton(page, harbourName)
+  const other = resultButton(page, 'B (2001)')
+
+  await expect(chosen).toBeFocused()
+  await expect(dialog.getByRole('status')).toHaveText(
+    'Reading the files for Harbour Lights (2019).',
+  )
+  for (const control of [search, chosen, other])
+    await expect(control).toHaveAttribute('aria-disabled', 'true')
+  await other.click({ force: true })
+  await field(page).press('Enter')
+  await page.waitForTimeout(250)
+  expect(read).toHaveLength(1)
+  expect(queries).toHaveLength(1)
+
+  first.release()
+  await expect(dialog.getByRole('alert')).toBeVisible()
+  for (const control of [search, chosen, other])
+    await expect(control).not.toHaveAttribute('aria-disabled')
+  await other.click()
+  await expect.poll(() => read.length).toBe(2)
+  await search.click()
+  await expect.poll(() => queries.length).toBe(2)
+})
+
+for (const [how, reopened] of [
+  ['Escape', 'night_ferry'],
+  ['Cancel', 'amber'],
+]) {
+  test(`a preview answered after ${how} changes nothing`, async ({ page }) => {
+    const late = held(answer(matched('night_ferry', harbour, { files: 6 })))
+    await previews(page, late.answer)
+    await searches(page, found(harbour))
+    await scanned(page, toCheck('amber', 'no_match'), toCheck('night_ferry', 'no_match'))
+    await choose(page, harbourName)
+    await late.heldHit
+    if (how === 'Escape') await page.keyboard.press('Escape')
+    else await picker(page).getByRole('button', { name: 'Cancel' }).click()
+    await chooseButton(page, reopened).click()
+
+    await releaseAndSettle(page, previewPath, late.release)
+    await expect(rows(page, 'To check')).toHaveCount(2)
+    await expect(picker(page, reopened)).toBeVisible()
+    await expect(picker(page, reopened).getByRole('listitem')).toHaveCount(0)
+    await expect(picker(page, reopened).getByRole('status')).toHaveText('')
+  })
+}
+
+test('of two results with one label, the chosen one is read', async ({ page }) => {
+  const read = await previews(page)
+  await searches(page, found(show(101, 'Night Ferry', 2020), show(102, 'Night Ferry', 2020)))
+  await scanned(page, toCheck('night_ferry', 'no_match'))
+  await choose(page, 'Night Ferry (2020), TMDB 102')
+
+  await expect.poll(() => read).toMatchObject([{ tmdb_id: 102 }])
+})
+
+test('a Show that another folder has cannot be chosen', async ({ page }) => {
+  await previews(page, answer(matched('amber', harbour, { files: 6 })))
+  const all = found(show(1, 'A'), show(2, 'N'), harbour, show(3, 'B'))
+  await searches(page, all, all)
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('n', show(2, 'N'), { add: 0, newOnly: true }),
+    toCheck('amber', 'no_match'),
+    toCheck('night_ferry', 'no_match'),
+  )
+  await box(page, 'A (2001) from a').uncheck()
+  const taken = 'Already matched to another folder.'
+  const results = (folder: string) => picker(page, folder).getByRole('listitem')
+
+  await chooseButton(page, 'amber').click()
+  await searchFor(page, 'a')
+  await expect(results('amber')).toHaveText([
+    `A (2001) ${taken}`,
+    `N (2001) ${taken}`,
+    'Harbour Lights (2019) Choose',
+    'B (2001) Choose',
+  ])
+  await expect(results('amber').getByRole('button')).toHaveCount(2)
+  await resultButton(page, harbourName, 'amber').click()
+  await chooseButton(page).click()
+  await searchFor(page, 'a')
+  await expect(results('night_ferry')).toHaveText([
+    `A (2001) ${taken}`,
+    `N (2001) ${taken}`,
+    `Harbour Lights (2019) ${taken}`,
+    'B (2001) Choose',
+  ])
 })
 
 test('nothing scrolls sideways at 320px', async ({ page }) => {
@@ -1244,7 +1548,7 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
     toCheck(`${long}2`, 'no_match'),
   )
   await saves(page, (route) => route.fulfill({ status: 409, json: { reason: long } }))
-  await searches(page, found(show(9, long)))
+  await searches(page, found(show(9, long), twice))
   const width = () => page.evaluate<number>('document.documentElement.scrollWidth')
   await expect(page.getByRole('combobox')).toHaveCount(2)
   for (const summary of await page.locator('summary').all()) await summary.click()
@@ -1252,7 +1556,7 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   await expect(page.getByText(`${long}3.mkv`)).toBeVisible()
   expect(await width()).toBeLessThanOrEqual(320)
 
-  await searchButton(page, `${long}2`).click()
+  await chooseButton(page, `${long}2`).click()
   const dialog = picker(page, `${long}2`)
   const fits = async () => {
     expect(await width()).toBeLessThanOrEqual(320)
@@ -1261,7 +1565,10 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
     expect(await page.evaluate<number>(over)).toBeLessThanOrEqual(0)
   }
   await searchFor(page, 'a')
-  await expect(dialog.getByRole('listitem')).toHaveText([`${long} (2001)`])
+  await expect(dialog.getByRole('listitem')).toHaveText([
+    `${long} (2001) Choose`,
+    `${long}g (2001) Already matched to another folder.`,
+  ])
   await fits()
   await searchFor(page, long)
   await expect(dialog.getByRole('status')).toHaveText(`No Shows match "${long}".`)
@@ -1284,6 +1591,6 @@ test('the page reads the answer of the real server', async ({ page }) => {
   await row.locator('summary').click()
   await expect(row.getByText('trailer.mkv: no season and Episode number.')).toBeVisible()
   await expect(rows(page, 'To check')).toHaveText([
-    'unknown_2020: 1 file. No certain match on TMDB. Search TMDB',
+    'unknown_2020: 1 file. No certain match on TMDB. Choose a Show',
   ])
 })
