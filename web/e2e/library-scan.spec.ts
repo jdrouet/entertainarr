@@ -744,12 +744,9 @@ test('each refused or unreadable save says why', async ({ page }) => {
       route.fulfill({ status, body: text })
   const outcomes: [Answer, string][] = [
     [refused('folder_missing'), 'Its folder is no longer there. Scan again.'],
-    [
-      refused('match_changed'),
-      'Its folder changed since the scan and no longer matches this Show. Scan again.',
-    ],
+    [refused('match_changed'), 'Its folder no longer matches this Show. Scan again.'],
     [refused('folder_unreadable'), 'Its folder cannot be read. Scan again.'],
-    [refused('fewer_files'), 'Its folder has fewer files than at the scan. Scan again.'],
+    [refused('fewer_files'), 'Its folder has fewer files than this page showed. Scan again.'],
     [refused('not_subscribed'), 'Someone unsubscribed from it since the scan. Scan again.'],
     [refused('constructor'), 'constructor'],
     [
@@ -762,6 +759,7 @@ test('each refused or unreadable save says why', async ({ page }) => {
     ],
     [refused(), noAnswer],
     [body(409, '<html>'), noAnswer],
+    [body(404, '{"error":"x"}'), 'TMDB no longer knows this Show. Scan again and choose another.'],
     [body(502, ''), 'TMDB is not responding. Try again later.'],
     [body(500, ''), noAnswer],
     [(route) => route.abort(), noAnswer],
@@ -778,7 +776,7 @@ test('each refused or unreadable save says why', async ({ page }) => {
     outcomes.map(([, text], i) => `S${id(i)} (2001) from ${id(i)}: ${text}`),
   )
   await expect(page.getByText('None.', { exact: true })).toHaveCount(1)
-  await expect(page.getByRole('status')).toHaveText('Finished: 0 saved, 16 not saved.')
+  await expect(page.getByRole('status')).toHaveText('Finished: 0 saved, 17 not saved.')
 })
 
 test('a forbidden save stops the run and lists the rows not sent', async ({ page }) => {
@@ -805,7 +803,7 @@ test('a folder not saved is warned about only when a sibling was saved with Ever
 }) => {
   const refused: Answer = (route) =>
     route.fulfill({ status: 409, json: { error: 'x', reason: 'fewer_files' } })
-  const reason = 'Its folder has fewer files than at the scan. Scan again.'
+  const reason = 'Its folder has fewer files than this page showed. Scan again.'
   const [a, b, c, d, e] = ['A', 'B', 'C', 'D', 'E'].map((title, i) => show(i, title))
   await saves(
     page,
@@ -1366,7 +1364,10 @@ test('choosing moves only the row it was opened from', async ({ page }) => {
 test('a preview that fails or does not fit moves nothing', async ({ page }) => {
   const good = matched('night_ferry', harbour, { files: 6 })
   const failures: [string, Answer][] = [
-    ['409', (route) => route.fulfill({ status: 409, json: { reason: 'fewer_files' } })],
+    [
+      'a folder reason without its folder',
+      (route) => route.fulfill({ status: 409, json: { reason: 'fewer_files' } }),
+    ],
     ['500', (route) => route.fulfill({ status: 500 })],
     ['network cut', (route) => route.abort()],
     ['not JSON', (route) => route.fulfill({ body: '<html>' })],
@@ -1672,30 +1673,72 @@ test('a Show that gets a chosen folder is placed and announced as a whole', asyn
   }
 })
 
-test('an answer that does not fit the folders asked moves nothing', async ({ page }) => {
+test('a refused preview or one that does not fit the folders asked says why and moves nothing', async ({
+  page,
+}) => {
   const a = matched('night_ferry', harbour, { files: 6 })
   const b = matched('b', harbour, { files: 5 })
   const c = matched('c', harbour)
-  const misfits: [string, Answer][] = [
-    ['opened folder twice', answer(a, a)],
-    ['other folder twice', answer(b, b)],
-    ['a folder not asked for one asked', answer(a, c)],
-    ['a row short', answer(a)],
-    ['a row too many', answer(a, b, c)],
-    ['other folder of another Show', answer(a, matched('b', show(9, 'B')))],
-    ['other folder to check', answer(a, toCheck('b', 'no_match'))],
+  const status =
+    (code: number): Answer =>
+    (route) =>
+      route.fulfill({ status: code })
+  const refused =
+    (reason: string, folder?: string): Answer =>
+    (route) =>
+      route.fulfill({ status: 409, json: { error: 'x', reason, folder } })
+  const cases: [string, Answer, string][] = [
+    ['404', status(404), 'TMDB no longer knows this Show. Choose another.'],
+    ['403', status(403), 'Only the Admin can scan the Library.'],
+    ['502', status(502), 'TMDB is not responding. Try again later.'],
+    [
+      'folder_missing',
+      refused('folder_missing', 'b'),
+      'Nothing changed. b: Its folder is no longer there. Scan again.',
+    ],
+    [
+      'folder_unreadable',
+      refused('folder_unreadable', 'night_ferry'),
+      'Nothing changed. night_ferry: Its folder cannot be read. Scan again.',
+    ],
+    [
+      'fewer_files',
+      refused('fewer_files', 'b'),
+      'Nothing changed. b: Its folder has fewer files than this page showed. Scan again.',
+    ],
+    [
+      'missing',
+      refused('missing'),
+      'The TV Library folder is missing. Check that its disk is mounted, then scan again.',
+    ],
+    [
+      'unreadable',
+      refused('unreadable'),
+      'The TV Library folder cannot be read. Check its permissions and that its disk is mounted, then scan again.',
+    ],
+    ['empty', refused('empty'), notRead],
+    ['match_changed', refused('match_changed', 'b'), notRead],
+    ['409 not JSON', (route) => route.fulfill({ status: 409, body: '<html>' }), notRead],
+    ['opened folder twice', answer(a, a), notRead],
+    ['other folder twice', answer(b, b), notRead],
+    ['a folder not asked for one asked', answer(a, c), notRead],
+    ['a row short', answer(a), notRead],
+    ['a row too many', answer(a, b, c), notRead],
+    ['other folder of another Show', answer(a, matched('b', show(9, 'B'))), notRead],
+    ['other folder to check', answer(a, toCheck('b', 'no_match')), notRead],
   ]
-  const read = await previews(page, ...misfits.map(([, misfit]) => misfit), answer(b, a))
+  const read = await previews(page, ...cases.map(([, reply]) => reply), answer(b, a))
   await searches(page, found(harbour))
   await scanned(page, matched('b', harbour, { files: 4 }), toCheck('night_ferry', 'no_match'))
   await chooseButton(page).click()
   const dialog = picker(page)
   const result = resultButton(page, harbourName)
 
-  for (const [i, [name]] of misfits.entries()) {
+  for (const [i, [name, , alert]] of cases.entries()) {
     await result.click()
     await expect.poll(() => read.length).toBe(i + 1)
-    await expect(dialog.getByRole('alert'), name).toHaveText(notRead)
+    await expect(result, name).not.toHaveAttribute('aria-disabled')
+    await expect(dialog.getByRole('alert'), name).toHaveText(alert)
     await expect(dialog.getByRole('status'), name).toHaveText('')
     await expect(rows(page, 'To check'), name).toHaveCount(1)
     await expect(rows(page, 'Matched'), name).toHaveText([/from b\s+4 files\./])

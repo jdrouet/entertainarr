@@ -110,7 +110,7 @@ Files are matched by the season and Episode numbers in their name only, such as 
 
 Every matched Show that a save would change starts selected. For a Show with no Subscription, choose **New Episodes only**, the default, which leaves out the Episodes that aired before today and are not added to the Library, or **Everything**, which makes them Wanted. With **Everything**, an aired Episode is also Wanted when its only file was not added, unless it is a special. A Show already subscribed to keeps its choice. Wanted Episodes wait for the usual periodic search.
 
-**Save selected Shows** saves one folder after the other, then reports what was saved and what was not. Keep the page open until the report. Saving again is safe: it adds only new files, and keeps each Show's choice and the paths already recorded. An Episode stays in the Library when its file is gone. A folder is not saved when it has fewer files than at the scan, as when a disk drops.
+**Save selected Shows** saves one folder after the other, then reports what was saved and what was not. Keep the page open until the report. Saving again is safe: it adds only new files, and keeps each Show's choice and the paths already recorded. An Episode stays in the Library when its file is gone. A folder is not saved when it has fewer files than the page showed, as when a disk drops.
 
 The scan is one request that answers only at the end. It can take minutes with many folders, and it cannot resume. A reverse proxy with a short timeout may cut it: nothing is saved, and a new scan starts from the beginning, so raise that timeout. Each folder is saved by its own request. If one of those is cut, the folder may have been saved: scan again to see.
 

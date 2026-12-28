@@ -135,7 +135,14 @@ An alert leaves the status empty. Two results with the same label each end with 
 | Done | The dialog closes and the folder is in its section, selected if under Matched. Focus moves to the next **Choose a Show** button under To check, else the previous one, else the Review h2. The page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` When the Show has other folders, the folder joins them as one group and the status ends with `2 folders are matched to this Show.` |
 | Done, under Nothing to add | The same, with `6 files. No Episode to add.` A group is there only when the Show is subscribed to and no folder of it adds an Episode. |
 | 401 | Sign-in page. |
+| 404 | Dialog alert `TMDB no longer knows this Show. Choose another.` |
+| 403 | Dialog alert `Only the Admin can scan the Library.` |
+| 502 (TMDB) | Dialog alert `TMDB is not responding. Try again later.` |
+| `folder_missing`, `folder_unreadable`, `fewer_files`, with the folder's name | Dialog alert `Nothing changed. <folder>: <text>`, with the reason's text in "Save states". |
+| `missing`, `unreadable` | Dialog alert with the scan's alert text. |
 | Other status, network cut, or an answer that is malformed or not for the folders asked and this Show | Dialog alert `The files could not be read. Nothing changed. Try again.`, empty status. The alert is scrolled into view. Nothing moves, and the results can be used again. |
+
+A refusal behaves like the last row: empty status, nothing moves, and the results can be used again. A refusal that names a folder may name another folder of the Show.
 
 **The Show's other folders.** Their counts and listed files are read again, because an Episode in two folders is counted once. Their checkboxes and the Show's choice stay as they were, and a group that comes from Nothing to add starts selected.
 
@@ -210,11 +217,12 @@ A failed folder does not stop the run, except on 401 and 403. The report shows t
 | Not saved because | Text after `<Show> from <folder>: ` |
 |---|---|
 | `folder_missing` | `Its folder is no longer there. Scan again.` |
-| `match_changed` | `Its folder changed since the scan and no longer matches this Show. Scan again.` |
+| `match_changed` | `Its folder no longer matches this Show. Scan again.` |
 | `folder_unreadable` | `Its folder cannot be read. Scan again.` |
-| `fewer_files` | `Its folder has fewer files than at the scan. Scan again.` |
+| `fewer_files` | `Its folder has fewer files than this page showed. Scan again.` |
 | `not_subscribed` | `Someone unsubscribed from it since the scan. Scan again.` |
 | `missing`, `unreadable` | The scan's alert text. |
+| 404 | `TMDB no longer knows this Show. Scan again and choose another.` |
 | 502 (TMDB) | `TMDB is not responding. Try again later.` |
 | 403 | `Only the Admin can save Shows.` The run stops, and the rows not sent are listed with the same text. The sentence below applies to these lines too. |
 | Cut, network, other status or a malformed body | `No answer. It may have been saved. Scan again to see.` |
@@ -257,7 +265,7 @@ Fields only. The architect names and shapes them.
 - **Scan refused:** reason.
 - **Save sends:** folder name, file count shown, TMDB id shown, and the choice, which is absent for a Show shown as already subscribed to; for a folder whose Show the Admin chose, a flag that says so.
 - **Preview sends:** TMDB id of the chosen Show; name and file count shown of the folder and of each other folder of that Show.
-- **Preview answers:** one row per folder, in the shape of a matched scan row; or a refusal.
+- **Preview answers:** one row per folder, in the shape of a matched scan row; or a refusal, with its reason and the folder's name when one folder causes it.
 - **Save answers:** number of Episodes added and the Show's choice after the save; or a refusal reason.
 - **Search:** the title. Answer: per Show, TMDB id, title, first-air year, poster URL.
 
