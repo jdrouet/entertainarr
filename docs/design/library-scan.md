@@ -31,6 +31,7 @@ h2 tabindex=-1  Review
 h3  To check
 p   These folders are not saved. The next scan lists them again.
 ul  li  night_ferry: 6 files. No certain match on TMDB.
+        button "Search TMDB"
 p   Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest.
 p   With New Episodes only, Episodes that aired before today and are not added to the Library are Left out. With Everything, they are Wanted and searched for.
 fieldset  legend > h3 "Matched"
@@ -73,15 +74,50 @@ h3  Not saved
 ul  li  The Wire (2002) from The Wire (2002): <reason>                  | or p "None."
 h3  Saved
 ul  li  Fallout (2024) from fallout_2024: 8 Episodes added to the Library. Episodes wanted: New Episodes only.
+
+-- dialog, from Search TMDB; the page behind is inert --
+dialog aria-labelledby=h2
+  h2  Search TMDB for night_ferry
+  p   Name the folder like its Show, as in Title (Year), then scan again.
+  form role=search
+    label Show name [input type=text autocomplete=off required]     button Search
+  button  Cancel
+  p   TMDB answers with 20 Shows at most. If yours is not listed, search for its full title.
+  p role=status  (always in the dialog)
+  p role=alert   (only when set)
+  ul  li  [poster] Harbour Lights (2019)
+      li  [poster] Night Ferry (2020), TMDB 101
+      li  [poster] Night Ferry (2020), TMDB 102
 ```
 
 - **Rows.** The folders matched to one Show share a row: the group. A Show with one folder has no group. Matched and Nothing to add are sorted by `label()` with `localeCompare`, then by TMDB id; the folders of a group and To check are sorted by folder name with `localeCompare`. The file count covers every video file in the folder, season folders included. Inside a Show's folder, folders whose name starts with `.` and files whose name starts with `._` are skipped. A Show's folder may itself start with `.`. `label()` omits a null year.
 - **Matched** holds the Shows that saving would change: a Show not subscribed to, even with no usable file, or a subscribed Show with Episodes to add in any of its folders. A Show is placed whole, so a group is never split over two sections. Every folder under Matched has a checkbox and is preselected, even with no Episode to add: otherwise, with one Episode in both folders, clearing the first would leave no way to save the second. **Nothing to add** holds subscribed Shows with no Episode to add in any folder, so they have no checkbox and send no request. A group there says only `2 folders are matched to this Show.`
 - **Choice.** One native `<select>` per Show, `New Episodes only` by default. It is one tab stop and shows the current value, and the choice is sent with each folder of the Show. A subscribed Show has no select.
-- **To check** comes first because it is the only section that needs a decision. It has no control. In #305 its controls go inside the `li`, after the text.
+- **To check** comes first because it is the only section that needs a decision. Each row has **Search TMDB**, except `bad_name` and `unreadable`: the server cannot save those folders.
 - **Empty sections.** With no Matched Show, `<p>Nothing to save.</p>` replaces the two explanatory paragraphs, the fieldset and the save button. An empty Nothing to add or To check list keeps its h3 and shows `None.`, as in the Migration reports. The same holds for both report lists.
 - **Counts.** Use the singular for 1: `1 file.`, `1 Episode will be added to the Library.`, `1 file not fully used in …`. For 0: `No Episode will be added to the Library.` and `No Episodes added to the Library.`
-- **No `<form>`.** Both buttons are `type="button"`, so Enter on a checkbox cannot start a save.
+- **No `<form>` in the review.** Its buttons are `type="button"`, so Enter on a checkbox cannot start a save. The dialog has one, so Enter in its field searches.
+
+## Search TMDB for a folder
+
+The Admin finds the title and year to name a folder with. The dialog only reads: no result can be chosen. A folder named `Title (Year)` is matched by the next scan when TMDB has exactly one Show with that title and year. For two Shows with one title and year, a TVDB id in `tvshow.nfo` is the way.
+
+One native `<dialog>`, opened with `showModal()`, so a scan, a save or a second dialog cannot start while it is open. The field is `type="text"`: with `search`, Chromium's first Escape clears the field instead of closing.
+
+| State | What the Admin sees in the dialog |
+|---|---|
+| Just opened | Empty focused field, empty status, no list. No request is sent. |
+| Searching | The last results and alert are removed. Status `Searching…`. The field and Search stay usable. |
+| Results | Status `3 Shows found.` or `1 Show found.` The list is in TMDB's order: poster, `label()`. |
+| No result | Status `No Shows match "<title sent>".` |
+| Blank title (400) | Alert `Enter a show name.` |
+| 502 | Alert `TMDB is not responding. Try again later.` |
+| 401 | Sign-in page. |
+| Other status, network cut or malformed body | Alert `Something went wrong. Try again.` |
+
+An alert leaves the status empty. Two results with the same label each end with `, TMDB <id>`. The search answers with TMDB's first 20 Shows, and the dialog says so.
+
+**Closing.** Cancel and Escape close the dialog, and focus returns to the button that opened it. Each opening starts empty.
 
 ## Listed files
 
@@ -165,7 +201,7 @@ A Not saved line gets one more sentence after its text, `Another folder of this 
 
 ## Overlapping requests and leaving
 
-One `busy` flag covers the scan and the whole save run. While it is set, both buttons are `aria-disabled="true"`, keep focus and ignore clicks. So the two actions that write the status line never overlap:
+One `busy` flag covers the scan and the whole save run. While it is set, the scan button, the save button and every Search TMDB are `aria-disabled="true"`, keep focus and ignore clicks. So the two actions that write the status line never overlap:
 
 | First, still pending | Second | Result |
 |---|---|---|
@@ -173,6 +209,9 @@ One `busy` flag covers the scan and the whole save run. While it is set, both bu
 | Save run | Scan | The click is ignored. No scan answer can replace the save's status. |
 | Scan or save | The same again | The click is ignored. |
 | Save of row 1 | Save of row 2 | Sent only after row 1 is answered or has failed, so statuses follow page order. |
+| Save run | Search TMDB | The click is ignored. |
+| Search | Scan, save or another dialog | Impossible: the page behind the dialog is inert. |
+| Search | Another search or close | The earlier answer is ignored. |
 
 - **Sign-out elsewhere:** the first 401 ends the run at once, sends no more rows and goes to the sign-in page. Shows already saved stay.
 - **Leaving or reloading:** the run stops, and the request in flight may still be saved. The page returns to "before a scan". There is no leave warning because scanning again lists what is left.
@@ -191,20 +230,22 @@ Fields only. The architect names and shapes them.
 - **Scan refused:** reason.
 - **Save sends:** folder name, file count shown, TMDB id shown, and the choice, which is absent for a Show shown as already subscribed to.
 - **Save answers:** number of Episodes added and the Show's choice after the save; or a refusal reason.
+- **Search:** the title. Answer: per Show, TMDB id, title, first-air year, poster URL.
 
 ## Accessibility
 
-- Tab order: Back to home, scan button, then per Matched row its checkbox, select and summary; for a group, the select, then per folder its checkbox and summary; then Save selected Shows, then the summaries under Nothing to add.
+- Tab order: Back to home, scan button, Search TMDB per To check row, then per Matched row its checkbox, select and summary; for a group, the select, then per folder its checkbox and summary; then Save selected Shows, then the summaries under Nothing to add. In the dialog, focus starts in the field, then Search and Cancel.
+- Each row button is named `Search TMDB for <folder>`. The dialog is named by its h2.
 - The label text `<Show> from <folder>` is the checkbox's name, so two folders of one Show stay distinct. The select of a Show with one folder has `aria-label="Episodes wanted for <Show> from <folder>"`, because two different Shows can have the same label; in a group it is `Episodes wanted for <Show>`. Both begin with the visible label. The summary names its folder.
 - The poster has `alt=""` and is not rendered when its URL is null or fails, as on `/shows`.
-- The only live regions are the one status and the alert. The status gives one message per folder sent. The review and report are read from the focused h2.
+- The page's only live regions are the one status and the alert. The dialog has its own pair, because the page's are inert behind it. The status gives one message per folder sent. The review and report are read from the focused h2.
 - `disabled` on the fieldset cannot drop focus, because the save button is outside it.
-- Default colors and focus rings. State is always text. Labels, selects, buttons and summaries have `min-height: 24px`.
-- At 320px and 390px wide, and at 200% zoom, nothing scrolls sideways: `overflow-wrap: anywhere` on `p`, `li`, `label` and `summary`, `min-width: 0` on the fieldset, `max-width: 100%` on the select. There are no breakpoints.
+- Default colors and focus rings. State is always text. Labels, selects, buttons, summaries and the dialog's field have `min-height: 24px`.
+- At 320px and 390px wide, and at 200% zoom, nothing scrolls sideways: `overflow-wrap: anywhere` on `p`, `li`, `label` and `summary`, `min-width: 0` on the fieldset, `max-width: 100%` on the select. The dialog has `overflow-wrap: anywhere`, and its input `max-width: 100%` and `box-sizing: border-box`. There are no breakpoints.
 
 ## Playwright targets
 
-`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Severance (2022)' })` (a group) · `getByText('2 files not fully used in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')`.
+`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Severance (2022)' })` (a group) · `getByText('2 files not fully used in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')` · `getByRole('button', { name: 'Search TMDB for night_ferry' })` · `getByRole('dialog', { name: 'Search TMDB for night_ferry' })`, and inside it `getByRole('textbox', { name: 'Show name' })`, its status and its alert.
 
 ## UI acceptance criteria
 
@@ -213,11 +254,12 @@ Fields only. The architect names and shapes them.
 3. Every folder under Matched is checked and shows the title, year and folder; the poster is shown once per Show. A Show not subscribed to has one select, which reads `New Episodes only`. A subscribed Show shows its kept choice and no select.
 4. Each listed-file reason shows its text. A response with 5,000 listed files in one folder renders one closed `<details>`, and Save selected Shows is still reachable by keyboard.
 5. Two folders for one Show follow the section above: they form one group in one section; not subscribed to, the group has one choice and says what Everything does to a folder not saved.
-6. Save sends one request at a time, in page order, only for checked folders, with the folder, the file count, the TMDB id and the choice shown for its Show. During the run the rows are disabled, and both buttons are `aria-disabled` and ignore clicks.
+6. Save sends one request at a time, in page order, only for checked folders, with the folder, the file count, the TMDB id and the choice shown for its Show. During the run the rows are disabled, and the buttons of "Overlapping requests and leaving" are `aria-disabled` and ignore clicks.
 7. One refused row among several leaves the others saved. The report lists it under Not saved with its reason, followed by the sentence of "Save states" when a folder of the same Show was saved with Everything, and focus is on the Report h2.
 8. A 401 during a run sends no further request and opens the sign-in page. A 403 sends no further request and lists the unsent rows as not saved.
 9. Each refused or failed scan shows its alert, no review, and focus on the scan button. Scanning again works.
 10. At 320px nothing scrolls sideways, and every control works by keyboard.
+11. Every To check row but `bad_name` and `unreadable` has Search TMDB. The dialog follows "Search TMDB for a folder": it sends nothing before a search, shows only the latest answer, and returns focus to its button on Cancel and Escape.
 
 ## Affected surfaces (hints)
 

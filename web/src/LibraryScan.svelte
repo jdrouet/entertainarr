@@ -2,6 +2,7 @@
   import { tick } from 'svelte'
   import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { call, isShow, label, type Show } from './api'
+  import ShowPicker from './ShowPicker.svelte'
 
   type Episode = { season: number; number: number }
   type ListedFile = { path: string; reason: string; episodes: Episode[]; more: number }
@@ -202,6 +203,15 @@
   let reportHeading = $state<HTMLHeadingElement>()
   let statusLine = $state<HTMLParagraphElement>()
   const broken = new SvelteSet<number>()
+  // A new object for each opening, so that the same row gets a new dialog.
+  let opening = $state.raw<{ row: ToCheck } | null>(null)
+
+  // Safari does not focus a clicked button, and the dialog gives the focus back to what had it.
+  function openPicker(row: ToCheck, button: HTMLButtonElement) {
+    if (busy) return
+    button.focus()
+    opening = { row }
+  }
 
   const reasonOf = (body: unknown) =>
     typeof body === 'object' && body !== null && 'reason' in body && typeof body.reason === 'string'
@@ -416,7 +426,22 @@
       {#each review.toCheck as row (row)}
         {@const { folder, files, to_check } = row}
         {@const why = lookUp(checkReasons, to_check.reason) ?? to_check.reason}
-        <li>{folder}: {files === null ? '' : `${fileCount(files)}. `}{why}</li>
+        <li>
+          {folder}: {files === null ? '' : `${fileCount(files)}. `}{why}
+          <!-- The server cannot save a folder with these reasons. -->
+          {#if to_check.reason !== 'bad_name' && to_check.reason !== 'unreadable'}
+            <button
+              type="button"
+              aria-label="Search TMDB for {folder}"
+              aria-disabled={busy ? 'true' : undefined}
+              onclick={(e) => {
+                openPicker(row, e.currentTarget)
+              }}
+            >
+              Search TMDB
+            </button>
+          {/if}
+        </li>
       {/each}
     </ul>
   {/if}
@@ -508,6 +533,18 @@
       </ul>
     {/if}
   {/each}
+{/if}
+
+{#if opening}
+  {#key opening}
+    <ShowPicker
+      folder={opening.row.folder}
+      {poster}
+      onclose={() => {
+        opening = null
+      }}
+    />
+  {/key}
 {/if}
 
 <style>

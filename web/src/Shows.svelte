@@ -1,10 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
-  import { call, isShow, label, type Show } from './api'
-
-  const failed = 'Something went wrong. Try again.'
-  const tmdbDown = 'TMDB is not responding. Try again later.'
+  import { call, failed, isShow, label, searchShows, tmdbDown, type Show } from './api'
 
   let query = $state('')
   let searched = $state('')
@@ -27,25 +24,15 @@
     const submitted = query
     searching = true
     searchError = ''
-    try {
-      const res = await call('GET', `/api/shows?query=${encodeURIComponent(submitted)}`)
-      const body: unknown = res.ok ? await res.json() : null
-      if (n !== searches) return
-      searching = false
-      if (Array.isArray(body) && body.every(isShow)) {
-        results = body
-        searched = submitted
-      } else {
-        results = null
-        if (res.status === 400) searchError = 'Enter a show name.'
-        else if (res.status === 502) searchError = tmdbDown
-        else if (res.status !== 401) searchError = failed
-      }
-    } catch {
-      if (n !== searches) return
-      searching = false
+    const found = await searchShows(submitted)
+    if (n !== searches) return
+    searching = false
+    if (Array.isArray(found)) {
+      results = found
+      searched = submitted
+    } else {
       results = null
-      searchError = failed
+      searchError = found ?? ''
     }
   }
 

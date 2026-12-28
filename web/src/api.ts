@@ -34,6 +34,23 @@ export function label(s: Show): string {
   return s.first_air_year === null ? s.title : `${s.title} (${String(s.first_air_year)})`
 }
 
+export const failed = 'Something went wrong. Try again.'
+export const tmdbDown = 'TMDB is not responding. Try again later.'
+
+// The Shows TMDB finds, the text of the alert, or null on the way to sign-in. Never throws.
+export async function searchShows(query: string): Promise<Show[] | string | null> {
+  try {
+    const res = await call('GET', `/api/shows?query=${encodeURIComponent(query)}`)
+    const body: unknown = res.ok ? await res.json() : null
+    if (Array.isArray(body) && body.every(isShow)) return body
+    if (res.status === 401) return null
+    if (res.status === 400) return 'Enter a show name.'
+    return res.status === 502 ? tmdbDown : failed
+  } catch {
+    return failed
+  }
+}
+
 export type Movie = {
   tmdb_id: number
   title: string
