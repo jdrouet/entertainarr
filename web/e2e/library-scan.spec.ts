@@ -1501,39 +1501,207 @@ test('of two results with one label, the chosen one is read', async ({ page }) =
   await expect.poll(() => read).toMatchObject([{ tmdb_id: 102 }])
 })
 
-test('a Show that another folder has cannot be chosen', async ({ page }) => {
-  await previews(page, answer(matched('amber', harbour, { files: 6 })))
-  const all = found(show(1, 'A'), show(2, 'N'), harbour, show(3, 'B'))
-  await searches(page, all, all)
+test('choosing a Show reads its other folders with it and keeps their boxes and choice', async ({
+  page,
+}) => {
+  const bodies = await saves(page)
+  const read = await previews(
+    page,
+    answer(
+      matched('a1', harbour, { files: 5, add: 2, listed: [listed('a.mkv', 'extra', [1])] }),
+      matched('night_ferry', harbour, { files: 7, add: 4 }),
+    ),
+  )
+  await searches(page, found(harbour))
   await scanned(
     page,
-    matched('a', show(1, 'A')),
-    matched('n', show(2, 'N'), { add: 0, newOnly: true }),
-    toCheck('amber', 'no_match'),
+    matched('a1', harbour, { files: 4, add: 3 }),
+    matched('z', show(1, 'A')),
+    toCheck('a1', 'bad_name', 2),
     toCheck('night_ferry', 'no_match'),
   )
-  await box(page, 'A (2001) from a').uncheck()
-  const taken = 'Already matched to another folder.'
-  const results = (folder: string) => picker(page, folder).getByRole('listitem')
+  await box(page, 'Harbour Lights (2019) from a1').uncheck()
+  await choiceOf(page, harbourName).selectOption('Everything')
+  await choose(page, harbourName)
 
-  await chooseButton(page, 'amber').click()
-  await searchFor(page, 'a')
-  await expect(results('amber')).toHaveText([
-    `A (2001) ${taken}`,
-    `N (2001) ${taken}`,
-    'Harbour Lights (2019) Choose',
-    'B (2001) Choose',
+  await expect
+    .poll(() => read)
+    .toEqual([
+      {
+        tmdb_id: 8,
+        folders: [
+          { folder: 'night_ferry', files: 6 },
+          { folder: 'a1', files: 4 },
+        ],
+      },
+    ])
+  await expect(rows(page, 'To check')).toHaveText(['a1: 2 files. Its name cannot be read.'])
+  const group = rows(page, 'Matched').filter({ hasText: harbourName })
+  await expect(group.locator(':scope > ul > li > p')).toHaveText([
+    '5 files. 2 Episodes will be added to the Library.',
+    '7 files. 4 Episodes will be added to the Library.',
   ])
-  await expect(results('amber').getByRole('button')).toHaveCount(2)
-  await resultButton(page, harbourName, 'amber').click()
+  await expect(group.locator(':scope > ul > li > label')).toHaveText([
+    'Harbour Lights (2019) from a1',
+    'Harbour Lights (2019) from night_ferry',
+  ])
+  await expect(page.locator('summary')).toHaveText(['1 file not fully used in a1'])
+  await expect(rows(page, 'Matched').first()).toContainText(
+    'A (2001) from z 2 files. 1 Episode will be added to the Library.',
+  )
+  await expect(box(page, 'Harbour Lights (2019) from a1')).not.toBeChecked()
+  await expect(box(page, 'Harbour Lights (2019) from night_ferry')).toBeChecked()
+  await expect(choiceOf(page, harbourName).locator('option:checked')).toHaveText('Everything')
+  await expect(page.getByRole('status')).toHaveText(
+    'night_ferry is matched to Harbour Lights (2019). 7 files. 4 Episodes will be added to the Library. 2 folders are matched to this Show.',
+  )
+  await expect(review(page)).toBeFocused()
+
+  await box(page, 'Harbour Lights (2019) from a1').check()
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  const sent = { tmdb_id: 8, new_episodes_only: false }
+  expect(bodies).toEqual([
+    { folder: 'z', files: 2, tmdb_id: 1, new_episodes_only: true },
+    { folder: 'a1', files: 5, ...sent },
+    { folder: 'night_ferry', files: 7, ...sent, picked: true },
+  ])
+})
+
+test('a folder chosen earlier stays saved as picked when its Show gets another', async ({
+  page,
+}) => {
+  const bodies = await saves(page)
+  const amber = matched('amber', harbour, { files: 7 })
+  const zulu = matched('zulu', harbour, { files: 3 })
+  const read = await previews(
+    page,
+    answer(amber, zulu),
+    answer(matched('night_ferry', harbour, { files: 6 }), amber, zulu),
+  )
+  await searches(page, found(harbour), found(harbour))
+  await scanned(page, zulu, toCheck('amber', 'no_match'), toCheck('night_ferry', 'no_match'))
+  await choose(page, harbourName, 'amber')
+  await choose(page, harbourName)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText(
+    'night_ferry is matched to Harbour Lights (2019). 6 files. 1 Episode will be added to the Library. 3 folders are matched to this Show.',
+  )
+  expect(read[1]).toEqual({
+    tmdb_id: 8,
+    folders: [
+      { folder: 'night_ferry', files: 6 },
+      { folder: 'zulu', files: 3 },
+      { folder: 'amber', files: 7 },
+    ],
+  })
+
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  const sent = { tmdb_id: 8, new_episodes_only: true }
+  expect(bodies).toEqual([
+    { folder: 'amber', files: 7, ...sent, picked: true },
+    { folder: 'night_ferry', files: 6, ...sent, picked: true },
+    { folder: 'zulu', files: 3, ...sent },
+  ])
+})
+
+test('a Show that gets a chosen folder is placed and announced as a whole', async ({ page }) => {
+  const cases = [
+    {
+      opened: 'x',
+      s: show(11, 'P'),
+      adds: 1,
+      other: 0,
+      section: 'Matched',
+      says: '1 Episode will be added to the Library.',
+    },
+    {
+      opened: 'y',
+      s: show(12, 'Q'),
+      adds: 0,
+      other: 1,
+      section: 'Matched',
+      says: 'No Episode will be added to the Library.',
+    },
+    {
+      opened: 'w',
+      s: show(13, 'R'),
+      adds: 0,
+      other: 0,
+      section: 'Nothing to add',
+      says: 'No Episode to add.',
+    },
+  ]
+  const kept = (folder: string, s: ReturnType<typeof show>, add: number) =>
+    matched(folder, s, { add, newOnly: true })
+  const read = await previews(
+    page,
+    ...cases.map((c) => answer(kept(c.opened, c.s, c.adds), kept(`${c.s.title}1`, c.s, c.other))),
+  )
+  await searches(page, ...cases.map((c) => found(c.s)))
+  await scanned(
+    page,
+    ...cases.map((c) => kept(`${c.s.title}1`, c.s, c.other)),
+    ...cases.map((c) => toCheck(c.opened, 'no_match', 2)),
+  )
+
+  for (const [i, c] of cases.entries()) {
+    const name = `${c.s.title} (2001)`
+    await choose(page, name, c.opened)
+    await expect
+      .poll(() => read[i])
+      .toEqual({
+        tmdb_id: c.s.tmdb_id,
+        folders: [
+          { folder: c.opened, files: 2 },
+          { folder: `${c.s.title}1`, files: 2 },
+        ],
+      })
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('status')).toHaveText(
+      `${c.opened} is matched to ${name}. 2 files. ${c.says} 2 folders are matched to this Show.`,
+    )
+    const group = rows(page, c.section).filter({ hasText: name })
+    await expect(group).toContainText(`from ${c.opened}`)
+    await expect(group).toContainText(`from ${c.s.title}1`)
+    if (c.section === 'Matched')
+      for (const folder of [c.opened, `${c.s.title}1`])
+        await expect(box(page, `${name} from ${folder}`)).toBeChecked()
+  }
+})
+
+test('an answer that does not fit the folders asked moves nothing', async ({ page }) => {
+  const a = matched('night_ferry', harbour, { files: 6 })
+  const b = matched('b', harbour, { files: 5 })
+  const c = matched('c', harbour)
+  const misfits: [string, Answer][] = [
+    ['opened folder twice', answer(a, a)],
+    ['other folder twice', answer(b, b)],
+    ['a folder not asked for one asked', answer(a, c)],
+    ['a row short', answer(a)],
+    ['a row too many', answer(a, b, c)],
+    ['other folder of another Show', answer(a, matched('b', show(9, 'B')))],
+    ['other folder to check', answer(a, toCheck('b', 'no_match'))],
+  ]
+  const read = await previews(page, ...misfits.map(([, misfit]) => misfit), answer(b, a))
+  await searches(page, found(harbour))
+  await scanned(page, matched('b', harbour, { files: 4 }), toCheck('night_ferry', 'no_match'))
   await chooseButton(page).click()
   await searchFor(page, 'a')
-  await expect(results('night_ferry')).toHaveText([
-    `A (2001) ${taken}`,
-    `N (2001) ${taken}`,
-    `Harbour Lights (2019) ${taken}`,
-    'B (2001) Choose',
-  ])
+  const dialog = picker(page)
+  const result = resultButton(page, harbourName)
+
+  for (const [i, [name]] of misfits.entries()) {
+    await result.click()
+    await expect.poll(() => read.length).toBe(i + 1)
+    await expect(dialog.getByRole('alert'), name).toHaveText(notRead)
+    await expect(dialog.getByRole('status'), name).toHaveText('')
+    await expect(rows(page, 'To check'), name).toHaveCount(1)
+    await expect(rows(page, 'Matched'), name).toHaveText([/from b\s+4 files\./])
+  }
+  await result.click()
+  await expect(rows(page, 'Matched').locator('li p')).toHaveText([/^5 files\./, /^6 files\./])
 })
 
 test('nothing scrolls sideways at 320px', async ({ page }) => {
@@ -1567,7 +1735,7 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   await searchFor(page, 'a')
   await expect(dialog.getByRole('listitem')).toHaveText([
     `${long} (2001) Choose`,
-    `${long}g (2001) Already matched to another folder.`,
+    `${long}g (2001) Choose`,
   ])
   await fits()
   await searchFor(page, long)

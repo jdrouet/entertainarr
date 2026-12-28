@@ -8,14 +8,12 @@
     folder,
     files,
     poster,
-    taken,
     preview,
     onclose,
   }: {
     folder: string
     files: string
     poster: Snippet<[Show]>
-    taken: (tmdbId: number) => boolean
     preview: (show: Show) => Promise<(() => void) | string | null>
     onclose: () => void
   } = $props()
@@ -119,18 +117,14 @@
         <li>
           {@render poster(s)}
           {name(s)}
-          {#if taken(s.tmdb_id)}
-            Already matched to another folder.
-          {:else}
-            <button
-              type="button"
-              aria-label="Choose {name(s)}"
-              aria-disabled={pending ? 'true' : undefined}
-              onclick={() => choose(s)}
-            >
-              Choose
-            </button>
-          {/if}
+          <button
+            type="button"
+            aria-label="Choose {name(s)}"
+            aria-disabled={pending ? 'true' : undefined}
+            onclick={() => choose(s)}
+          >
+            Choose
+          </button>
         </li>
       {/each}
     </ul>
