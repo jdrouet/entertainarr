@@ -10,7 +10,7 @@ When the household already has TV shows on disk, the Admin wants the app to reco
 
 1. Admin home shows a **Library scan** link (`<a href="/library-scan">`) after **Migrate from lidarr**. Only the Admin sees it.
 2. The Admin selects **Scan the TV Library folder**. The scan saves nothing.
-3. The review lists every folder. The Admin chooses the Show of a folder to check if wanted, changes a wrong Show when its folder is alone in it, clears the folders not wanted, changes a choice if needed, then selects **Save selected Shows**.
+3. The review lists every folder. The Admin chooses the Show of a folder to check if wanted, changes a wrong Show, clears the folders not wanted, changes a choice if needed, then selects **Save selected Shows**.
 4. The page sends one request per selected folder, in page order, each after the previous answer.
 5. The report replaces the review. To retry or continue, the Admin scans again.
 
@@ -50,15 +50,19 @@ fieldset  legend > h3 "Matched"
         label Episodes wanted [select: New Episodes only | Everything]
         ul  li  label [x] Paper Moons (2020) from Paper Moons (2020)
                 p  3 files. 3 Episodes will be added to the Library.
+                button "Change Show"
             li  label [x] Paper Moons (2020) from paper_moons_2020
                 p  1 file. 1 Episode will be added to the Library.
+                button "Change Show"
     li  [poster] Severance (2022)                              <- a group already subscribed to
         p  2 folders are matched to this Show. An Episode in more than one selected folder is added once.
         p  Already subscribed. It keeps its choice: Everything.
         ul  li  label [x] Severance (2022) from Severance (2022)
                 p  2 files. 2 Episodes will be added to the Library.
+                button "Change Show"
             li  label [x] Severance (2022) from severance_2022
                 p  9 files. No Episode will be added to the Library.
+                button "Change Show"
                 details
     li  label [x] [poster] The Wire (2002) from The Wire (2002)
         p  12 files. 2 Episodes will be added to the Library.
@@ -106,14 +110,14 @@ dialog aria-labelledby=h2
 - **Matched** holds the Shows that saving would change: a Show not subscribed to, even with no usable file, or a subscribed Show with Episodes to add in any of its folders. A Show is placed whole, so a group is never split over two sections. Every folder under Matched has a checkbox and is preselected, even with no Episode to add: otherwise, with one Episode in both folders, clearing the first would leave no way to save the second. **Nothing to add** holds subscribed Shows with no Episode to add in any folder, so they have no checkbox and send no request. A group there says only `2 folders are matched to this Show.`
 - **Choice.** One native `<select>` per Show, `New Episodes only` by default. It is one tab stop and shows the current value, and the choice is sent with each folder of the Show. A subscribed Show has no select.
 - **To check** comes first because it is the only section that needs a decision. Each row has **Choose a Show**, except `bad_name` and `unreadable`: the server cannot save those folders.
-- **Change Show.** A folder alone in its Show, under Matched or Nothing to add, has **Change Show**. A folder in a group has none.
+- **Change Show.** Each folder under Matched and Nothing to add has **Change Show**, also in a group.
 - **Empty sections.** With no Matched Show, `<p>Nothing to save.</p>` replaces the two explanatory paragraphs, the fieldset and the save button. An empty Nothing to add or To check list keeps its h3 and shows `None.`, as in the Migration reports. The same holds for both report lists.
 - **Counts.** Use the singular for 1: `1 file.`, `1 Episode will be added to the Library.`, `1 file not fully used in …`. For 0: `No Episode will be added to the Library.` and `No Episodes added to the Library.`
 - **No `<form>` in the review.** Its buttons are `type="button"`, so Enter on a checkbox cannot start a save. The dialog has one, so Enter in its field searches.
 
 ## Choose the Show of a folder
 
-When the scan could not match a folder, or matched a folder that is alone in its Show to the wrong one, the Admin chooses its Show among the TMDB results, with **Choose a Show** or **Change Show**. The server reads the folder's files against that Show, together with the other folders the page gives that Show, and saves nothing. **Save selected Shows** then saves the folder like any matched one, and a folder left alone is not saved.
+When the scan could not match a folder, or matched a folder to the wrong one, the Admin chooses its Show among the TMDB results, with **Choose a Show** or **Change Show**. The server reads the folder's files against that Show, together with the other folders the page gives that Show, and saves nothing. **Save selected Shows** then saves the folder like any matched one, and a folder left alone is not saved.
 
 One native `<dialog>`, opened with `showModal()`, so a scan, a save or a second dialog cannot start while it is open. From **Change Show**, the first paragraph also says `Now matched to <Show>.`, and the result that is this Show reads `Current Show` in place of its button. When it is subscribed to, a second paragraph says `<Show> stays subscribed, and its Episodes already in the Library stay there.` The field is `type="text"`: with `search`, Chromium's first Escape clears the field instead of closing.
 
@@ -145,19 +149,22 @@ An alert leaves the status empty. A Show ends with `, TMDB <id>` when another Sh
 | After a choice | What the Admin sees |
 |---|---|
 | Preview pending | Dialog status `Reading the files for Harbour Lights (2019).`, no alert, the results stay. Search and every Choose are `aria-disabled` and ignore activation, and submitting the form does nothing. Focus stays on the chosen button, and the status is scrolled into view, because a long list can hide it. |
-| Done | The dialog closes and the folder is in its section, selected if under Matched. From To check, focus moves to the next **Choose a Show** button there, else the previous one, else the Review h2. From Change Show, every other box and choice stays, and focus moves to the folder's **Change Show** in its new place, else, when it joins a group, to the Review h2. The page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` When the Show has other folders, the folder joins them as one group and the status ends with `2 folders are matched to this Show.` |
+| Done | The dialog closes and the folder is in its section, selected if under Matched. From To check, focus moves to the next **Choose a Show** button there, else the previous one, else the Review h2. From Change Show, every other box and choice stays, and focus moves to the folder's **Change Show** in its new place. The page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` When the Show has other folders, the folder joins them as one group and the status ends with `2 folders are matched to this Show.` |
 | Done, under Nothing to add | The same, with `6 files. No Episode to add.` A group is there only when the Show is subscribed to and no folder of it adds an Episode. |
 | 401 | Sign-in page. |
 | 404 | Dialog alert `TMDB no longer knows this Show. Choose another.` |
+| 404 for the Show left behind | Dialog alert `TMDB no longer knows <Show left behind>. Nothing changed. Scan again.` |
 | 403 | Dialog alert `Only the Admin can scan the Library.` |
 | 502 (TMDB) | Dialog alert `TMDB is not responding. Try again later.` |
 | `folder_missing`, `folder_unreadable`, `fewer_files`, with the folder's name | Dialog alert `Nothing changed. <folder>: <text>`, with the reason's text in "Save states". |
 | `missing`, `unreadable` | Dialog alert with the scan's alert text. |
 | Other status, network cut, or an answer that is malformed or not for the folders asked and this Show | Dialog alert `The files could not be read. Nothing changed. Try again.`, empty status. The alert is scrolled into view. Nothing moves, and the results can be used again. |
 
-A refusal behaves like the last row: empty status, nothing moves, and the results can be used again. A refusal that names a folder may name another folder of the Show.
+A refusal behaves like the last row: empty status, nothing moves, and the results can be used again. A refusal that names a folder may name another folder of either Show.
 
-**The Show's other folders.** Their counts and listed files are read again, because an Episode in two folders is counted once. Their checkboxes and the Show's choice stay as they were, and a group that comes from Nothing to add starts selected.
+**The Show's other folders.** Their counts and listed files are read again, because an Episode in two folders is counted once. Their checkboxes and the Show's choice stay as they were: a folder is selected unless the Admin cleared it, also in a group that comes from Nothing to add.
+
+**The Show left behind.** When it keeps folders on the page, they are read again without the changed folder, after the chosen Show, because a file listed as extra may now be one to add. Both answers apply or neither. The boxes and the choice stay. Its section follows its new counts, and a single folder left is no longer a group.
 
 **Closing.** Cancel and Escape close the dialog, and focus returns to the **Choose a Show** or **Change Show** button that opened it. Each opening starts with the title of its folder.
 
@@ -190,11 +197,11 @@ A Show chosen by the Admin wins over this rule when that folder is saved. A choi
 
 Recorded files come from a save or from a sonarr Migration. An Import records no path, so a folder with only imported files is matched by nfo or name. A save that adds no Episode records nothing, so the next scan matches the folder as it did before. When recorded files of two Shows lie in one folder, or TMDB no longer has the recorded Show, the nfo and the name are used.
 
-Unsubscribing from a Show removes its records. A folder matched only by them is then to check again, and saving it from an older review is refused with `match_changed`. A record stays when its file is gone, and it wins over an nfo corrected later: to have the scan match the folder by its nfo or name, the Admin unsubscribes from the Show. **Change Show** gives a folder alone in its Show another one, and removes no record. So a folder saved for both can have recorded files of two Shows: the nfo and the name are then used, until the Admin unsubscribes from the first. Records hold the full path. After a change of `library.tv` or a rename of the folder, they no longer count for it.
+Unsubscribing from a Show removes its records. A folder matched only by them is then to check again, and saving it from an older review is refused with `match_changed`. A record stays when its file is gone, and it wins over an nfo corrected later: to have the scan match the folder by its nfo or name, the Admin unsubscribes from the Show. **Change Show** gives a folder another Show, and removes no record. So a folder saved for both can have recorded files of two Shows: the nfo and the name are then used, until the Admin unsubscribes from the first. Records hold the full path. After a change of `library.tv` or a rename of the folder, they no longer count for it.
 
 ## Two folders for one Show
 
-The folders of one Show form one group, subscribed to or not, and each is saved by itself, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. A Show not subscribed to has one choice, sent with each folder, and the first folder saved sets it. The review counts an Episode to add that is in both folders once, in the folder whose file is used, and lists the other file as `extra`. A save reads one folder at a time, so the first folder saved gets the Episode and its file is recorded, even a sample or a file the review listed as `extra`. Later scans keep the recorded file as the one used and list the other as extra. The Episode is in the Library either way, and the report gives the real counts, which can be split differently between the folders. Clearing a checkbox does not recount the review. No folder of a group has **Change Show**.
+The folders of one Show form one group, subscribed to or not, and each is saved by itself, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. A Show not subscribed to has one choice, sent with each folder, and the first folder saved sets it. The review counts an Episode to add that is in both folders once, in the folder whose file is used, and lists the other file as `extra`. A save reads one folder at a time, so the first folder saved gets the Episode and its file is recorded, even a sample or a file the review listed as `extra`. Later scans keep the recorded file as the one used and list the other as extra. The Episode is in the Library either way, and the report gives the real counts, which can be split differently between the folders. Clearing a checkbox does not recount the review.
 
 With Everything, an aired Episode is Wanted when it is not in the Library. So once one folder is saved, an aired Episode found only in a folder that is not saved, or not saved yet, is Wanted and may be downloaded, unless it is in the Library already. The page says so before the save, in a group not subscribed to. After the save, the report says it only for a folder that was selected and not saved (see "Save states"). With New Episodes only, such an Episode is Left out if it aired before the day the Show was subscribed to. A new scan lists it as an addition again, and saving that folder then adds it.
 
@@ -277,16 +284,16 @@ Fields only. The architect names and shapes them.
   - To check: reason.
 - **Scan refused:** reason.
 - **Save sends:** folder name, file count shown, TMDB id shown, and the choice, which is absent for a Show shown as already subscribed to; for a folder whose Show the Admin chose, a flag that says so.
-- **Preview sends:** TMDB id of the chosen Show; name and file count shown of the folder and of each other folder of that Show.
+- **Preview sends:** TMDB id of the chosen Show; name and file count shown of the folder and of each other folder of that Show; then, in a second request, the Show left behind with its folders.
 - **Preview answers:** one row per folder, in the shape of a matched scan row; or a refusal, with its reason and the folder's name when one folder causes it.
 - **Save answers:** number of Episodes added and the Show's choice after the save; or a refusal reason.
 - **Search:** the title. Answer: per Show, TMDB id, title, first-air year, poster URL.
 
 ## Accessibility
 
-- Tab order: Back to home, scan button, Choose a Show per To check row, then per Matched row, each where it is shown: for a folder alone in its Show, its checkbox, select, Change Show and summary; for a group, the select, then per folder its checkbox and summary; then Save selected Shows, then under Nothing to add each lone folder's Change Show and each summary. In the dialog, focus starts in the field, then Search, Cancel and each Choose.
+- Tab order: Back to home, scan button, Choose a Show per To check row, then per Matched row, each where it is shown: for a folder alone in its Show, its checkbox, select, Change Show and summary; for a group, the select, then per folder its checkbox, Change Show and summary; then Save selected Shows, then under Nothing to add each folder's Change Show and then its summary. In the dialog, focus starts in the field, then Search, Cancel and each Choose.
 - Each row button is named `Choose a Show for <folder>` or `Change Show of <folder>`, and each result button `Choose <label>`, with `, TMDB <id>` when shown. The dialog is named by its h2.
-- After a choice from To check, focus is on the next **Choose a Show** button there, else the previous one, else the Review h2; after a change, on the folder's **Change Show**, else the Review h2. The page's status is set after the dialog closes, or it would not be announced.
+- After a choice from To check, focus is on the next **Choose a Show** button there, else the previous one, else the Review h2; after a change, on the folder's **Change Show**. The page's status is set after the dialog closes, or it would not be announced.
 - The label text `<Show> from <folder>` is the checkbox's name, so two folders of one Show stay distinct. The select of a Show with one folder has `aria-label="Episodes wanted for <Show> from <folder>"`, because two different Shows can have the same label; in a group it is `Episodes wanted for <Show>`. Both begin with the visible label. The summary names its folder.
 - The poster has `alt=""` and is not rendered when its URL is null or fails, as on `/shows`.
 - The page's only live regions are the one status and the alert. The dialog has its own pair, because the page's are inert behind it. The status gives one message per folder sent, and one after a choice. The review and report are read from the focused h2.
@@ -296,7 +303,7 @@ Fields only. The architect names and shapes them.
 
 ## Playwright targets
 
-`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Severance (2022)' })` (a group) · `getByText('2 files not fully used in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')` · `getByRole('button', { name: 'Choose a Show for night_ferry' })` · `getByRole('button', { name: 'Change Show of fallout_2024' })` · `getByRole('dialog', { name: 'Choose a Show for night_ferry' })`, and inside it `getByRole('textbox', { name: 'Show name' })`, `getByRole('button', { name: 'Choose Harbour Lights (2019)' })`, its status and its alert.
+`getByRole('link', { name: 'Library scan' })` · `getByRole('button', { name: 'Scan the TV Library folder' })` · `getByRole('heading', { name: 'Review' })` · `getByRole('checkbox', { name: 'Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Fallout (2024) from fallout_2024' })` · `getByRole('combobox', { name: 'Episodes wanted for Paper Moons (2020)' })` (a group) · `getByText('2 files not fully used in fallout_2024')` · `getByRole('button', { name: 'Save selected Shows' })` · `getByRole('heading', { name: 'Report' })` · `getByRole('status')` / `getByRole('alert')` · `getByRole('button', { name: 'Choose a Show for night_ferry' })` · `getByRole('button', { name: 'Change Show of fallout_2024' })` · `getByRole('dialog', { name: 'Choose a Show for night_ferry' })`, and inside it `getByRole('textbox', { name: 'Show name' })`, `getByRole('button', { name: 'Choose Harbour Lights (2019)' })`, its status and its alert.
 
 ## UI acceptance criteria
 
@@ -311,8 +318,8 @@ Fields only. The architect names and shapes them.
 9. Each refused or failed scan shows its alert, no review, and focus on the scan button. Scanning again works.
 10. At 320px nothing scrolls sideways, and every control works by keyboard.
 11. Every To check row but `bad_name` and `unreadable` has Choose a Show. The dialog follows "Choose the Show of a folder": a scan sends no search, and opening the dialog sends one, unless the title is empty. The dialog shows only the latest answer and returns focus to its button on Cancel and Escape.
-12. Choosing a result sends one preview and no save. The folder moves only when the answer is for the folders asked and that Show. A Show that other folders on the page have can be chosen: its folders are read together and shown as one group.
-13. A folder alone in its Show, under Matched or Nothing to add, has Change Show, and a folder of a group has none. Its dialog names the current Show and does not offer it, and a change follows "Choose the Show of a folder".
+12. Choosing a result sends one preview, a second one for the Show left behind when it keeps folders, and no save. Folders move only when each answer is for the folders asked and its Show. A Show that other folders on the page have can be chosen: its folders are read together and shown as one group.
+13. Each folder under Matched and Nothing to add has Change Show. Its dialog names the current Show and does not offer it, and a change follows "Choose the Show of a folder".
 
 ## Affected surfaces (hints)
 

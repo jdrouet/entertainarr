@@ -154,7 +154,7 @@ pub enum ScanRefusal {
     FolderUnreadable,
     #[error("the Show folder has fewer files than at the scan")]
     FewerFiles,
-    #[error("the Show folder now matches another Show")]
+    #[error("the Show folder no longer matches this Show")]
     MatchChanged,
     #[error("the Show is no longer subscribed to")]
     NotSubscribed,
@@ -578,7 +578,7 @@ where
     ///
     /// # Errors
     /// `Forbidden` for a User, before anything is read. [`Error::ScanRefused`] if the folder is
-    /// missing or unreadable, holds fewer videos than the scan showed, matches another Show than
+    /// missing or unreadable, holds fewer videos than the scan showed, no longer matches the Show
     /// the scan showed when the Show was not picked, or its Show is not subscribed to and no choice
     /// is given. `UnknownShow` if TMDB lacks a picked Show. `Clock` if the clock is out of range,
     /// or a metadata or store error.

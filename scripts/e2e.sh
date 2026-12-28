@@ -1264,7 +1264,7 @@ expect_status 200 "$s" "scan without the nfo"
 [ "$(cat "$dir/b")" = "$rescanned" ] || fail "scan without the nfo: unexpected body: $(cat "$dir/b")"
 mv "$dir/tvshow.nfo" "$dir/scan-tv/by_nfo/tvshow.nfo"
 # A picked Show is saved for a folder the scan matched to no Show.
-changed='{"error":"the Show folder now matches another Show","reason":"match_changed"}'
+changed='{"error":"the Show folder no longer matches this Show","reason":"match_changed"}'
 confirm "$cookie" unknown_2020 1 7 true 409 "$changed"
 confirm "$cookie" unknown_2020 1 9 true 404 '{"error":"unknown Show"}' true
 confirm "$cookie" unknown_2020 1 7 true 200 '{"episodes_added":1,"new_episodes_only":false}' true

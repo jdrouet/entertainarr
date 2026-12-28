@@ -4420,7 +4420,7 @@ mod tests {
             (
                 CONFIRM.replace(r#""tmdb_id":1"#, r#""tmdb_id":4"#),
                 "match_changed",
-                "the Show folder now matches another Show",
+                "the Show folder no longer matches this Show",
             ),
             (
                 CONFIRM.replace(r#","new_episodes_only":true"#, ""),

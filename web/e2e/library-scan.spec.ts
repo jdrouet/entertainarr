@@ -190,7 +190,7 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'Zed_folder: This folder cannot be read.',
   ])
   await expect(rows(page, 'Matched')).toHaveText([
-    'Fallout (2024) 2 folders are matched to this Show. An Episode in more than one selected folder is added once. Already subscribed. It keeps its choice: Everything. Fallout (2024) from Fallout (2024) 1 file. 3 Episodes will be added to the Library. Fallout (2024) from fallout_2024 10 files. 1 Episode will be added to the Library.',
+    'Fallout (2024) 2 folders are matched to this Show. An Episode in more than one selected folder is added once. Already subscribed. It keeps its choice: Everything. Fallout (2024) from Fallout (2024) 1 file. 3 Episodes will be added to the Library. Change Show Fallout (2024) from fallout_2024 10 files. 1 Episode will be added to the Library. Change Show',
     /^\s*Zulu from zulu\s+1 file\.\s+No Episode will be added to the Library\.\s+Episodes wanted\s+New Episodes only\s*Everything\s+Change Show\s*$/,
   ])
   await expect(rows(page, 'Nothing to add')).toHaveText([
@@ -212,6 +212,8 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'Scan the TV Library folder',
     'Choose a Show',
     'Choose a Show',
+    'Change Show',
+    'Change Show',
     'Change Show',
     'Save selected Shows',
     'Change Show',
@@ -280,7 +282,7 @@ test('a Show is placed whole, with a checkbox on each folder under Matched', asy
   const nothing = rows(page, 'Nothing to add')
 
   await expect(nothing).toHaveText([
-    /^\s*B \(2001\)\s+2 folders are matched to this Show\.\s+B \(2001\) from b1\s+2 files\. No Episode to add\..*not fully used in b1.*B \(2001\) from b2\s+2 files\. No Episode to add\.\s*$/,
+    /^\s*B \(2001\)\s+2 folders are matched to this Show\.\s+B \(2001\) from b1\s+2 files\. No Episode to add\.\s+Change Show\s.*not fully used in b1.*B \(2001\) from b2\s+2 files\. No Episode to add\.\s+Change Show\s*$/,
   ])
   await expect(rows(page, 'Matched')).toHaveCount(1)
   await expect(rows(page, 'Matched').getByRole('checkbox')).toHaveCount(2)
@@ -288,7 +290,7 @@ test('a Show is placed whole, with a checkbox on each folder under Matched', asy
   await expect(box(page, 'A (2001) from a2')).toBeChecked()
   await expect(nothing.getByRole('checkbox')).toHaveCount(0)
   await expect(nothing.getByRole('combobox')).toHaveCount(0)
-  await expect(nothing.getByRole('button')).toHaveCount(0)
+  await expect(nothing.getByRole('button')).toHaveText(['Change Show', 'Change Show'])
   await expect(page.getByRole('status')).toHaveText(
     'Scan finished: 2 to save, 0 to check, 2 with nothing to add.',
   )
@@ -374,8 +376,10 @@ test('Tab goes through a group from its choice to each folder', async ({ page })
   for (const next of [
     page.getByRole('combobox'),
     box(page, 'A (2001) from a1'),
+    changeButton(page, 'a1'),
     page.locator('summary'),
     box(page, 'A (2001) from a2'),
+    changeButton(page, 'a2'),
     saveButton(page),
   ]) {
     await page.keyboard.press('Tab')
@@ -1340,7 +1344,7 @@ test('only a chosen folder is saved as picked, until the next scan', async ({ pa
   const bodies = await saves(page)
   const fitting = matched('night_ferry', harbour, { files: 7 })
   await previews(page, answer(fitting))
-  await searches(page, found(harbour))
+  await searches(page, found(show(5, 'Night Ferry')), found(harbour))
   await scanned(
     page,
     matched('a', show(1, 'A')),
@@ -1351,7 +1355,10 @@ test('only a chosen folder is saved as picked, until the next scan', async ({ pa
   await saveButton(page).click()
   await expect(page.getByRole('alert')).toHaveText('Select at least one Show.')
 
-  await choose(page, harbourName)
+  await chooseButton(page).click()
+  await expect(resultButton(page, 'Night Ferry (2001)')).toBeVisible()
+  await searchFor(page, 'Harbour Lights')
+  await resultButton(page, harbourName).click()
   await expect(box(page, 'Harbour Lights (2019) from night_ferry')).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(0)
   await box(page, 'A (2001) from a').check()
@@ -1595,18 +1602,22 @@ test('a folder chosen earlier stays saved as picked when its Show gets another',
   const bodies = await saves(page)
   const amber = matched('amber', harbour, { files: 7 })
   const zulu = matched('zulu', harbour, { files: 3 })
+  const plain = matched('plain', harbour, { files: 4 })
+  const away = show(1, 'A')
   const read = await previews(
     page,
-    answer(amber, zulu),
-    answer(matched('night_ferry', harbour, { files: 6 }), amber, zulu),
+    answer(amber, zulu, plain),
+    answer(matched('night_ferry', harbour, { files: 6 }), amber, zulu, plain),
+    answer(matched('zulu', away, { files: 3 })),
+    answer(amber, matched('night_ferry', harbour, { files: 6 }), plain),
   )
-  await searches(page, found(harbour), found(harbour))
-  await scanned(page, zulu, toCheck('amber', 'no_match'), toCheck('night_ferry', 'no_match'))
+  await searches(page, found(harbour), found(harbour), found(away))
+  await scanned(page, zulu, toCheck('amber', 'no_match'), toCheck('night_ferry', 'no_match'), plain)
   await choose(page, harbourName, 'amber')
   await choose(page, harbourName)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('status')).toHaveText(
-    'night_ferry is matched to Harbour Lights (2019). 6 files. 1 Episode will be added to the Library. 3 folders are matched to this Show.',
+    'night_ferry is matched to Harbour Lights (2019). 6 files. 1 Episode will be added to the Library. 4 folders are matched to this Show.',
   )
   expect(read[1]).toEqual({
     tmdb_id: 8,
@@ -1614,16 +1625,22 @@ test('a folder chosen earlier stays saved as picked when its Show gets another',
       { folder: 'night_ferry', files: 6 },
       { folder: 'zulu', files: 3 },
       { folder: 'amber', files: 7 },
+      { folder: 'plain', files: 4 },
     ],
   })
 
+  await changeButton(page, 'zulu').click()
+  await resultButton(page, 'A (2001)', 'zulu').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
   await saveButton(page).click()
   await expect(report(page)).toBeVisible()
-  const sent = { tmdb_id: 8, new_episodes_only: true }
+  const sent = { new_episodes_only: true, picked: true }
   expect(bodies).toEqual([
-    { folder: 'amber', files: 7, ...sent, picked: true },
-    { folder: 'night_ferry', files: 6, ...sent, picked: true },
-    { folder: 'zulu', files: 3, ...sent },
+    { folder: 'zulu', files: 3, tmdb_id: 1, ...sent },
+    { folder: 'amber', files: 7, tmdb_id: 8, ...sent },
+    { folder: 'night_ferry', files: 6, tmdb_id: 8, ...sent },
+    { folder: 'plain', files: 4, tmdb_id: 8, new_episodes_only: true },
   ])
 })
 
@@ -1794,9 +1811,14 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   const first = page
     .locator('fieldset li > ul > li')
     .filter({ has: box(page, `${long}g (2001) from ${long}3`) })
-  const counts = await first.locator('p').boundingBox()
+  const change = await first.locator('button').boundingBox()
   const files = await first.locator('details').boundingBox()
-  expect((files?.y ?? 0) - (counts?.y ?? 0) - (counts?.height ?? 0)).toBeLessThan(8)
+  const gap = (files?.y ?? 0) - (change?.y ?? 0) - (change?.height ?? 0)
+  expect(gap).toBeGreaterThan(0)
+  expect(gap).toBeLessThan(8)
+  const select = await choiceOf(page, `${long} (2001)`).boundingBox()
+  const lone = await changeButton(page, long).boundingBox()
+  expect((lone?.y ?? 0) - (select?.y ?? 0) - (select?.height ?? 0)).toBeGreaterThanOrEqual(8)
 
   await chooseButton(page, `${long}2`).click()
   const dialog = picker(page, `${long}2`)
@@ -1817,10 +1839,15 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
 
-  await changeButton(page, long).click()
-  await expect(picker(page, long)).toContainText(`Now matched to ${long} (2001).`)
-  await fits()
-  await page.keyboard.press('Escape')
+  for (const [folder, current] of [
+    [long, long],
+    [`${long}3`, `${long}g`],
+  ]) {
+    await changeButton(page, folder).click()
+    await expect(picker(page, folder)).toContainText(`Now matched to ${current} (2001).`)
+    await fits()
+    await page.keyboard.press('Escape')
+  }
 
   await saveButton(page).click()
   await expect(report(page)).toBeVisible()
@@ -2050,8 +2077,171 @@ test('a change that fails moves nothing, then joins the folder to a Show other f
   await expect(rows(page, 'Matched')).toHaveCount(1)
   await expect(rows(page, 'Matched').getByRole('checkbox')).toHaveCount(3)
   await expect(page.getByRole('status')).toContainText(/3 folders are matched to this Show\.$/)
-  await expect(review(page)).toBeFocused()
-  await expect(page.getByRole('button', { name: 'Change Show' })).toHaveCount(0)
+  await expect(changeButton(page, 'lone')).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Change Show' })).toHaveCount(3)
+})
+
+test('a folder that leaves a group changes both Shows or neither', async ({ page }) => {
+  const a = show(1, 'A')
+  const a1 = matched('a1', a, { files: 4 })
+  const a2 = matched('a2', a, { files: 3, add: 0, listed: [listed('x.mkv', 'extra', [1])] })
+  const a3 = matched('a3', a, { files: 5, add: 2 })
+  const h1 = matched('h1', harbour)
+  const first = answer(
+    matched('a1', harbour, { files: 4, add: 6 }),
+    matched('h1', harbour, { add: 5 }),
+  )
+  const behind = [matched('a2', a, { files: 3 }), matched('a3', a, { files: 5, add: 2 })]
+  const status =
+    (code: number, json?: object): Answer =>
+    (route) =>
+      route.fulfill({ status: code, json })
+  const missing = status(409, { error: 'x', reason: 'folder_missing', folder: 'a2' })
+  const cases: [string, Answer[], string][] = [
+    [
+      'the chosen Show refused',
+      [status(409, { error: 'x', reason: 'fewer_files', folder: 'h1' })],
+      'Nothing changed. h1: Its folder has fewer files than this page showed. Scan again.',
+    ],
+    [
+      'a folder left behind is missing',
+      [first, missing],
+      'Nothing changed. a2: Its folder is no longer there. Scan again.',
+    ],
+    [
+      'the Show left behind is gone',
+      [first, status(404)],
+      'TMDB no longer knows A (2001). Nothing changed. Scan again.',
+    ],
+    [
+      'another Show',
+      [first, answer(...behind.map((f) => matched(f.folder, harbour, { files: f.files })))],
+      notRead,
+    ],
+    ['a row short', [first, answer(behind[0])], notRead],
+    ['the folder that left', [first, answer(matched('a1', a, { files: 4 }), behind[1])], notRead],
+  ]
+  const read = await previews(
+    page,
+    ...cases.flatMap(([, replies]) => replies),
+    first,
+    answer(...behind),
+  )
+  await searches(page, found(harbour))
+  await scanned(page, a1, a2, a3, h1, toCheck('night_ferry', 'no_match'))
+  await box(page, 'A (2001) from a1').uncheck()
+  await box(page, 'A (2001) from a3').uncheck()
+  await box(page, 'Harbour Lights (2019) from h1').uncheck()
+  await choiceOf(page, 'A (2001)').selectOption('Everything')
+  const texts = await rows(page, 'Matched').allTextContents()
+  await changeButton(page, 'a1').click()
+  const dialog = picker(page, 'a1')
+  const result = resultButton(page, harbourName, 'a1')
+
+  let asked = 0
+  for (const [name, replies, alert] of cases) {
+    await result.click()
+    asked += replies.length
+    await expect.poll(() => read.length, name).toBe(asked)
+    await expect(result, name).not.toHaveAttribute('aria-disabled')
+    await expect.soft(dialog.getByRole('alert'), name).toHaveText(alert)
+    expect.soft(await rows(page, 'Matched').allTextContents(), name).toEqual(texts)
+    await expect.soft(dialog.getByRole('status'), name).toHaveText('')
+  }
+  await result.click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  expect(read.slice(-2)).toEqual([
+    {
+      tmdb_id: 8,
+      folders: [
+        { folder: 'a1', files: 4 },
+        { folder: 'h1', files: 2 },
+      ],
+    },
+    {
+      tmdb_id: 1,
+      folders: [
+        { folder: 'a2', files: 3 },
+        { folder: 'a3', files: 5 },
+      ],
+    },
+  ])
+  const group = (name: string) => rows(page, 'Matched').filter({ hasText: name })
+  await expect(group('A (2001)').locator(':scope > ul > li > p')).toHaveText([
+    '3 files. 1 Episode will be added to the Library.',
+    '5 files. 2 Episodes will be added to the Library.',
+  ])
+  await expect(page.locator('summary')).toHaveCount(0)
+  await expect(group(harbourName).locator(':scope > ul > li > label')).toHaveText([
+    'Harbour Lights (2019) from a1',
+    'Harbour Lights (2019) from h1',
+  ])
+  await expect(box(page, 'Harbour Lights (2019) from a1')).toBeChecked()
+  await expect(box(page, 'Harbour Lights (2019) from h1')).not.toBeChecked()
+  await expect(box(page, 'A (2001) from a2')).toBeChecked()
+  await expect(box(page, 'A (2001) from a3')).not.toBeChecked()
+  await expect(choiceOf(page, 'A (2001)').locator('option:checked')).toHaveText('Everything')
+  await expect(page.getByRole('status')).toHaveText(
+    'a1 is matched to Harbour Lights (2019). 4 files. 6 Episodes will be added to the Library. 2 folders are matched to this Show.',
+  )
+  await expect(changeButton(page, 'a1')).toBeFocused()
+})
+
+test('the Show a folder leaves is placed by its new counts', async ({ page }) => {
+  const kept = (folder: string, s: ReturnType<typeof show>, add: number) =>
+    matched(folder, s, { add, newOnly: true })
+  const cases = [
+    {
+      s: show(1, 'P'),
+      leaves: 'p1',
+      stays: 'p2',
+      before: 1,
+      after: 0,
+      to: show(3, 'R'),
+      section: 'Nothing to add',
+      row: 'P (2001) from p2 2 files. No Episode to add. Change Show',
+      adds: 1,
+      says: '1 Episode will be added to the Library.',
+    },
+    {
+      s: show(2, 'Q'),
+      leaves: 'q1',
+      stays: 'q2',
+      before: 0,
+      after: 1,
+      to: show(4, 'S'),
+      section: 'Matched',
+      row: 'Q (2001) from q2 2 files. 1 Episode will be added to the Library. Already subscribed. It keeps its choice: New Episodes only. Change Show',
+      adds: 0,
+      says: 'No Episode to add.',
+    },
+  ]
+  await previews(
+    page,
+    ...cases.flatMap((c) => [
+      answer(kept(c.leaves, c.to, c.adds)),
+      answer(kept(c.stays, c.s, c.after)),
+    ]),
+  )
+  await searches(page, ...cases.map((c) => found(c.to)))
+  await scanned(
+    page,
+    ...cases.flatMap((c) => [kept(c.leaves, c.s, c.before), kept(c.stays, c.s, c.before)]),
+  )
+
+  for (const c of cases) {
+    const name = `${c.to.title} (2001)`
+    await changeButton(page, c.leaves).click()
+    await resultButton(page, name, c.leaves).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(rows(page, c.section).filter({ hasText: c.stays })).toHaveText([c.row])
+    await expect(changeButton(page, c.leaves)).toBeFocused()
+    await expect(page.getByRole('status')).toHaveText(
+      `${c.leaves} is matched to ${name}. 2 files. ${c.says}`,
+    )
+  }
+  await expect(box(page, 'Q (2001) from q2')).toBeChecked()
 })
 
 test('a Show that shares its label with the current one is named with its TMDB id', async ({
