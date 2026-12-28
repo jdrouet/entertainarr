@@ -110,9 +110,9 @@ async function searches(page: Page, ...answers: Answer[]) {
 }
 
 const saved =
-  (episodes_added = 1, new_episodes_only = true): Answer =>
+  (episodes_added = 1, new_episodes_only = true, undecided = 0): Answer =>
   (route) =>
-    route.fulfill({ json: { episodes_added, new_episodes_only } })
+    route.fulfill({ json: { episodes_added, new_episodes_only, undecided } })
 
 // Answers the requests in order of arrival and returns the bodies sent so far.
 async function posts(page: Page, is: (url: URL) => boolean, rest: Answer, answers: Answer[]) {
@@ -315,7 +315,7 @@ test('clearing the first folder of a Show still saves the second', async ({ page
   await box(page, 'A (2001) from a1').uncheck()
   await saveButton(page).click()
   await expect(report(page)).toBeVisible()
-  expect(bodies).toEqual([{ folder: 'a2', files: 2, tmdb_id: 1 }])
+  expect(bodies).toEqual([{ folder: 'a2', files: 2, tmdb_id: 1, suggestions: [] }])
 
   bodies.length = 0
   await button(page).click()
@@ -323,8 +323,8 @@ test('clearing the first folder of a Show still saves the second', async ({ page
   await saveButton(page).click()
   await expect(report(page)).toBeVisible()
   expect(bodies).toEqual([
-    { folder: 'a1', files: 2, tmdb_id: 1 },
-    { folder: 'a2', files: 2, tmdb_id: 1 },
+    { folder: 'a1', files: 2, tmdb_id: 1, suggestions: [] },
+    { folder: 'a2', files: 2, tmdb_id: 1, suggestions: [] },
   ])
 })
 
@@ -341,9 +341,9 @@ test('one choice of Episodes wanted is sent with every folder of its Show', asyn
   await expect(report(page)).toBeVisible()
 
   expect(bodies).toEqual([
-    { folder: 'a1', files: 2, tmdb_id: 1, new_episodes_only: false },
-    { folder: 'a2', files: 2, tmdb_id: 1, new_episodes_only: false },
-    { folder: 'b', files: 2, tmdb_id: 2, new_episodes_only: true },
+    { folder: 'a1', files: 2, tmdb_id: 1, new_episodes_only: false, suggestions: [] },
+    { folder: 'a2', files: 2, tmdb_id: 1, new_episodes_only: false, suggestions: [] },
+    { folder: 'b', files: 2, tmdb_id: 2, new_episodes_only: true, suggestions: [] },
   ])
 })
 
@@ -495,7 +495,7 @@ test('a file with another title has its own list and is not called unused', asyn
 })
 
 const suggestionNote =
-  'Some files have the title of another Episode than the one they are numbered as. This page lists the suggested Episode of each, but a suggestion does not change what is saved: check these files before you save.'
+  'Some files have the title of another Episode than the one they are numbered as. This page lists the suggested Episodes but cannot save these files yet. With Everything, an aired Episode found only in such a file is Wanted and may be downloaded.'
 
 test('a file with the title of another Episode is listed with the suggested one', async ({
   page,
@@ -504,7 +504,7 @@ test('a file with the title of another Episode is listed with the suggested one'
   await scanned(
     page,
     matched('a', show(1, 'A'), {
-      listed: [listed('one.mkv', 'other_title', [4]), listed('two.mkv', 'not_on_tmdb', [11])],
+      listed: [listed('three.mkv', 'other_title', [4]), listed('four.mkv', 'not_on_tmdb', [11])],
       suggested: [suggestion('two.mkv', 11, 4, false), suggestion('one.mkv', 4, 5)],
     }),
     matched('b1', group, { suggested: [suggestion('b1.mkv', 1, 2)] }),
@@ -532,6 +532,19 @@ test('a file with the title of another Episode is listed with the suggested one'
   await expect(lines(5)).toHaveText(['c.mkv: numbered S01E02, suggested S01E01.'])
   await expect(page.locator('details[open]')).toHaveCount(0)
   await expect(page.getByText(suggestionNote, { exact: true })).toHaveCount(1)
+  const counts = '2 files. 1 Episode will be added to the Library.'
+  const one = ' 1 file with a suggested Episode will not be saved.'
+  await expect(page.getByText(/^\d+ files?\. /)).toHaveText([
+    `${counts} 2 files with a suggested Episode will not be saved.`,
+    `${counts}${one}`,
+    counts,
+    `${counts}${one}`,
+    counts,
+    `2 files. No Episode to add.${one}`,
+  ])
+  await expect(page.getByRole('status')).toHaveText(
+    'Scan finished: 5 to save, 0 to check, 1 with nothing to add. 5 files with a suggested Episode will not be saved.',
+  )
 })
 
 test('a suggestion under Nothing to add is listed without the paragraph', async ({ page }) => {
@@ -777,9 +790,9 @@ test('the selected rows are sent in page order, with the choice only for a new S
 
   expect('new_episodes_only' in (bodies.at(-1) ?? {})).toBe(false)
   expect(bodies).toEqual([
-    { folder: 'a', files: 2, tmdb_id: 1, new_episodes_only: true },
-    { folder: 'b', files: 7, tmdb_id: 2, new_episodes_only: false },
-    { folder: 'd', files: 2, tmdb_id: 4 },
+    { folder: 'a', files: 2, tmdb_id: 1, new_episodes_only: true, suggestions: [] },
+    { folder: 'b', files: 7, tmdb_id: 2, new_episodes_only: false, suggestions: [] },
+    { folder: 'd', files: 2, tmdb_id: 4, suggestions: [] },
   ])
 })
 
@@ -828,9 +841,9 @@ test('rows are saved one at a time and nothing else can start meanwhile', async 
 test('the report says what the server answered, and a new scan removes it', async ({ page }) => {
   await saves(
     page,
-    saved(0, false),
+    saved(0, false, 1),
     (route) => route.fulfill({ status: 409, json: { error: 'x', reason: 'unreadable' } }),
-    saved(1),
+    saved(1, true, 2),
     saved(2),
   )
   await scanned(
@@ -843,8 +856,8 @@ test('the report says what the server answered, and a new scan removes it', asyn
   await saveButton(page).click()
 
   await expect(rows(page, 'Saved')).toHaveText([
-    'A (2001) from a: No Episodes added to the Library. Episodes wanted: Everything.',
-    'C (2001) from c: 1 Episode added to the Library. Episodes wanted: New Episodes only.',
+    'A (2001) from a: No Episodes added to the Library. Episodes wanted: Everything. 1 file with a suggested Episode was not saved.',
+    'C (2001) from c: 1 Episode added to the Library. Episodes wanted: New Episodes only. 2 files with a suggested Episode were not saved.',
     'D (2001) from d: 2 Episodes added to the Library. Episodes wanted: New Episodes only.',
   ])
   await expect(rows(page, 'Not saved')).toHaveText([
@@ -892,8 +905,9 @@ test('each refused or unreadable save says why', async ({ page }) => {
     [body(500, ''), noAnswer],
     [(route) => route.abort(), noAnswer],
     [body(200, '<html>'), noAnswer],
-    [body(200, '{"new_episodes_only":true}'), noAnswer],
-    [body(200, '{"episodes_added":1}'), noAnswer],
+    [body(200, '{"new_episodes_only":true,"undecided":0}'), noAnswer],
+    [body(200, '{"episodes_added":1,"undecided":0}'), noAnswer],
+    [body(200, '{"episodes_added":1,"new_episodes_only":true}'), noAnswer],
   ]
   const id = (i: number) => String(i + 10)
   await saves(page, ...outcomes.map(([outcome]) => outcome))
@@ -904,7 +918,7 @@ test('each refused or unreadable save says why', async ({ page }) => {
     outcomes.map(([, text], i) => `S${id(i)} (2001) from ${id(i)}: ${text}`),
   )
   await expect(page.getByText('None.', { exact: true })).toHaveCount(1)
-  await expect(page.getByRole('status')).toHaveText('Finished: 0 saved, 17 not saved.')
+  await expect(page.getByRole('status')).toHaveText('Finished: 0 saved, 18 not saved.')
 })
 
 test('a forbidden save stops the run and lists the rows not sent', async ({ page }) => {
@@ -1482,8 +1496,9 @@ test('only a chosen folder is saved as picked, until the next scan', async ({ pa
   await box(page, 'A (2001) from a').check()
   await saveButton(page).click()
   await expect(report(page)).toBeVisible()
-  const plain = { folder: 'a', files: 2, tmdb_id: 1, new_episodes_only: true }
-  const sent = { folder: 'night_ferry', files: 7, tmdb_id: 8, new_episodes_only: true }
+  const plain = { folder: 'a', files: 2, tmdb_id: 1, new_episodes_only: true, suggestions: [] }
+  const night = { folder: 'night_ferry', files: 7, tmdb_id: 8, new_episodes_only: true }
+  const sent = { ...night, suggestions: [] }
   expect(bodies).toEqual([plain, { ...sent, picked: true }])
 
   bodies.length = 0
@@ -1651,11 +1666,18 @@ test('choosing a Show reads its other folders with it and keeps their boxes and 
   page,
 }) => {
   const bodies = await saves(page)
+  const both = [suggestion('b.mkv', 2, 3), suggestion('c.mkv', 4, 5)]
+  const one = [suggestion('n.mkv', 6, 7)]
   const read = await previews(
     page,
     answer(
-      matched('a1', harbour, { files: 5, add: 2, listed: [listed('a.mkv', 'extra', [1])] }),
-      matched('night_ferry', harbour, { files: 7, add: 4 }),
+      matched('a1', harbour, {
+        files: 5,
+        add: 2,
+        listed: [listed('a.mkv', 'extra', [1])],
+        suggested: both,
+      }),
+      matched('night_ferry', harbour, { files: 7, add: 4, suggested: one }),
     ),
   )
   await searches(page, found(harbour))
@@ -1684,14 +1706,18 @@ test('choosing a Show reads its other folders with it and keeps their boxes and 
   await expect(rows(page, 'To check')).toHaveText(['a1: 2 files. Its name cannot be read.'])
   const group = rows(page, 'Matched').filter({ hasText: harbourName })
   await expect(group.locator(':scope > ul > li > p')).toHaveText([
-    '5 files. 2 Episodes will be added to the Library.',
-    '7 files. 4 Episodes will be added to the Library.',
+    '5 files. 2 Episodes will be added to the Library. 2 files with a suggested Episode will not be saved.',
+    '7 files. 4 Episodes will be added to the Library. 1 file with a suggested Episode will not be saved.',
   ])
   await expect(group.locator(':scope > ul > li > label')).toHaveText([
     'Harbour Lights (2019) from a1',
     'Harbour Lights (2019) from night_ferry',
   ])
-  await expect(page.locator('summary')).toHaveText(['1 file not fully used in a1'])
+  await expect(page.locator('summary')).toHaveText([
+    '2 files with a suggested Episode in a1',
+    '1 file not fully used in a1',
+    '1 file with a suggested Episode in night_ferry',
+  ])
   await expect(rows(page, 'Matched').first()).toContainText(
     'A (2001) from z 2 files. 1 Episode will be added to the Library.',
   )
@@ -1699,7 +1725,7 @@ test('choosing a Show reads its other folders with it and keeps their boxes and 
   await expect(box(page, 'Harbour Lights (2019) from night_ferry')).toBeChecked()
   await expect(choiceOf(page, harbourName).locator('option:checked')).toHaveText('Everything')
   await expect(page.getByRole('status')).toHaveText(
-    'night_ferry is matched to Harbour Lights (2019). 7 files. 4 Episodes will be added to the Library. 2 folders are matched to this Show.',
+    'night_ferry is matched to Harbour Lights (2019). 7 files. 4 Episodes will be added to the Library. 1 file with a suggested Episode will not be saved. 2 folders are matched to this Show.',
   )
   await expect(review(page)).toBeFocused()
 
@@ -1708,9 +1734,9 @@ test('choosing a Show reads its other folders with it and keeps their boxes and 
   await expect(report(page)).toBeVisible()
   const sent = { tmdb_id: 8, new_episodes_only: false }
   expect(bodies).toEqual([
-    { folder: 'z', files: 2, tmdb_id: 1, new_episodes_only: true },
-    { folder: 'a1', files: 5, ...sent },
-    { folder: 'night_ferry', files: 7, ...sent, picked: true },
+    { folder: 'z', files: 2, tmdb_id: 1, new_episodes_only: true, suggestions: [] },
+    { folder: 'a1', files: 5, ...sent, suggestions: both },
+    { folder: 'night_ferry', files: 7, ...sent, picked: true, suggestions: one },
   ])
 })
 
@@ -1753,12 +1779,12 @@ test('a folder chosen earlier stays saved as picked when its Show gets another',
 
   await saveButton(page).click()
   await expect(report(page)).toBeVisible()
-  const sent = { new_episodes_only: true, picked: true }
+  const sent = { new_episodes_only: true, picked: true, suggestions: [] }
   expect(bodies).toEqual([
     { folder: 'zulu', files: 3, tmdb_id: 1, ...sent },
     { folder: 'amber', files: 7, tmdb_id: 8, ...sent },
     { folder: 'night_ferry', files: 6, tmdb_id: 8, ...sent },
-    { folder: 'plain', files: 4, tmdb_id: 8, new_episodes_only: true },
+    { folder: 'plain', files: 4, tmdb_id: 8, new_episodes_only: true, suggestions: [] },
   ])
 })
 
@@ -2145,7 +2171,10 @@ test('a changed folder is read alone, selected under its new Show, focused and s
   await expect(box(page, 'A (2001) from keep')).not.toBeChecked()
   await expect(choiceOf(page, 'B (2001)').locator('option:checked')).toHaveText('Everything')
   await expect(rows(page, 'Matched').nth(2)).toContainText(
-    'Harbour Lights (2019) from fallout_2024 11 files. 4 Episodes will be added to the Library.',
+    'Harbour Lights (2019) from fallout_2024 11 files. 4 Episodes will be added to the Library. 1 file with a suggested Episode will not be saved.',
+  )
+  await expect(page.getByRole('status')).toHaveText(
+    'fallout_2024 is matched to Harbour Lights (2019). 11 files. 4 Episodes will be added to the Library. 1 file with a suggested Episode will not be saved.',
   )
   await expect(box(page, 'Fallout (2024) from fallout_2024')).toHaveCount(0)
   expect(read).toEqual([{ tmdb_id: 8, folders: [{ folder: 'fallout_2024', files: 10 }] }])
@@ -2154,8 +2183,15 @@ test('a changed folder is read alone, selected under its new Show, focused and s
   await saveButton(page).click()
   await expect(report(page)).toBeVisible()
   expect(bodies).toEqual([
-    { folder: 'all', files: 2, tmdb_id: 2, new_episodes_only: false },
-    { folder: 'fallout_2024', files: 11, tmdb_id: 8, new_episodes_only: true, picked: true },
+    { folder: 'all', files: 2, tmdb_id: 2, new_episodes_only: false, suggestions: [] },
+    {
+      folder: 'fallout_2024',
+      files: 11,
+      tmdb_id: 8,
+      new_episodes_only: true,
+      picked: true,
+      suggestions: suggested,
+    },
   ])
 })
 

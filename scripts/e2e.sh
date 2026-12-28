@@ -1164,6 +1164,7 @@ echo video >"$dir/scan-tv/stub_show_2020/S01/trailer.mkv"
 echo video >"$dir/scan-tv/Stub Show (2020)/Stub Show - S01E02 - Past.mkv"
 echo '<tvshow><uniqueid type="tvdb">90001</uniqueid></tvshow>' >"$dir/scan-tv/by_nfo/tvshow.nfo"
 echo video >"$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"
+echo video >"$dir/scan-tv/by_nfo/S01/Stub Other - S01E03 - Second.mkv"
 echo video >"$dir/scan-tv/unknown_2020/Unknown - S01E03.mkv"
 sed -e "s|^database = .*|database = \"$dir/scan.sqlite\"|" \
   -e "s|^library = .*|library = { tv = \"$dir/scan-tv\", movies = \"$dir/movies\", music = \"$dir/music\" }|" \
@@ -1191,9 +1192,10 @@ scan_state() {
     curl -sf --max-time 5 "http://$dstub/stub/adds" &&
     prowlarr_queries
 }
-# confirm <cookie> <folder> <files> <tmdb_id> <new_episodes_only> <status> <body> [picked]
+# confirm <cookie> <folder> <files> <tmdb_id> <new_episodes_only> <status> <body> [picked] [suggestions]
+# `suggestions` replaces that part of the request; empty leaves it out.
 confirm() {
-  s=$(req POST /api/library-scan/shows -H "cookie: $1" -H "$json" -d "{\"folder\":\"$2\",\"files\":$3,\"tmdb_id\":$4,\"new_episodes_only\":$5${8:+,\"picked\":$8}}") || fail "confirm $2 request"
+  s=$(req POST /api/library-scan/shows -H "cookie: $1" -H "$json" -d "{\"folder\":\"$2\",\"files\":$3,\"tmdb_id\":$4,\"new_episodes_only\":$5${8:+,\"picked\":$8}${9-,\"suggestions\":[]}}") || fail "confirm $2 request"
   expect_status "$6" "$s" "confirm $2"
   [ "$(cat "$dir/b")" = "$7" ] || fail "confirm $2: unexpected body: $(cat "$dir/b")"
 }
@@ -1209,9 +1211,11 @@ s=$(req POST /api/library-scan -H "cookie: $dave_cookie" -H "$json") || fail "da
 expect_status 403 "$s" "dave scan"
 [ "$(cat "$dir/b")" = '{"error":"only the Admin may do this"}' ] || fail "dave scan: unexpected body: $(cat "$dir/b")"
 other='{"tmdb_id":8,"title":"Stub Other","first_air_year":2019,"poster_url":null}'
-listed='{"path":"S01/Stub Show 2020 - S01E01 - Pilot.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0},{"path":"S01/Stub Show 2020 - S01E09 - Future.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":9}],"more":0},{"path":"S01/trailer.mkv","reason":"no_number","episodes":[],"more":0}'
+listed='{"path":"S01/Stub Show 2020 - S01E01 - Pilot.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0},{"path":"S01/trailer.mkv","reason":"no_number","episodes":[],"more":0}'
 titled='{"path":"Stub Show - S01E02 - Past.mkv","reason":"other_title","episodes":[{"season":1,"number":2}],"more":0}'
-scanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$titled],\"suggested\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":null,\"episodes_to_add\":2,\"listed\":[],\"suggested\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$listed],\"suggested\":[{\"path\":\"S01/Stub Show 2020 - S01E09 - Future.mkv\",\"number\":{\"season\":1,\"number\":9},\"on_tmdb\":false,\"suggested\":{\"season\":1,\"number\":2}}]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
+future='{"path":"S01/Stub Show 2020 - S01E09 - Future.mkv","number":{"season":1,"number":9},"on_tmdb":false,"suggested":{"season":1,"number":2}}'
+second='{"path":"S01/Stub Other - S01E03 - Second.mkv","number":{"season":1,"number":3},"on_tmdb":true,"suggested":{"season":1,"number":2}}'
+scanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$titled],\"suggested\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":2,\"match\":{\"show\":$other,\"new_episodes_only\":null,\"episodes_to_add\":2,\"listed\":[],\"suggested\":[$second]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$listed],\"suggested\":[$future]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan request"
 expect_status 200 "$s" "scan"
 [ "$(cat "$dir/b")" = "$scanned" ] || fail "scan: unexpected body: $(cat "$dir/b")"
@@ -1231,15 +1235,16 @@ confirm "$cookie" ../library 1 7 true 409 '{"error":"the Show folder is missing"
 preview "$dave_cookie" 1 403 '{"error":"only the Admin may do this"}'
 preview "$cookie" 1 200 "{\"folders\":[{\"folder\":\"unknown_2020\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[],\"suggested\":[]},\"to_check\":null}]}"
 preview "$cookie" 2 409 '{"error":"the Show folder has fewer files than at the scan","reason":"fewer_files","folder":"unknown_2020"}'
+confirm "$cookie" by_nfo 2 8 true 409 '{"error":"the request does not say which suggested Episodes were shown; reload the page","reason":"reload_page"}' "" ""
 after=$(scan_state) || fail "scan: state after"
 [ "$after" = "$before" ] || fail "the scan, a preview or a refused confirm changed something: $(diff <(echo "$before") <(echo "$after") || true)"
 
 adds=$(curl -sf --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the confirms"
 queries=$(prowlarr_queries) || fail "indexer log before the confirms"
-confirm "$cookie" by_nfo 1 8 true 200 '{"episodes_added":2,"new_episodes_only":true}'
-confirm "$cookie" stub_show_2020 4 7 false 200 '{"episodes_added":1,"new_episodes_only":false}'
+confirm "$cookie" by_nfo 2 8 true 200 '{"episodes_added":2,"new_episodes_only":true,"undecided":1}' "" ",\"suggestions\":[$second]"
+confirm "$cookie" stub_show_2020 4 7 false 200 '{"episodes_added":1,"new_episodes_only":false,"undecided":1}'
 # A later folder of the Show keeps the first choice.
-confirm "$cookie" "Stub Show (2020)" 1 7 true 200 '{"episodes_added":1,"new_episodes_only":false}'
+confirm "$cookie" "Stub Show (2020)" 1 7 true 200 '{"episodes_added":1,"new_episodes_only":false,"undecided":0}'
 episodes_8='[{"season":1,"number":1,"title":"First","air_date":"2019-03-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Second","air_date":"2019-03-08","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Third","air_date":"2019-03-15","status":"left_out","download":null,"watched":false,"next":false}]'
 episodes_7='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":null,"watched":false,"next":false}]'
 for id in 8 7; do
@@ -1251,15 +1256,15 @@ done
 [ "$(curl -sf --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "a confirm sent a download"
 [ "$(prowlarr_queries)" = "$queries" ] || fail "a confirm searched"
 before=$(scan_state) || fail "scan: state before the second confirms"
-confirm "$cookie" by_nfo 1 8 false 200 '{"episodes_added":0,"new_episodes_only":true}'
-confirm "$cookie" stub_show_2020 4 7 true 200 '{"episodes_added":0,"new_episodes_only":false}'
+confirm "$cookie" by_nfo 2 8 false 200 '{"episodes_added":0,"new_episodes_only":true,"undecided":1}'
+confirm "$cookie" stub_show_2020 4 7 true 200 '{"episodes_added":0,"new_episodes_only":false,"undecided":1}'
 after=$(scan_state) || fail "scan: state after the second confirms"
 [ "$after" = "$before" ] || fail "a second confirm changed something: $(diff <(echo "$before") <(echo "$after") || true)"
 tree_after=$(scan_tree) || fail "scan: tree after the confirms"
 [ "$tree_after" = "$tree_before" ] || fail "a confirm changed the TV Library folder: $(diff <(echo "$tree_before") <(echo "$tree_after") || true)"
 # A saved folder keeps its Show without its nfo.
 mv "$dir/scan-tv/by_nfo/tvshow.nfo" "$dir/tvshow.nfo"
-rescanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$titled],\"suggested\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$listed],\"suggested\":[{\"path\":\"S01/Stub Show 2020 - S01E09 - Future.mkv\",\"number\":{\"season\":1,\"number\":9},\"on_tmdb\":false,\"suggested\":{\"season\":1,\"number\":2}}]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
+rescanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$titled],\"suggested\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":2,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[$second]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$listed],\"suggested\":[$future]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan without the nfo request"
 expect_status 200 "$s" "scan without the nfo"
 [ "$(cat "$dir/b")" = "$rescanned" ] || fail "scan without the nfo: unexpected body: $(cat "$dir/b")"
@@ -1268,7 +1273,7 @@ mv "$dir/tvshow.nfo" "$dir/scan-tv/by_nfo/tvshow.nfo"
 changed='{"error":"the Show folder no longer matches this Show","reason":"match_changed"}'
 confirm "$cookie" unknown_2020 1 7 true 409 "$changed"
 confirm "$cookie" unknown_2020 1 9 true 404 '{"error":"unknown Show"}' true
-confirm "$cookie" unknown_2020 1 7 true 200 '{"episodes_added":1,"new_episodes_only":false}' true
+confirm "$cookie" unknown_2020 1 7 true 200 '{"episodes_added":1,"new_episodes_only":false,"undecided":0}' true
 episodes_7=${episodes_7/'"status":"not_aired"'/'"status":"library"'}
 stop
 paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}={p}" for i, s, n, p in sqlite3.connect(sys.argv[1]).execute("SELECT show_id, season, number, library_path FROM episodes WHERE library_path IS NOT NULL ORDER BY show_id, season, number")))' "$dir/scan.sqlite") || fail "scan: library_path query"
@@ -1296,7 +1301,7 @@ rows=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}" for i, s
 mkdir "$dir/scan-tv/stub-show-2020"
 echo video >"$dir/scan-tv/stub-show-2020/S01E03.mkv"
 confirm "$cookie" stub-show-2020 1 8 false 409 "$changed"
-confirm "$cookie" stub-show-2020 1 8 false 200 '{"episodes_added":1,"new_episodes_only":true}' true
+confirm "$cookie" stub-show-2020 1 8 false 200 '{"episodes_added":1,"new_episodes_only":true,"undecided":0}' true
 overridden=${rescanned/'{"folder":"stub_show_2020"'/"{\"folder\":\"stub-show-2020\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\""}
 overridden=${overridden/'"match":null,"to_check":{"reason":"no_match"}'/"\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[]},\"to_check\":null"}
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan after the picked saves request"
