@@ -129,6 +129,8 @@
   const rowName = ({ folder, match }: Matched) => `${label(match.show)} from ${folder}`
   const noAnswer = 'No answer. It may have been saved. Scan again to see.'
   const adminOnly = 'Only the Admin can save Shows.'
+  const siblingWarning =
+    'Another folder of this Show was saved with Everything, so Episodes in this one may be Wanted and downloaded.'
   const episodeCount = (n: number) => (n === 1 ? '1 Episode' : `${String(n)} Episodes`)
   const toAddText = (n: number) =>
     `${n === 0 ? 'No Episode' : episodeCount(n)} will be added to the Library.`
@@ -290,7 +292,11 @@
     busy = true
     error = ''
     const saved: string[] = []
-    const notSaved: string[] = []
+    const notSaved: { tmdbId: number; text: string }[] = []
+    // Shows the server answered Everything for; a later folder can decide an earlier line.
+    const everything = new SvelteSet<number>()
+    const refused = (r: Matched, why: string) =>
+      notSaved.push({ tmdbId: r.match.show.tmdb_id, text: `${rowName(r)}: ${why}` })
     for (const [i, row] of rows.entries()) {
       status = `Saving ${String(i + 1)} of ${String(rows.length)}: ${label(row.match.show)}.`
       if (i === 0) await showStatus()
@@ -301,18 +307,24 @@
         return
       }
       if (code === 403) {
-        notSaved.push(...rows.slice(i).map((r) => `${rowName(r)}: ${adminOnly}`))
+        for (const r of rows.slice(i)) refused(r, adminOnly)
         break
       }
-      if (code === 200 && isSaved(body))
+      if (code === 200 && isSaved(body)) {
         saved.push(
           `${rowName(row)}: ${addedText(body.episodes_added)} Episodes wanted: ${choice(body.new_episodes_only)}.`,
         )
-      else notSaved.push(`${rowName(row)}: ${refusal(code, body)}`)
+        if (!body.new_episodes_only) everything.add(row.match.show.tmdb_id)
+      } else refused(row, refusal(code, body))
     }
     scanned = null
     report = [
-      { title: 'Not saved', lines: notSaved },
+      {
+        title: 'Not saved',
+        lines: notSaved.map(({ tmdbId, text }) =>
+          everything.has(tmdbId) ? `${text} ${siblingWarning}` : text,
+        ),
+      },
       { title: 'Saved', lines: saved },
     ]
     status =

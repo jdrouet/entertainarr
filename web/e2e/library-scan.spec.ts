@@ -5,6 +5,8 @@ const isScan = (url: URL) => url.pathname === '/api/library-scan'
 const isSave = (url: URL) => url.pathname === '/api/library-scan/shows'
 const noAnswer = 'No answer. It may have been saved. Scan again to see.'
 const adminOnly = 'Only the Admin can save Shows.'
+const siblingWarning =
+  'Another folder of this Show was saved with Everything, so Episodes in this one may be Wanted and downloaded.'
 const failed = 'The scan did not finish. Nothing was saved. Scan again.'
 const scanning = 'Scanning the TV Library folder. This can take a minute or more.'
 const png = Buffer.from(
@@ -744,6 +746,89 @@ test('a forbidden save stops the run and lists the rows not sent', async ({ page
     `C (2001) from c: ${adminOnly}`,
   ])
   await expect(page.getByRole('status')).toHaveText('Finished: 1 saved, 2 not saved.')
+})
+
+test('a folder not saved is warned about only when a sibling was saved with Everything', async ({
+  page,
+}) => {
+  const refused: Answer = (route) =>
+    route.fulfill({ status: 409, json: { error: 'x', reason: 'fewer_files' } })
+  const reason = 'Its folder has fewer files than at the scan. Scan again.'
+  const [a, b, c, d, e] = ['A', 'B', 'C', 'D', 'E'].map((title, i) => show(i, title))
+  await saves(
+    page,
+    ...[refused, saved(1, false)],
+    ...[saved(1, false), refused],
+    ...[saved(1, true), refused],
+    ...[refused, refused],
+    refused,
+  )
+  // The review shows the opposite of what A, B and C answer.
+  await scanned(
+    page,
+    matched('a1', a, { newOnly: true }),
+    matched('a2', a, { newOnly: true }),
+    matched('b1', b, { newOnly: true }),
+    matched('b2', b, { newOnly: true }),
+    matched('c1', c, { newOnly: false }),
+    matched('c2', c, { newOnly: false }),
+    matched('d1', d, { newOnly: false }),
+    matched('d2', d, { newOnly: false }),
+    matched('e', e),
+  )
+  await saveButton(page).click()
+
+  await expect(rows(page, 'Not saved')).toHaveText([
+    `A (2001) from a1: ${reason} ${siblingWarning}`,
+    `B (2001) from b2: ${reason} ${siblingWarning}`,
+    `C (2001) from c2: ${reason}`,
+    `D (2001) from d1: ${reason}`,
+    `D (2001) from d2: ${reason}`,
+    `E (2001) from e: ${reason}`,
+  ])
+  await expect(rows(page, 'Saved')).toHaveText([
+    'A (2001) from a2: 1 Episode added to the Library. Episodes wanted: Everything.',
+    'B (2001) from b1: 1 Episode added to the Library. Episodes wanted: Everything.',
+    'C (2001) from c1: 1 Episode added to the Library. Episodes wanted: New Episodes only.',
+  ])
+  await expect(page.getByRole('status')).toHaveText('Finished: 3 saved, 6 not saved.')
+})
+
+test('a sibling without a readable answer is warned about too', async ({ page }) => {
+  const a = show(1, 'A')
+  await saves(
+    page,
+    saved(1, false),
+    (route) => route.abort(),
+    (route) => route.fulfill({ body: '<html>' }),
+  )
+  await scanned(page, matched('a1', a), matched('a2', a), matched('a3', a))
+  await saveButton(page).click()
+
+  await expect(rows(page, 'Not saved')).toHaveText([
+    `A (2001) from a2: ${noAnswer} ${siblingWarning}`,
+    `A (2001) from a3: ${noAnswer} ${siblingWarning}`,
+  ])
+})
+
+test('a sibling not sent after a forbidden save is warned about too', async ({ page }) => {
+  const a = show(1, 'A')
+  const bodies = await saves(page, saved(1, false), (route) => route.fulfill({ status: 403 }))
+  await scanned(
+    page,
+    matched('a1', a),
+    matched('a2', a),
+    matched('a3', a),
+    matched('b', show(2, 'B')),
+  )
+  await saveButton(page).click()
+
+  await expect(rows(page, 'Not saved')).toHaveText([
+    `A (2001) from a2: ${adminOnly} ${siblingWarning}`,
+    `A (2001) from a3: ${adminOnly} ${siblingWarning}`,
+    `B (2001) from b: ${adminOnly}`,
+  ])
+  expect(bodies).toHaveLength(2)
 })
 
 test('an expired session stops the save run at once', async ({ page }) => {
