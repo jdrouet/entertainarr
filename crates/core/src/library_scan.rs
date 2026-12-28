@@ -419,12 +419,24 @@ pub struct ListedFile {
     pub more: usize,
 }
 
+/// A file whose title is that of exactly one Episode other than the one with its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    /// Relative to the Show folder.
+    pub path: String,
+    pub number: (SeasonNumber, EpisodeNumber),
+    /// Whether TMDB has `number`.
+    pub on_tmdb: bool,
+    pub suggested: (SeasonNumber, EpisodeNumber),
+}
+
 /// What the files of one Show folder give.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FolderFiles {
     /// The Episodes to put in the Library, each with its file's full path.
     add: Vec<(SeasonNumber, EpisodeNumber, String)>,
     listed: Vec<ListedFile>,
+    suggested: Vec<Suggestion>,
 }
 
 impl ListedFile {
@@ -454,6 +466,13 @@ fn choose_files(
     stored: &[StoredEpisode],
 ) -> Vec<FolderFiles> {
     let known: BTreeSet<_> = show.episodes.iter().map(|e| (e.season, e.number)).collect();
+    let mut recorded = BTreeMap::<&str, Vec<_>>::new();
+    for (season, number, path) in stored {
+        if let Some(path) = path {
+            let episodes = recorded.entry(path).or_default();
+            episodes.push((*season, *number));
+        }
+    }
     let stored: BTreeMap<_, _> = stored
         .iter()
         .map(|(season, number, path)| ((*season, *number), path.as_deref()))
@@ -461,7 +480,7 @@ fn choose_files(
     let titles = titles(show);
     let (mut chosen, videos): (Vec<_>, Vec<_>) = folders
         .iter()
-        .map(|(name, folder)| read_folder(library, name, folder, &known, &titles))
+        .map(|(name, folder)| read_folder(library, name, folder, &known, &titles, &recorded))
         .unzip();
 
     let mut used = BTreeMap::new();
@@ -500,6 +519,9 @@ fn choose_files(
         files
             .listed
             .sort_by(|a, b| (Path::new(&a.path), a.issue).cmp(&(Path::new(&b.path), b.issue)));
+        files
+            .suggested
+            .sort_by(|a, b| Path::new(&a.path).cmp(Path::new(&b.path)));
     }
     chosen
 }
@@ -524,6 +546,7 @@ fn read_folder(
     folder: &ShowFolder,
     known: &BTreeSet<(SeasonNumber, EpisodeNumber)>,
     titles: &Titles,
+    recorded: &BTreeMap<&str, Vec<(SeasonNumber, EpisodeNumber)>>,
 ) -> (FolderFiles, Vec<Video>) {
     let mut files = FolderFiles::default();
     let mut videos = Vec::new();
@@ -541,15 +564,31 @@ fn read_folder(
         };
         let season = numbers.season;
         let spans = &numbers.spans;
+        let total: usize = spans
+            .iter()
+            .map(|(from, to)| usize::from(to.get() - from.get()) + 1)
+            .sum();
+        // The number of a file that numbers one Episode only.
+        let number = spans.first().filter(|_| total == 1);
+        let number = number.map(|&(from, _)| (season, from));
+        let records = recorded.get(full.as_str());
+        // Looked at before any title, because TMDB can rename an Episode.
+        if let (Some(number), Some(records)) = (number, records)
+            && !records.contains(&number)
+        {
+            videos.push(Video {
+                path,
+                full,
+                episodes: records.clone(),
+                other_title: false,
+            });
+            continue;
+        }
         let episodes: Vec<_> = spans
             .iter()
             .flat_map(|&(from, to)| known.range((season, from)..=(season, to)))
             .copied()
             .collect();
-        let total: usize = spans
-            .iter()
-            .map(|(from, to)| usize::from(to.get() - from.get()) + 1)
-            .sum();
         let missing = total - episodes.len();
         if missing > 0 {
             let first: Vec<_> = spans
@@ -563,11 +602,24 @@ fn read_folder(
             let listed = ListedFile::new(path.clone(), FileIssue::NotOnTmdb, first);
             files.listed.push(ListedFile { more, ..listed });
         }
-        let other_title = match episodes[..] {
-            [episode] if total == 1 => titled(numbers.tail, titles).is_some_and(|found| {
-                !found.contains(&episode)
-                    && (!found.is_empty() || titles.values().any(|of| of.contains(&episode)))
-            }),
+        let found = number.and_then(|_| titled(numbers.tail, titles));
+        if let (Some(number), None, Some(found)) = (number, records, &found)
+            && let Some(&suggested) = found.first()
+            && found.len() == 1
+            && suggested != number
+        {
+            files.suggested.push(Suggestion {
+                path: path.clone(),
+                number,
+                on_tmdb: known.contains(&number),
+                suggested,
+            });
+        }
+        let other_title = match (&episodes[..], found) {
+            ([episode], Some(found)) => {
+                !found.contains(episode)
+                    && (!found.is_empty() || titles.values().any(|of| of.contains(episode)))
+            }
             _ => false,
         };
         if other_title {
@@ -625,6 +677,7 @@ pub enum FolderOutcome {
         /// The Episodes a save would put in the Library.
         to_add: usize,
         listed: Vec<ListedFile>,
+        suggested: Vec<Suggestion>,
     },
     ToCheck(ToCheck),
 }
@@ -743,7 +796,7 @@ where
             })?;
             read.push((name, folder));
         }
-        let show = self.metadata.show(show).await?;
+        let show = self.metadata.show(show).await?.map(without_specials);
         self.matched(show.ok_or(Error::UnknownShow)?, read).await
     }
 
@@ -780,8 +833,9 @@ where
                 .filter(|show| show.summary.id == request.show)
                 .ok_or(Error::ScanRefused(ScanRefusal::MatchChanged))?
         };
-        // The store skips the Episodes already in the Library, so the choice needs none of them.
-        let add: Vec<_> = choose_files(&self.library, &[(name, &folder)], &show, &[])
+        let stored = self.store.stored_show(show.summary.id).await?;
+        let library = stored.as_ref().map_or(&[][..], |s| &s.library);
+        let add: Vec<_> = choose_files(&self.library, &[(name, &folder)], &show, library)
             .into_iter()
             .flat_map(|files| files.add)
             .collect();
@@ -903,6 +957,7 @@ where
                     wanted: stored.as_ref().map(|s| s.wanted),
                     to_add: chosen.add.len(),
                     listed: chosen.listed,
+                    suggested: chosen.suggested,
                 },
             })
             .collect())
@@ -1408,6 +1463,154 @@ mod tests {
         );
     }
 
+    fn suggestion(
+        path: &str,
+        number: (u16, u16),
+        on_tmdb: bool,
+        suggested: (u16, u16),
+    ) -> Suggestion {
+        let episode = |(s, n)| (SeasonNumber::new(s), EpisodeNumber::new(n));
+        Suggestion {
+            path: path.to_owned(),
+            number: episode(number),
+            on_tmdb,
+            suggested: episode(suggested),
+        }
+    }
+
+    #[test]
+    fn a_title_of_one_other_episode_is_suggested() {
+        let show = titled_show(&[
+            (1, 1, "Pilot"),
+            (1, 2, "Two"),
+            (1, 2, "Two"),
+            (1, 2, "Deux"),
+            (1, 3, "Same"),
+            (1, 4, "Same"),
+            (1, 5, "Episode 5"),
+            (1, 6, ""),
+            (1, 8, "The Gift"),
+            (1, 12, "The"),
+            (1, 13, "The Web"),
+            (2, 1, "Return"),
+        ]);
+        let mut wrong = Vec::new();
+        for (stem, expected) in [
+            ("S01E01 - Two", Some(((1, 1), true, (1, 2)))),
+            ("S01E01 - Deux", Some(((1, 1), true, (1, 2)))),
+            ("S01E01-two", Some(((1, 1), true, (1, 2)))),
+            ("S01E01 - Return", Some(((1, 1), true, (2, 1)))),
+            ("S01E06 - Pilot", Some(((1, 6), true, (1, 1)))),
+            ("S02E09 - Pilot", Some(((2, 9), false, (1, 1)))),
+            ("S01E01 - Pilot", None),
+            ("S01E01", None),
+            ("S01E01 - Nothing", None),
+            ("S01E09 - Nothing", None),
+            ("S01E01 - Same", None),
+            ("S01E09 - Same", None),
+            ("S01E03 - Same", None),
+            ("S01E01 - Episode 5", None),
+            ("S01E01-E02 - Return", None),
+            ("S01E13-E14 - Pilot", None),
+            ("S00E01 - Two", None),
+            ("S01E01 - The 4K Revolution", None),
+            ("S01E01 - The French Web of Lies", None),
+            ("S01E01 - The Gift [Final]", None),
+            ("S01E01 - The Gift (3)", None),
+        ] {
+            let file = format!("{stem}.mkv");
+            let got = choose_show(&[("Show", &[&file])], &show, &[]);
+            let expected =
+                expected.map(|(number, known, other)| suggestion(&file, number, known, other));
+            if !got[0].suggested.iter().eq(&expected) {
+                wrong.push(stem);
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    #[test]
+    fn a_suggested_file_is_still_used_by_its_number() {
+        let show = titled_show(&[(1, 1, "Pilot"), (1, 2, "Two")]);
+        let files: &[&str] = &["S01E09 - Two.mkv", "S01E01 - Two.mkv"];
+        let got = choose_show(&[("Show", files)], &show, &[]);
+        assert_eq!(
+            got[0].suggested,
+            [
+                suggestion(files[1], (1, 1), true, (1, 2)),
+                suggestion(files[0], (1, 9), false, (1, 2)),
+            ]
+        );
+        assert_eq!(added(&got[0]), [(1, 1, "Show/S01E01 - Two.mkv")]);
+        assert_eq!(
+            got[0].listed,
+            [
+                entry(files[1], FileIssue::OtherTitle, &[(1, 1)]),
+                entry(files[0], FileIssue::NotOnTmdb, &[(1, 9)]),
+            ]
+        );
+    }
+
+    /// The files, the recorded `(Episode number of season 1, file)`, the title TMDB gives 1x2, then
+    /// the numbers added, the lines and the suggestions.
+    type Kept = (
+        &'static [&'static str],
+        (u16, &'static str),
+        &'static str,
+        &'static [u16],
+        Vec<ListedFile>,
+        Vec<Suggestion>,
+    );
+
+    #[test]
+    fn a_recorded_file_keeps_its_episode() {
+        const TWO: &str = "S01E01 - Two.mkv";
+        const NINE: &str = "S01E09 - Two.mkv";
+        const RANGE: &str = "S01E01-E02.mkv";
+        let flagged = || entry(TWO, FileIssue::OtherTitle, &[(1, 1)]);
+        let rows: [Kept; 8] = [
+            (&[TWO], (1, TWO), "Two", &[], vec![flagged()], vec![]),
+            (&[TWO], (2, TWO), "Two", &[], vec![], vec![]),
+            (&[TWO], (2, TWO), "Renamed", &[], vec![], vec![]),
+            (&[NINE], (2, NINE), "Two", &[], vec![], vec![]),
+            (
+                &[TWO, "S01E01 - Pilot.mkv", "S01E02 - Two.mkv"],
+                (2, TWO),
+                "Two",
+                &[1],
+                vec![entry("S01E02 - Two.mkv", FileIssue::Extra, &[(1, 2)])],
+                vec![],
+            ),
+            (&[RANGE], (1, RANGE), "Two", &[2], vec![], vec![]),
+            (&[RANGE], (2, RANGE), "Two", &[1], vec![], vec![]),
+            (
+                &[TWO],
+                (2, "other.mkv"),
+                "Two",
+                &[1],
+                vec![flagged()],
+                vec![suggestion(TWO, (1, 1), true, (1, 2))],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (row, (files, (number, file), title, numbers, listed, suggested)) in
+            rows.into_iter().enumerate()
+        {
+            let show = titled_show(&[(1, 1, "Pilot"), (1, 2, title), (1, 3, "Three")]);
+            let record = (
+                SeasonNumber::new(1),
+                EpisodeNumber::new(number),
+                Some(format!("/data/tv/Show/{file}")),
+            );
+            let got = choose_show(&[("Show", files)], &show, &[record]);
+            let added: Vec<_> = added(&got[0]).iter().map(|&(_, n, _)| n).collect();
+            if added != numbers || got[0].listed != listed || got[0].suggested != suggested {
+                wrong.push(row);
+            }
+        }
+        assert_eq!(wrong, [0; 0]);
+    }
+
     #[test]
     fn unusable_files_are_listed_with_their_reason() {
         let mut files = [
@@ -1865,6 +2068,7 @@ mod tests {
                 wanted: None,
                 to_add: expected,
                 listed,
+                suggested: vec![],
             };
             assert_eq!(got.expect("scan")[0].outcome, outcome, "{files:?}");
         }
@@ -1884,6 +2088,7 @@ mod tests {
                 wanted: Some(wanted),
                 to_add: 1,
                 listed: vec![entry(files[0], FileIssue::Extra, &[(1, 1)])],
+                suggested: vec![],
             };
             assert_eq!(got.expect("scan")[0].outcome, outcome);
         }
@@ -1905,6 +2110,7 @@ mod tests {
                 wanted,
                 to_add,
                 listed,
+                suggested: vec![],
             },
         }
     }
@@ -2332,6 +2538,25 @@ mod tests {
     }
 
     #[test]
+    fn a_save_keeps_the_episode_of_a_recorded_file() {
+        for picked in [false, true] {
+            let folders = folders([("the_wire_2002", holding(0, &["S01E03.mkv"]))]);
+            let store = subscribed();
+            let second = (7, SeasonNumber::new(1), EpisodeNumber::new(2));
+            let path = "/data/tv/the_wire_2002/S01E03.mkv".to_owned();
+            store.paths.lock().expect("lock").insert(second, path);
+            let before = paths(&store);
+            let request = ConfirmFolder {
+                picked,
+                ..request("the_wire_2002", 1, 7, None)
+            };
+            let got = confirm(&metadata(), &store, &folders, &request);
+            assert_eq!(got.map(|saved| saved.added), Ok(0), "{picked}");
+            assert_eq!(paths(&store), before, "{picked}");
+        }
+    }
+
+    #[test]
     fn a_show_no_longer_subscribed_is_refused_without_a_choice() {
         for picked in [false, true] {
             let folders = folders([("the_wire_2002", holding(0, &["S01E01.mkv"]))]);
@@ -2427,6 +2652,23 @@ mod tests {
                 assert_eq!(*metadata.finds.lock().expect("lock"), [], "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_preview_compares_no_title_with_a_special() {
+        let file = "S01E02 - Pilot.mkv";
+        let folders = folders([("a", holding(0, &[file]))]);
+        let show = titled_show(&[(0, 1, "Pilot"), (1, 1, "Pilot")]);
+        let metadata = FakeMetadata {
+            shows: Arc::new(Mutex::new(vec![show])),
+            ..FakeMetadata::default()
+        };
+        let got = preview(&metadata, &FakeStore::default(), &folders, 1, &[("a", 1)]);
+        let outcome = got.expect("preview").remove(0).outcome;
+        let FolderOutcome::Matched { suggested, .. } = outcome else {
+            unreachable!("a preview matches every folder");
+        };
+        assert_eq!(suggested, [suggestion(file, (1, 2), false, (1, 1))]);
     }
 
     #[test]

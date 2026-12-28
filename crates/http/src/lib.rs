@@ -26,8 +26,8 @@ use entertainarr_core::{
     Principal, RadarrMigration, RadarrMigrationReport, RadarrMigrationStore, RadarrSource,
     SESSION_TTL_SECS, ScanRefusal, ScannedFolder, SeasonNumber, SessionStore, ShowFolders,
     ShowStore, ShowSummary, ShowsByYear, SonarrMigration, SonarrMigrationReport,
-    SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, TmdbId, ToCheck, TorrentClient,
-    TvdbLookup, User, UserId, UserStore, WantedEpisodes, WatchedStore, Watching,
+    SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, Suggestion, TmdbId, ToCheck,
+    TorrentClient, TvdbLookup, User, UserId, UserStore, WantedEpisodes, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -213,6 +213,15 @@ struct MatchBody {
     new_episodes_only: Option<bool>,
     episodes_to_add: usize,
     listed: Vec<ListedFileBody>,
+    suggested: Vec<SuggestionBody>,
+}
+
+#[derive(Serialize)]
+struct SuggestionBody {
+    path: String,
+    number: EpisodeNumberBody,
+    on_tmdb: bool,
+    suggested: EpisodeNumberBody,
 }
 
 #[derive(Serialize)]
@@ -275,12 +284,14 @@ impl From<ScannedFolder> for ScannedFolderBody {
                 wanted,
                 to_add,
                 listed,
+                suggested,
             } => {
                 let matched = MatchBody {
                     show: ShowBody::from(&show),
                     new_episodes_only: wanted.map(is_new_episodes_only),
                     episodes_to_add: to_add,
                     listed: listed.into_iter().map(ListedFileBody::from).collect(),
+                    suggested: suggested.into_iter().map(SuggestionBody::from).collect(),
                 };
                 (Some(matched), None)
             }
@@ -298,6 +309,17 @@ impl From<ScannedFolder> for ScannedFolderBody {
             files: folder.files,
             matched,
             to_check,
+        }
+    }
+}
+
+impl From<Suggestion> for SuggestionBody {
+    fn from(suggestion: Suggestion) -> Self {
+        Self {
+            path: suggestion.path,
+            number: suggestion.number.into(),
+            on_tmdb: suggestion.on_tmdb,
+            suggested: suggestion.suggested.into(),
         }
     }
 }
@@ -4188,7 +4210,7 @@ mod tests {
             &[
                 "Beta - S01E01.mkv",
                 "Beta - S01E01.mp4",
-                "Beta - S01E03 - Nope.mkv",
+                "Beta - S01E03 - Four.mkv",
                 "Beta - S01E09.mkv",
                 "extras/Beta - S00E01.mkv",
                 "trailer.mkv",
@@ -4223,15 +4245,17 @@ mod tests {
         let listed = [
             r#"{"path":"Beta - S01E01.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0}"#,
             "{\"path\":\"Beta - S01E02\u{fffd}.mkv\",\"reason\":\"bad_name\",\"episodes\":[],\"more\":0}",
-            r#"{"path":"Beta - S01E03 - Nope.mkv","reason":"other_title","episodes":[{"season":1,"number":3}],"more":0}"#,
+            r#"{"path":"Beta - S01E03 - Four.mkv","reason":"other_title","episodes":[{"season":1,"number":3}],"more":0}"#,
             r#"{"path":"Beta - S01E09.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":9}],"more":0}"#,
             r#"{"path":"extras/Beta - S00E01.mkv","reason":"special","episodes":[],"more":0}"#,
             r#"{"path":"trailer.mkv","reason":"no_number","episodes":[],"more":0}"#,
         ]
         .join(",");
+        let suggested = r#"{"path":"Beta - S01E03 - Four.mkv","number":{"season":1,"number":3},"on_tmdb":true,"suggested":{"season":1,"number":4}}"#;
         let matched = |name: &str, files: u8, show: &str, choice: &str, add: u8, listed: &str| {
+            let suggested = if name == "beta" { suggested } else { "" };
             format!(
-                r#"{{"folder":"{name}","files":{files},"match":{{"show":{show},"new_episodes_only":{choice},"episodes_to_add":{add},"listed":[{listed}]}},"to_check":null}}"#
+                r#"{{"folder":"{name}","files":{files},"match":{{"show":{show},"new_episodes_only":{choice},"episodes_to_add":{add},"listed":[{listed}],"suggested":[{suggested}]}},"to_check":null}}"#
             )
         };
         let to_check = |name: &str, files: &str, reason: &str| {
@@ -4520,7 +4544,7 @@ mod tests {
         let show = r#"{"tmdb_id":4,"title":"Beta Office","first_air_year":null,"poster_url":null}"#;
         let row = |name: &str, add: u8, listed: &str| {
             format!(
-                r#"{{"folder":"{name}","files":1,"match":{{"show":{show},"new_episodes_only":false,"episodes_to_add":{add},"listed":[{listed}]}},"to_check":null}}"#
+                r#"{{"folder":"{name}","files":1,"match":{{"show":{show},"new_episodes_only":false,"episodes_to_add":{add},"listed":[{listed}],"suggested":[]}},"to_check":null}}"#
             )
         };
         let trailer = r#"{"path":"trailer.mkv","reason":"no_number","episodes":[],"more":0}"#;
