@@ -1193,7 +1193,7 @@ scan_state() {
     prowlarr_queries
 }
 # confirm <cookie> <folder> <files> <tmdb_id> <new_episodes_only> <status> <body> [picked] [suggestions]
-# `suggestions` replaces that part of the request; empty leaves it out.
+# `suggestions` replaces that part of the request, with any answer; empty leaves it out.
 confirm() {
   s=$(req POST /api/library-scan/shows -H "cookie: $1" -H "$json" -d "{\"folder\":\"$2\",\"files\":$3,\"tmdb_id\":$4,\"new_episodes_only\":$5${8:+,\"picked\":$8}${9-,\"suggestions\":[]}}") || fail "confirm $2 request"
   expect_status "$6" "$s" "confirm $2"
@@ -1299,17 +1299,22 @@ rows=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}" for i, s
 # A picked Show also wins over the name's match. This comes after the search, which must see Stub
 # Other's S01E03 Left out.
 mkdir "$dir/scan-tv/stub-show-2020"
-echo video >"$dir/scan-tv/stub-show-2020/S01E03.mkv"
+echo video >"$dir/scan-tv/stub-show-2020/S01E03 - Second.mkv"
 confirm "$cookie" stub-show-2020 1 8 false 409 "$changed"
-confirm "$cookie" stub-show-2020 1 8 false 200 '{"episodes_added":1,"new_episodes_only":true,"undecided":0}' true
-overridden=${rescanned/'{"folder":"stub_show_2020"'/"{\"folder\":\"stub-show-2020\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\""}
-overridden=${overridden/'"match":null,"to_check":{"reason":"no_match"}'/"\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[]},\"to_check\":null"}
+exact='{"path":"S01E03 - Second.mkv","number":{"season":1,"number":3},"on_tmdb":true,"suggested":{"season":1,"number":2}}'
+confirm "$cookie" stub-show-2020 1 8 false 200 '{"episodes_added":1,"new_episodes_only":true,"undecided":0}' true ",\"suggestions\":[$exact],\"accept_suggestions\":false"
+# Accepted, a number that TMDB does not have is saved as the suggested Episode.
+echo video >"$dir/scan-tv/unknown_2020/Unknown - S01E09 - Return.mkv"
+exact='{"path":"Unknown - S01E09 - Return.mkv","number":{"season":1,"number":9},"on_tmdb":false,"suggested":{"season":2,"number":1}}'
+confirm "$cookie" unknown_2020 2 7 true 200 '{"episodes_added":1,"new_episodes_only":false,"undecided":0}' "" ",\"suggestions\":[$exact],\"accept_suggestions\":true"
+overridden=${rescanned/'{"folder":"stub_show_2020"'/"{\"folder\":\"stub-show-2020\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[{\"path\":\"S01E03 - Second.mkv\",\"reason\":\"other_title\",\"episodes\":[{\"season\":1,\"number\":3}],\"more\":0}],\"suggested\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\""}
+overridden=${overridden/'"files":1,"match":null,"to_check":{"reason":"no_match"}'/"\"files\":2,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[]},\"to_check\":null"}
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan after the picked saves request"
 expect_status 200 "$s" "scan after the picked saves"
 [ "$(cat "$dir/b")" = "$overridden" ] || fail "scan after the picked saves: unexpected body: $(cat "$dir/b")"
 stop
-path=$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT library_path FROM episodes WHERE show_id=8 AND season=1 AND number=3").fetchone()[0])' "$dir/scan.sqlite") || fail "scan: picked library_path query"
-[ "$path" = "$dir/scan-tv/stub-show-2020/S01E03.mkv" ] || fail "scan: unexpected picked library_path: $path"
+paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(p for p, in sqlite3.connect(sys.argv[1]).execute("SELECT library_path FROM episodes WHERE (show_id, season, number) IN (VALUES (7, 2, 1), (8, 1, 3)) ORDER BY show_id")))' "$dir/scan.sqlite") || fail "scan: picked library_path query"
+[ "$paths" = "$dir/scan-tv/unknown_2020/Unknown - S01E09 - Return.mkv|$dir/scan-tv/stub-show-2020/S01E03 - Second.mkv" ] || fail "scan: unexpected picked library_path rows: $paths"
 config=
 
 # The radarr Migration runs on its own database. The stub serves fixtures only for the key in the X-Api-Key

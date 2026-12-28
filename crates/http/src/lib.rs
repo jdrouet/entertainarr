@@ -255,8 +255,8 @@ fn is_new_episodes_only(wanted: WantedEpisodes) -> bool {
     }
 }
 
-/// Names a scanned folder and the suggestions the page showed, which only hold files back and never
-/// choose an Episode. Any other field is refused.
+/// Names a scanned folder, the suggestions the page showed and the answer to them, which applies only
+/// to a suggestion found again: no Episode is taken from the request. Any other field is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfirmForm {
@@ -267,6 +267,7 @@ struct ConfirmForm {
     picked: bool,
     new_episodes_only: Option<bool>,
     suggestions: Option<Vec<SuggestionBody>>,
+    accept_suggestions: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1231,6 +1232,7 @@ where
         picked: form.picked,
         new_episodes_only: form.new_episodes_only,
         suggestions: suggestions.as_deref(),
+        accept_suggestions: form.accept_suggestions,
     };
     match library_scan.confirm(&principal, &request).await {
         Ok(confirmed) => Json(ConfirmBody {
@@ -4541,6 +4543,10 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (extra(r#""picked":"yes""#), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                extra(r#""accept_suggestions":"yes""#),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
             ("not json".to_owned(), StatusCode::BAD_REQUEST),
             (
                 extra(&suggestion.replace(r#""on_tmdb""#, r#""episode":1,"on_tmdb""#)),
@@ -4563,8 +4569,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_save_leaves_out_the_files_with_a_suggestion() {
-        for sent in [true, false] {
+    async fn a_save_applies_the_answer_to_the_suggested_files() {
+        for (sent, answer, added, undecided, library) in [
+            (true, "", 1, 1, &[(1, 1)][..]),
+            (true, r#","accept_suggestions":null"#, 1, 1, &[(1, 1)]),
+            (
+                true,
+                r#","accept_suggestions":true"#,
+                2,
+                0,
+                &[(1, 1), (1, 4)],
+            ),
+            (
+                true,
+                r#","accept_suggestions":false"#,
+                2,
+                0,
+                &[(1, 1), (1, 3)],
+            ),
+            (false, "", 0, 0, &[]),
+        ] {
             let fx = fixture().await;
             *fx.folders.folders.lock().expect("lock") = vec![folder(
                 "beta",
@@ -4575,7 +4599,7 @@ mod tests {
             let scanned: serde_json::Value = serde_json::from_str(&scanned.body).expect("json");
             let suggested = &scanned["folders"][0]["match"]["suggested"];
             let field = if sent {
-                format!(r#","suggestions":{suggested}"#)
+                format!(r#","suggestions":{suggested}{answer}"#)
             } else {
                 String::new()
             };
@@ -4586,12 +4610,12 @@ mod tests {
             let r = confirm(&fx, &body).await;
 
             if sent {
-                assert_eq!(
-                    r.body,
-                    r#"{"episodes_added":1,"new_episodes_only":false,"undecided":1}"#
+                let expected = format!(
+                    r#"{{"episodes_added":{added},"new_episodes_only":false,"undecided":{undecided}}}"#
                 );
+                assert_eq!(r.body, expected, "{answer}");
                 assert_eq!(r.status, StatusCode::OK);
-                assert_eq!(in_library(&fx, 4), [(1, 1)]);
+                assert_eq!(in_library(&fx, 4), library, "{answer}");
             } else {
                 assert_eq!(
                     r.body,
