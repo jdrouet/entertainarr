@@ -355,7 +355,8 @@ test('a poll during a pending season update keeps its checkboxes', async ({ page
   expect(calls).toHaveLength(1)
 
   put.release()
-  await expect(button).not.toHaveAttribute('aria-disabled', 'true')
+  // The reload renames the button, so its old name may already be gone.
+  await expect(seasonButton(page, 'unwatched')).not.toHaveAttribute('aria-disabled', 'true')
   await expect(first).toBeChecked()
   await expect(second).toBeChecked()
 })
