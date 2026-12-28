@@ -439,8 +439,17 @@ struct FolderFiles {
     add: Vec<(SeasonNumber, EpisodeNumber, String)>,
     listed: Vec<ListedFile>,
     suggested: Vec<Suggestion>,
-    /// Files left out because of a suggestion.
+    /// Files left out because of a suggestion that is unanswered or not the one shown.
     undecided: usize,
+}
+
+/// What the page showed and the Admin answered about suggestions.
+#[derive(Default)]
+struct Review<'a> {
+    /// By path in the folder. `None` in a scan or a preview, which show what they find.
+    shown: Option<BTreeMap<&'a str, &'a Suggestion>>,
+    /// `None` when not answered.
+    accept: Option<bool>,
 }
 
 impl ListedFile {
@@ -463,13 +472,12 @@ struct Video {
 }
 
 /// Chooses over all the folders of one Show together, giving one result per folder, in order.
-/// `shown` holds the paths, relative to the folder, that the page showed with a suggestion.
 fn choose_files(
     library: &Path,
     folders: &[(&str, &ShowFolder)],
     show: &Show,
     stored: &[StoredEpisode],
-    shown: &BTreeSet<&str>,
+    review: &Review<'_>,
 ) -> Vec<FolderFiles> {
     let known: BTreeSet<_> = show.episodes.iter().map(|e| (e.season, e.number)).collect();
     let mut recorded = BTreeMap::<&str, Vec<_>>::new();
@@ -486,7 +494,9 @@ fn choose_files(
     let titles = titles(show);
     let (mut chosen, videos): (Vec<_>, Vec<_>) = folders
         .iter()
-        .map(|(name, folder)| read_folder(library, name, folder, &known, &titles, &recorded, shown))
+        .map(|(name, folder)| {
+            read_folder(library, name, folder, &known, &titles, &recorded, review)
+        })
         .unzip();
 
     let mut used = BTreeMap::new();
@@ -553,7 +563,7 @@ fn read_folder(
     known: &BTreeSet<(SeasonNumber, EpisodeNumber)>,
     titles: &Titles,
     recorded: &BTreeMap<&str, Vec<(SeasonNumber, EpisodeNumber)>>,
-    shown: &BTreeSet<&str>,
+    review: &Review<'_>,
 ) -> (FolderFiles, Vec<Video>) {
     let mut files = FolderFiles::default();
     let mut videos = Vec::new();
@@ -593,19 +603,31 @@ fn read_folder(
         }
         let found = number.and_then(|_| titled(numbers.tail, titles));
         if records.is_none() {
-            let suggestion = number.zip(found.as_ref()).and_then(|(number, found)| {
-                let &suggested = found.first()?;
-                (found.len() == 1 && suggested != number).then(|| Suggestion {
-                    path: path.clone(),
-                    number,
-                    on_tmdb: known.contains(&number),
-                    suggested,
-                })
-            });
-            if suggestion.is_some() || shown.contains(path.as_str()) {
+            let suggestion = suggestion(&path, number, found.as_ref(), known);
+            let same = review
+                .shown
+                .as_ref()
+                .is_none_or(|shown| shown.get(path.as_str()).copied() == suggestion.as_ref());
+            if suggestion.is_some() || !same {
+                let suggested = suggestion.as_ref().map(|s| s.suggested);
                 files.suggested.extend(suggestion);
-                files.undecided += 1;
-                continue;
+                match (review.accept.filter(|_| same), suggested) {
+                    (Some(true), Some(suggested)) => {
+                        videos.push(Video {
+                            path,
+                            full,
+                            episodes: vec![suggested],
+                            other_title: false,
+                        });
+                        continue;
+                    }
+                    // Rejected: matched by its number, as a file without a suggestion.
+                    (Some(false), _) => {}
+                    _ => {
+                        files.undecided += 1;
+                        continue;
+                    }
+                }
             }
         }
         let episodes: Vec<_> = spans
@@ -645,6 +667,23 @@ fn read_folder(
         });
     }
     (files, videos)
+}
+
+/// The suggestion of a file whose title is that of exactly one Episode other than `number`.
+fn suggestion(
+    path: &str,
+    number: Option<(SeasonNumber, EpisodeNumber)>,
+    found: Option<&BTreeSet<(SeasonNumber, EpisodeNumber)>>,
+    known: &BTreeSet<(SeasonNumber, EpisodeNumber)>,
+) -> Option<Suggestion> {
+    let (number, found) = number.zip(found)?;
+    let &suggested = found.first()?;
+    (found.len() == 1 && suggested != number).then(|| Suggestion {
+        path: path.to_owned(),
+        number,
+        on_tmdb: known.contains(&number),
+        suggested,
+    })
 }
 
 /// A video's full path and numbering, or why it cannot be used.
@@ -714,16 +753,19 @@ pub struct ConfirmFolder<'a> {
     pub picked: bool,
     /// `None` for a Show shown as subscribed to: it never subscribes.
     pub new_episodes_only: Option<bool>,
-    /// The suggestions the page showed for the folder, `None` if the request does not say. Their
-    /// paths only hold files back.
+    /// The suggestions the page showed for the folder, `None` if the request does not say. No
+    /// Episode is taken from them: a file is matched with what is found now.
     pub suggestions: Option<&'a [Suggestion]>,
+    /// Applies only to a suggestion of `suggestions` that is still exactly the same; `None` when
+    /// the Admin has not answered.
+    pub accept_suggestions: Option<bool>,
 }
 
 /// What confirming one Show folder did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfirmedFolder {
     pub saved: SavedShow,
-    /// Files left out because of a suggestion.
+    /// Files left out because of a suggestion that is unanswered or not the one shown.
     pub undecided: usize,
 }
 
@@ -858,9 +900,12 @@ where
         };
         let stored = self.store.stored_show(show.summary.id).await?;
         let library = stored.as_ref().map_or(&[][..], |s| &s.library);
-        let shown = request.suggestions.into_iter().flatten();
-        let shown = shown.map(|s| s.path.as_str()).collect();
-        let files = choose_files(&self.library, &[(name, &folder)], &show, library, &shown)
+        let shown = request.suggestions.unwrap_or_default();
+        let review = Review {
+            shown: Some(shown.iter().map(|s| (s.path.as_str(), s)).collect()),
+            accept: request.accept_suggestions,
+        };
+        let files = choose_files(&self.library, &[(name, &folder)], &show, library, &review)
             .pop()
             .unwrap_or_default();
         if request.suggestions.is_none() && !files.suggested.is_empty() {
@@ -978,8 +1023,7 @@ where
             .iter()
             .map(|(name, folder)| (*name, folder))
             .collect();
-        let shown = BTreeSet::new();
-        let chosen = choose_files(&self.library, &group, &show, library, &shown);
+        let chosen = choose_files(&self.library, &group, &show, library, &Review::default());
         let rows = folders.iter().zip(chosen);
         Ok(rows
             .map(|((name, folder), chosen)| ScannedFolder {
@@ -1165,8 +1209,8 @@ mod tests {
             .collect();
         let folders = folders.iter().zip(&owned);
         let folders: Vec<_> = folders.map(|((name, _), folder)| (*name, folder)).collect();
-        let shown = BTreeSet::new();
-        choose_files(Path::new("/data/tv"), &folders, show, stored, &shown)
+        let review = Review::default();
+        choose_files(Path::new("/data/tv"), &folders, show, stored, &review)
     }
 
     fn titled_show(episodes: &[(u16, u16, &str)]) -> Show {
@@ -1772,6 +1816,7 @@ mod tests {
             picked: false,
             new_episodes_only: only,
             suggestions: None,
+            accept_suggestions: None,
         }
     }
 
@@ -1876,6 +1921,144 @@ mod tests {
         assert_eq!(run(&store, TWO), 0);
         let path = format!("/data/tv/the_wire_2002/{TWO}");
         assert_eq!(paths(&store), [(1, 2, path)]);
+    }
+
+    #[test]
+    fn an_accepted_file_can_be_the_extra_one() {
+        const TWO: &str = "S01E01 - Two.mkv";
+        const THIRD: &str = "S01E03 - Two.mkv";
+        const WRONG: &str = "S01E02 - Wrong.mkv";
+        let show = titled_show(&[(1, 1, "Pilot"), (1, 2, "Two"), (1, 3, "Three")]);
+        let review = Review {
+            shown: None,
+            accept: Some(true),
+        };
+        let extra = |path| entry(path, FileIssue::Extra, &[(1, 2)]);
+        let other = |path| entry(path, FileIssue::OtherTitle, &[(1, 2)]);
+        let elsewhere = (
+            SeasonNumber::new(1),
+            EpisodeNumber::new(2),
+            Some("/data/tv/Show/other.mkv".to_owned()),
+        );
+        for (files, stored, from, listed) in [
+            (&[TWO, THIRD][..], &[][..], Some(TWO), vec![extra(THIRD)]),
+            (
+                &["S01E02.mkv", THIRD],
+                &[],
+                Some("S01E02.mkv"),
+                vec![extra(THIRD)],
+            ),
+            (
+                &[WRONG, THIRD],
+                &[],
+                Some(THIRD),
+                vec![extra(WRONG), other(WRONG)],
+            ),
+            (&[TWO], &[elsewhere], None, vec![]),
+        ] {
+            let folder = ShowFolder {
+                files: files.iter().map(PathBuf::from).collect(),
+                tvdb_id: None,
+            };
+
+            let got = choose_files(
+                Path::new("/data/tv"),
+                &[("Show", &folder)],
+                &show,
+                stored,
+                &review,
+            );
+
+            let from = from.map(|file| format!("Show/{file}"));
+            let from: Vec<_> = from.iter().map(|path| (1, 2, path.as_str())).collect();
+            assert_eq!(added(&got[0]), from, "{files:?}");
+            assert_eq!(got[0].listed, listed, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_covers_only_the_same_suggestion() {
+        const TWO: &str = "S01E03 - Two.mkv";
+        const GONE: &str = "S01E02 - Two.mkv";
+        const MISSING: &str = "S01E09 - Two.mkv";
+        const FIRST: &str = "S01E01 - Two.mkv";
+        let (metadata, wire) = titled_wire();
+        let run = |store: &FakeStore, file: &str, shown: Option<&[Suggestion]>, accept| {
+            let folders = folders([("the_wire_2002", holding(0, &[file]))]);
+            let asked = ConfirmFolder {
+                suggestions: shown,
+                accept_suggestions: Some(accept),
+                ..request("the_wire_2002", 1, 7, Some(false))
+            };
+            let scan = library_scan(&metadata, store, &folders);
+            let got = block_on(scan.confirm(&admin(), &asked));
+            got.map(|c| c.undecided).map_err(|e| e.to_string())
+        };
+        let path = |file: &str| format!("/data/tv/the_wire_2002/{file}");
+        let exact = suggestion(TWO, (1, 3), true, (1, 2));
+        for (accept, number) in [(true, 2), (false, 3)] {
+            for shown in [
+                vec![],
+                vec![suggestion("other.mkv", (1, 3), true, (1, 2))],
+                vec![suggestion(TWO, (1, 1), true, (1, 2))],
+                vec![suggestion(TWO, (1, 3), false, (1, 2))],
+                vec![suggestion(TWO, (1, 3), true, (1, 1))],
+            ] {
+                let store = FakeStore::default();
+                let got = run(&store, TWO, Some(&shown), accept);
+                assert_eq!(paths(&store), [], "{accept} {shown:?}");
+                assert_eq!(got, Ok(1), "{accept} {shown:?}");
+            }
+
+            let store = FakeStore::default();
+            let got = run(&store, TWO, Some(std::slice::from_ref(&exact)), accept);
+            assert_eq!(paths(&store), [(1, number, path(TWO))], "{accept}");
+            assert_eq!(got, Ok(0), "{accept}");
+
+            let store = FakeStore::default();
+            let before = state(&store);
+            let got = run(&store, TWO, None, accept);
+            let refusal = Error::ScanRefused(ScanRefusal::SuggestionsNotShown);
+            assert_eq!(got, Err(refusal.to_string()), "{accept}");
+            assert_eq!(state(&store), before, "{accept}");
+
+            let store = FakeStore::default();
+            let gone = [suggestion(GONE, (1, 2), true, (1, 1))];
+            let got = run(&store, GONE, Some(&gone), accept);
+            assert_eq!(paths(&store), [], "{accept}");
+            assert_eq!(got, Ok(1), "{accept}");
+
+            let store = FakeStore::default();
+            block_on(store.insert_show(&wire)).expect("insert");
+            store.rows.lock().expect("lock").get_mut(&7).expect("row").1[0].1 = true;
+            let one = (7, SeasonNumber::new(1), EpisodeNumber::new(1));
+            store.paths.lock().expect("lock").insert(one, path(TWO));
+            let got = run(&store, TWO, Some(std::slice::from_ref(&exact)), accept);
+            assert_eq!(paths(&store), [(1, 1, path(TWO))], "{accept}");
+            assert_eq!(got, Ok(0), "{accept}");
+        }
+
+        let first = suggestion(FIRST, (1, 1), true, (1, 2));
+        let both = [first.clone(), exact];
+        for (shown, undecided) in [(&both[..], 0), (std::slice::from_ref(&first), 1)] {
+            let folders = folders([("the_wire_2002", holding(0, &[FIRST, TWO]))]);
+            let asked = ConfirmFolder {
+                suggestions: Some(shown),
+                accept_suggestions: Some(true),
+                ..request("the_wire_2002", 2, 7, Some(false))
+            };
+            let store = FakeStore::default();
+            let scan = library_scan(&metadata, &store, &folders);
+            let got = block_on(scan.confirm(&admin(), &asked)).expect("confirm");
+            assert_eq!(paths(&store), [(1, 2, path(FIRST))], "{shown:?}");
+            assert_eq!(got.undecided, undecided, "{shown:?}");
+        }
+
+        let store = FakeStore::default();
+        let shown = [suggestion(MISSING, (1, 9), false, (1, 2))];
+        let got = run(&store, MISSING, Some(&shown), false);
+        assert_eq!(paths(&store), []);
+        assert_eq!(got, Ok(0));
     }
 
     /// Each folder's name, file count, and Show id or reason to check it.
