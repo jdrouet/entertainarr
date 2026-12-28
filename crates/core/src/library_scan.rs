@@ -347,6 +347,11 @@ fn choose_files(
     chosen
 }
 
+fn without_specials(mut show: Show) -> Show {
+    show.episodes.retain(|e| e.season.get() != 0);
+    show
+}
+
 fn is_video(file: &Path) -> bool {
     known_extension(file, &VIDEO_EXTENSIONS).is_some()
 }
@@ -465,8 +470,10 @@ pub struct ConfirmFolder<'a> {
     pub folder: &'a str,
     /// The number of videos the scan showed.
     pub files_seen: usize,
-    /// The Show the scan showed.
+    /// The Show the scan showed, or the one the Admin picked.
     pub show: TmdbId,
+    /// The Admin picked the Show, so the folder's own match is not checked.
+    pub picked: bool,
     /// `None` for a Show shown as subscribed to: it never subscribes.
     pub new_episodes_only: Option<bool>,
 }
@@ -535,8 +542,9 @@ where
     ///
     /// # Errors
     /// `Forbidden` for a User, before anything is read. [`Error::ScanRefused`] if the folder is
-    /// missing or unreadable, holds fewer videos or matches another Show than the scan showed, or
-    /// its Show is not subscribed to and no choice is given. `Clock` if the clock is out of range,
+    /// missing or unreadable, holds fewer videos than the scan showed, matches another Show than
+    /// the scan showed when the Show was not picked, or its Show is not subscribed to and no choice
+    /// is given. `UnknownShow` if TMDB lacks a picked Show. `Clock` if the clock is out of range,
     /// or a metadata or store error.
     pub async fn confirm(
         &self,
@@ -562,11 +570,15 @@ where
         if video_count(&folder) < request.files_seen {
             return Err(Error::ScanRefused(ScanRefusal::FewerFiles));
         }
-        let show = self
-            .match_folder(name, folder.tvdb_id)
-            .await?
-            .filter(|show| show.summary.id == request.show)
-            .ok_or(Error::ScanRefused(ScanRefusal::MatchChanged))?;
+        let show = if request.picked {
+            let show = self.metadata.show(request.show).await?;
+            show.map(without_specials).ok_or(Error::UnknownShow)?
+        } else {
+            self.match_folder(name, folder.tvdb_id)
+                .await?
+                .filter(|show| show.summary.id == request.show)
+                .ok_or(Error::ScanRefused(ScanRefusal::MatchChanged))?
+        };
         // The store skips the Episodes already in the Library, so the choice needs none of them.
         let add: Vec<_> = choose_files(&self.library, &[(name, &folder)], &show, &[])
             .into_iter()
@@ -632,10 +644,7 @@ where
                 found = self.metadata.show(id).await?;
             }
         }
-        Ok(found.map(|mut show| {
-            show.episodes.retain(|e| e.season.get() != 0);
-            show
-        }))
+        Ok(found.map(without_specials))
     }
 
     /// The Show of the recorded files in the folder, if they are all of one.
@@ -1096,6 +1105,7 @@ mod tests {
             folder,
             files_seen,
             show: TmdbId::new(show).expect("id"),
+            picked: false,
             new_episodes_only: only,
         }
     }
@@ -1691,26 +1701,37 @@ mod tests {
 
     #[test]
     fn user_cannot_confirm() {
-        let folders = folders([("the_wire_2002", holding(80, &["S01E01.mkv"]))]);
-        let (metadata, store) = (metadata(), FakeStore::default());
-        let scan = library_scan(&metadata, &store, &folders);
-        let got = block_on(scan.confirm(&alice(), &request("the_wire_2002", 1, 8, Some(true))));
-        assert!(matches!(got, Err(Error::Forbidden)), "{got:?}");
-        assert_eq!(folders.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(asked(&metadata), []);
-        assert_eq!(*metadata.finds.lock().expect("lock"), []);
-        assert_eq!(*metadata.calls.lock().expect("lock"), []);
-        assert_eq!(log(&store), [""; 0]);
+        for picked in [false, true] {
+            let folders = folders([("the_wire_2002", holding(80, &["S01E01.mkv"]))]);
+            let (metadata, store) = (metadata(), FakeStore::default());
+            let scan = library_scan(&metadata, &store, &folders);
+            let request = ConfirmFolder {
+                picked,
+                ..request("the_wire_2002", 1, 8, Some(true))
+            };
+            let got = block_on(scan.confirm(&alice(), &request));
+            assert!(matches!(got, Err(Error::Forbidden)), "{picked} {got:?}");
+            assert_eq!(folders.calls.load(Ordering::SeqCst), 0, "{picked}");
+            assert_eq!(asked(&metadata), []);
+            assert_eq!(*metadata.finds.lock().expect("lock"), []);
+            assert_eq!(*metadata.calls.lock().expect("lock"), []);
+            assert_eq!(log(&store), [""; 0]);
+        }
     }
 
     #[test]
     fn folder_name_that_is_not_one_component_reads_no_folder() {
-        for name in ["", "..", ".", "../x", "a/b", "/abs", "a/", "./a"] {
-            let folders = folders([(name, holding(80, &["S01E01.mkv"]))]);
-            let request = request(name, 1, 8, Some(false));
-            let got = confirm(&metadata(), &FakeStore::default(), &folders, &request);
-            assert_eq!(got, refused(ScanRefusal::FolderMissing), "{name}");
-            assert_eq!(folders.calls.load(Ordering::SeqCst), 0, "{name}");
+        for picked in [false, true] {
+            for name in ["", "..", ".", "../x", "a/b", "/abs", "a/", "./a"] {
+                let folders = folders([(name, holding(80, &["S01E01.mkv"]))]);
+                let request = ConfirmFolder {
+                    picked,
+                    ..request(name, 1, 8, Some(false))
+                };
+                let got = confirm(&metadata(), &FakeStore::default(), &folders, &request);
+                assert_eq!(folders.calls.load(Ordering::SeqCst), 0, "{name} {picked}");
+                assert_eq!(got, refused(ScanRefusal::FolderMissing), "{name} {picked}");
+            }
         }
     }
 
@@ -1747,16 +1768,27 @@ mod tests {
 
     #[test]
     fn fewer_files_than_shown_saves_nothing() {
-        let files = ["S01E01.mkv", "S01E02.mkv", "show.nfo", "poster.jpg"];
-        let folders = folders([("the_wire_2002", holding(80, &files))]);
-        let (metadata, store) = (metadata(), FakeStore::default());
-        let request = request("the_wire_2002", 3, 8, Some(false));
-        let got = confirm(&metadata, &store, &folders, &request);
-        assert_eq!(got, refused(ScanRefusal::FewerFiles));
-        assert_eq!(log(&store), [""; 0]);
-        assert_eq!(asked(&metadata), []);
-        assert_eq!(*metadata.finds.lock().expect("lock"), []);
-        assert_eq!(*metadata.calls.lock().expect("lock"), []);
+        for picked in [false, true] {
+            let files = ["S01E01.mkv", "S01E02.mkv", "show.nfo", "poster.jpg"];
+            let folders = folders([("the_wire_2002", holding(80, &files))]);
+            let (metadata, store) = (metadata(), FakeStore::default());
+            let request = ConfirmFolder {
+                picked,
+                ..request("the_wire_2002", 3, 8, Some(false))
+            };
+            let got = confirm(&metadata, &store, &folders, &request);
+            assert_eq!(got, refused(ScanRefusal::FewerFiles), "{picked}");
+            assert_eq!(log(&store), [""; 0]);
+            assert_eq!(asked(&metadata), []);
+            assert_eq!(*metadata.finds.lock().expect("lock"), []);
+            assert_eq!(*metadata.calls.lock().expect("lock"), []);
+            let request = ConfirmFolder {
+                files_seen: 2,
+                ..request
+            };
+            let got = confirm(&metadata, &store, &folders, &request);
+            assert_eq!(got.map(|saved| saved.added), Ok(2), "{picked}");
+        }
     }
 
     #[test]
@@ -1770,6 +1802,44 @@ mod tests {
             assert_eq!(log(&store), [""; 0], "{name}");
             assert_eq!(state(&store), state(&FakeStore::default()), "{name}");
         }
+    }
+
+    #[test]
+    fn a_picked_show_is_saved_whatever_the_folder_matches() {
+        for (name, records, picked) in [
+            ("Nothing_1999", &[][..], 7),
+            ("the_wire_2002", &[], 8),
+            ("fallout_2024", &[(7, "fallout_2024")], 8),
+        ] {
+            let folders = folders([(name, holding(0, &["S01E01.mkv"]))]);
+            let (metadata, store) = (metadata(), recorded(records));
+            let request = ConfirmFolder {
+                picked: true,
+                ..request(name, 1, picked, Some(false))
+            };
+            let got = confirm(&metadata, &store, &folders, &request);
+            assert_eq!(got.map(|saved| saved.added), Ok(1), "{name}");
+            assert_eq!(asked(&metadata), [], "{name}");
+            assert_eq!(*metadata.finds.lock().expect("lock"), [], "{name}");
+            let pilot = (picked, SeasonNumber::new(1), EpisodeNumber::new(1));
+            let path = format!("/data/tv/{name}/S01E01.mkv");
+            let paths = store.paths.lock().expect("lock");
+            assert_eq!(paths.get(&pilot), Some(&path), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_picked_show_that_tmdb_lacks_saves_nothing() {
+        let folders = folders([("the_wire_2002", holding(0, &["S01E01.mkv"]))]);
+        let store = FakeStore::default();
+        let request = ConfirmFolder {
+            picked: true,
+            ..request("the_wire_2002", 1, 999, Some(false))
+        };
+        let got = confirm(&metadata(), &store, &folders, &request);
+        assert_eq!(got, Err(Error::UnknownShow.to_string()));
+        assert_eq!(log(&store), [""; 0]);
+        assert_eq!(state(&store), state(&FakeStore::default()));
     }
 
     #[test]
@@ -1798,13 +1868,21 @@ mod tests {
 
     #[test]
     fn a_special_is_not_saved() {
-        let folders = folders([("the_wire_2002", holding(0, &["S00E01.mkv", "S01E01.mkv"]))]);
-        let store = FakeStore::default();
-        let request = request("the_wire_2002", 2, 7, Some(false));
-        let got = confirm(&metadata(), &store, &folders, &request);
-        let rows = store.rows.lock().expect("lock");
-        assert!(rows[&7].1.iter().all(|(e, _)| e.season.get() != 0));
-        assert_eq!(got.map(|saved| saved.added), Ok(1));
+        for picked in [false, true] {
+            let folders = folders([("the_wire_2002", holding(0, &["S00E01.mkv", "S01E01.mkv"]))]);
+            let store = FakeStore::default();
+            let request = ConfirmFolder {
+                picked,
+                ..request("the_wire_2002", 2, 7, Some(false))
+            };
+            let got = confirm(&metadata(), &store, &folders, &request);
+            let rows = store.rows.lock().expect("lock");
+            assert!(
+                rows[&7].1.iter().all(|(e, _)| e.season.get() != 0),
+                "{picked}"
+            );
+            assert_eq!(got.map(|saved| saved.added), Ok(1), "{picked}");
+        }
     }
 
     #[test]
@@ -1814,27 +1892,39 @@ mod tests {
         let path = |file| format!("/data/tv/the_wire_2002/{file}");
         let kept = [(1, 1, path("b S01E01.mkv")), (1, 3, path("S01E03.mkv"))];
         let wanted = airing();
-        for only in [None, Some(false), Some(true)] {
+        let choices = [None, Some(false), Some(true)];
+        for (picked, only) in [false, true]
+            .into_iter()
+            .flat_map(|picked| choices.map(|only| (picked, only)))
+        {
             let store = subscribed_airing();
-            let request = request("the_wire_2002", 4, 7, only);
+            let request = ConfirmFolder {
+                picked,
+                ..request("the_wire_2002", 4, 7, only)
+            };
             for added in [1, 0] {
                 let got = confirm(&metadata(), &store, &folders, &request);
-                assert_eq!(got, Ok(SavedShow { added, wanted }), "{only:?}");
-                assert_eq!(paths(&store), kept, "{only:?}");
+                assert_eq!(got, Ok(SavedShow { added, wanted }), "{picked} {only:?}");
+                assert_eq!(paths(&store), kept, "{picked} {only:?}");
                 let stored = block_on(store.wanted_episodes(request.show)).expect("wanted");
-                assert_eq!(stored, Some(wanted), "{only:?}");
+                assert_eq!(stored, Some(wanted), "{picked} {only:?}");
             }
         }
     }
 
     #[test]
     fn a_show_no_longer_subscribed_is_refused_without_a_choice() {
-        let folders = folders([("the_wire_2002", holding(0, &["S01E01.mkv"]))]);
-        let store = FakeStore::default();
-        let request = request("the_wire_2002", 1, 7, None);
-        let got = confirm(&metadata(), &store, &folders, &request);
-        assert_eq!(got, refused(ScanRefusal::NotSubscribed));
-        assert_eq!(state(&store), state(&FakeStore::default()));
+        for picked in [false, true] {
+            let folders = folders([("the_wire_2002", holding(0, &["S01E01.mkv"]))]);
+            let store = FakeStore::default();
+            let request = ConfirmFolder {
+                picked,
+                ..request("the_wire_2002", 1, 7, None)
+            };
+            let got = confirm(&metadata(), &store, &folders, &request);
+            assert_eq!(got, refused(ScanRefusal::NotSubscribed), "{picked}");
+            assert_eq!(state(&store), state(&FakeStore::default()));
+        }
     }
 
     #[test]
@@ -1850,14 +1940,22 @@ mod tests {
             (holding(0, &[]), |m, _| m.fail = true, Error::Metadata),
             (holding(0, &[]), |_, s| s.fail = true, Error::Store),
         ];
-        for (answer, setup, error) in rows {
+        let both = rows.iter().flat_map(|row| [(false, row), (true, row)]);
+        for (picked, (answer, setup, error)) in both {
             let (mut metadata, mut store) = (metadata(), FakeStore::default());
             setup(&mut metadata, &mut store);
-            let folders = folders([("the_wire_2002", answer)]);
-            let request = request("the_wire_2002", 0, 7, Some(false));
+            let folders = folders([("the_wire_2002", answer.clone())]);
+            let request = ConfirmFolder {
+                picked,
+                ..request("the_wire_2002", 0, 7, Some(false))
+            };
             let got = confirm(&metadata, &store, &folders, &request);
-            assert_eq!(got, Err(error.to_string()));
-            assert_eq!(state(&store), state(&FakeStore::default()), "{error}");
+            assert_eq!(got, Err(error.to_string()), "{picked}");
+            assert_eq!(
+                state(&store),
+                state(&FakeStore::default()),
+                "{picked} {error}"
+            );
         }
     }
 }

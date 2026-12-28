@@ -242,6 +242,8 @@ struct ConfirmForm {
     folder: String,
     files: usize,
     tmdb_id: u32,
+    #[serde(default)]
+    picked: bool,
     new_episodes_only: Option<bool>,
 }
 
@@ -1152,6 +1154,7 @@ where
         folder: &form.folder,
         files_seen: form.files,
         show,
+        picked: form.picked,
         new_episodes_only: form.new_episodes_only,
     };
     match library_scan.confirm(&principal, &request).await {
@@ -4322,6 +4325,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_picked_show_is_saved_for_a_folder_it_does_not_match() {
+        for picked in ["", r#","picked":false"#, r#","picked":true"#] {
+            let fx = fixture().await;
+            office_folder(&fx);
+            let other = format!(r#""tmdb_id":4{picked}"#);
+
+            let r = confirm(&fx, &CONFIRM.replace(r#""tmdb_id":1"#, &other)).await;
+
+            if picked.ends_with("true") {
+                assert_eq!(r.body, r#"{"episodes_added":2,"new_episodes_only":true}"#);
+                assert_eq!(r.status, StatusCode::OK);
+                assert_eq!(in_library(&fx, 4), [(1, 1), (1, 2)]);
+                assert_eq!(in_library(&fx, 1), []);
+            } else {
+                assert_eq!(r.status, StatusCode::CONFLICT, "{picked} {}", r.body);
+                assert!(r.body.contains("match_changed"), "{}", r.body);
+                assert_eq!(stored(&fx).2, 0, "{picked}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn confirm_refuses_what_the_scan_did_not_show() {
         let fx = fixture().await;
         office_folder(&fx);
@@ -4367,6 +4392,11 @@ mod tests {
         assert_eq!(r.status, StatusCode::NOT_FOUND);
         assert_eq!(r.body, r#"{"error":"unknown Show"}"#);
 
+        let unknown = r#""tmdb_id":999,"picked":true"#;
+        let r = confirm(&fx, &CONFIRM.replace(r#""tmdb_id":1"#, unknown)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+        assert_eq!(r.body, r#"{"error":"unknown Show"}"#);
+
         fx.metadata_down.store(true, Ordering::Relaxed);
         let r = confirm(&fx, CONFIRM).await;
         assert_eq!(r.status, StatusCode::BAD_GATEWAY);
@@ -4387,6 +4417,7 @@ mod tests {
                 CONFIRM.replace(r#""files":2"#, r#""files":["S01E01.mkv"]"#),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
+            (extra(r#""picked":"yes""#), StatusCode::UNPROCESSABLE_ENTITY),
             ("not json".to_owned(), StatusCode::BAD_REQUEST),
             (padded(8 * 1024 + 1), StatusCode::PAYLOAD_TOO_LARGE),
         ] {

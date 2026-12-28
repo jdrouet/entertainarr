@@ -882,6 +882,7 @@ mod tests {
             folder: "bb",
             files_seen: 1,
             show: show_id(),
+            picked: false,
             new_episodes_only: None,
         };
         block_on(scan.confirm(&admin(), &request)).expect("confirm");

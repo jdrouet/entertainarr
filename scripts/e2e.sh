@@ -1164,7 +1164,7 @@ echo video >"$dir/scan-tv/stub_show_2020/S01/trailer.mkv"
 echo video >"$dir/scan-tv/Stub Show (2020)/Stub Show - S01E02.mkv"
 echo '<tvshow><uniqueid type="tvdb">90001</uniqueid></tvshow>' >"$dir/scan-tv/by_nfo/tvshow.nfo"
 echo video >"$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"
-echo video >"$dir/scan-tv/unknown_2020/Unknown - S01E01.mkv"
+echo video >"$dir/scan-tv/unknown_2020/Unknown - S01E03.mkv"
 sed -e "s|^database = .*|database = \"$dir/scan.sqlite\"|" \
   -e "s|^library = .*|library = { tv = \"$dir/scan-tv\", movies = \"$dir/movies\", music = \"$dir/music\" }|" \
   "$dir/config.toml" >"$dir/scan.toml"
@@ -1191,9 +1191,9 @@ scan_state() {
     curl -sf --max-time 5 "http://$dstub/stub/adds" &&
     prowlarr_queries
 }
-# confirm <cookie> <folder> <files> <tmdb_id> <new_episodes_only> <status> <body>
+# confirm <cookie> <folder> <files> <tmdb_id> <new_episodes_only> <status> <body> [picked]
 confirm() {
-  s=$(req POST /api/library-scan/shows -H "cookie: $1" -H "$json" -d "{\"folder\":\"$2\",\"files\":$3,\"tmdb_id\":$4,\"new_episodes_only\":$5}") || fail "confirm $2 request"
+  s=$(req POST /api/library-scan/shows -H "cookie: $1" -H "$json" -d "{\"folder\":\"$2\",\"files\":$3,\"tmdb_id\":$4,\"new_episodes_only\":$5${8:+,\"picked\":$8}}") || fail "confirm $2 request"
   expect_status "$6" "$s" "confirm $2"
   [ "$(cat "$dir/b")" = "$7" ] || fail "confirm $2: unexpected body: $(cat "$dir/b")"
 }
@@ -1254,10 +1254,16 @@ s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan wi
 expect_status 200 "$s" "scan without the nfo"
 [ "$(cat "$dir/b")" = "$rescanned" ] || fail "scan without the nfo: unexpected body: $(cat "$dir/b")"
 mv "$dir/tvshow.nfo" "$dir/scan-tv/by_nfo/tvshow.nfo"
+# A picked Show is saved for a folder the scan matched to no Show.
+changed='{"error":"the Show folder now matches another Show","reason":"match_changed"}'
+confirm "$cookie" unknown_2020 1 7 true 409 "$changed"
+confirm "$cookie" unknown_2020 1 9 true 404 '{"error":"unknown Show"}' true
+confirm "$cookie" unknown_2020 1 7 true 200 '{"episodes_added":1,"new_episodes_only":false}' true
+episodes_7=${episodes_7/'"status":"not_aired"'/'"status":"library"'}
 stop
 paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}={p}" for i, s, n, p in sqlite3.connect(sys.argv[1]).execute("SELECT show_id, season, number, library_path FROM episodes WHERE library_path IS NOT NULL ORDER BY show_id, season, number")))' "$dir/scan.sqlite") || fail "scan: library_path query"
 range="$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"
-[ "$paths" = "7:1x1=$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - S01E01 - Pilot.mkv|7:1x2=$dir/scan-tv/Stub Show (2020)/Stub Show - S01E02.mkv|8:1x1=$range|8:1x2=$range" ] || fail "scan: unexpected library_path rows: $paths"
+[ "$paths" = "7:1x1=$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - S01E01 - Pilot.mkv|7:1x2=$dir/scan-tv/Stub Show (2020)/Stub Show - S01E02.mkv|7:1x3=$dir/scan-tv/unknown_2020/Unknown - S01E03.mkv|8:1x1=$range|8:1x2=$range" ] || fail "scan: unexpected library_path rows: $paths"
 # An overdue search runs once at start. It takes the Shows by title, so Stub Other is done before Stub
 # Show's S02E01 settles.
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/scan.sqlite" search || fail "the scan start did not record the search schedule"
@@ -1275,7 +1281,20 @@ done
 [ "$(curl -sf --max-time 5 "http://$dstub/stub/adds")" = "$adds" ] || fail "the search after the confirms sent a download"
 rows=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}" for i, s, n in sqlite3.connect(sys.argv[1]).execute("SELECT show_id, season, number FROM episodes WHERE searched_at IS NOT NULL ORDER BY show_id, season, number")))' "$dir/scan.sqlite") || fail "scan: searched query"
 [ "$rows" = "7:2x1" ] || fail "the search after the confirms searched other than Stub Show S02E01: $rows"
+# A picked Show also wins over the name's match. This comes after the search, which must see Stub
+# Other's S01E03 Left out.
+mkdir "$dir/scan-tv/stub-show-2020"
+echo video >"$dir/scan-tv/stub-show-2020/S01E03.mkv"
+confirm "$cookie" stub-show-2020 1 8 false 409 "$changed"
+confirm "$cookie" stub-show-2020 1 8 false 200 '{"episodes_added":1,"new_episodes_only":true}' true
+overridden=${rescanned/'{"folder":"stub_show_2020"'/"{\"folder\":\"stub-show-2020\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\""}
+overridden=${overridden/'"match":null,"to_check":{"reason":"no_match"}'/"\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[]},\"to_check\":null"}
+s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan after the picked saves request"
+expect_status 200 "$s" "scan after the picked saves"
+[ "$(cat "$dir/b")" = "$overridden" ] || fail "scan after the picked saves: unexpected body: $(cat "$dir/b")"
 stop
+path=$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT library_path FROM episodes WHERE show_id=8 AND season=1 AND number=3").fetchone()[0])' "$dir/scan.sqlite") || fail "scan: picked library_path query"
+[ "$path" = "$dir/scan-tv/stub-show-2020/S01E03.mkv" ] || fail "scan: unexpected picked library_path: $path"
 config=
 
 # The radarr Migration runs on its own database. The stub serves fixtures only for the key in the X-Api-Key
