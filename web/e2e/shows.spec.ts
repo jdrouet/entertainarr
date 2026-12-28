@@ -281,14 +281,18 @@ test('a User subscribes to a searched Show once, sees its Episodes and unsubscri
   await expect(page.getByRole('heading', { name: 'Season 0' })).toHaveCount(0)
   const rows = page.getByRole('listitem')
   await expect(rows).toHaveCount(4)
-  await expect(rows.nth(0)).toContainText('1. Pilot · 2020-05-01 · Wanted · Downloading 42%')
+  // A search result can arrive only with the page's next request, 5 seconds later.
+  await expect(rows.nth(0)).toContainText('1. Pilot · 2020-05-01 · Wanted · Downloading 42%', {
+    timeout: 15_000,
+  })
   await expect(rows.nth(1)).toHaveText('2. Future · 2099-01-01 · Not aired yet')
   await expect(rows.nth(2)).toHaveText('3. Undated · Air date unknown · Not aired yet')
   await expect(rows.nth(3)).toContainText(
     '1. Return · 2021-05-01 · Wanted · No release found · last search',
+    { timeout: 15_000 },
   )
   await page.getByRole('button', { name: 'Search now' }).click()
-  await expect(page.getByRole('status')).toHaveText(/^Search finished:/)
+  await expect(page.getByRole('status')).toHaveText(/^Search finished:/, { timeout: 15_000 })
 
   await page.getByRole('link', { name: 'Back to Shows' }).click()
   await subscription(page, 'Stub Show (2020)').click()
