@@ -247,6 +247,20 @@ struct ConfirmForm {
     new_episodes_only: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewForm {
+    tmdb_id: u32,
+    folders: Vec<PreviewFolder>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewFolder {
+    folder: String,
+    files: usize,
+}
+
 #[derive(Serialize)]
 struct ConfirmBody {
     episodes_added: usize,
@@ -558,12 +572,14 @@ fn internal_error() -> Response {
 }
 
 #[derive(Serialize)]
-struct RefusalBody {
+struct RefusalBody<'a> {
     error: String,
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<&'a str>,
 }
 
-fn scan_refused(refusal: ScanRefusal) -> Response {
+fn scan_refused(refusal: ScanRefusal, folder: Option<&str>) -> Response {
     let reason = match refusal {
         ScanRefusal::LibraryMissing => "missing",
         ScanRefusal::LibraryEmpty => "empty",
@@ -577,13 +593,15 @@ fn scan_refused(refusal: ScanRefusal) -> Response {
     let body = RefusalBody {
         error: refusal.to_string(),
         reason,
+        folder,
     };
     (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 fn user_error(e: &Error) -> Response {
     match e {
-        Error::ScanRefused(refusal) => scan_refused(*refusal),
+        Error::ScanRefused(refusal) => scan_refused(*refusal, None),
+        Error::FolderRefused { folder, refusal } => scan_refused(*refusal, Some(folder)),
         Error::Forbidden | Error::NotAUser | Error::AdminHasNoAccessTokens => {
             error(StatusCode::FORBIDDEN, &e.to_string())
         }
@@ -727,6 +745,10 @@ pub fn router<
         .route(
             "/library-scan/shows",
             post(confirm_scanned_folder::<M, T, F>).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/library-scan/preview",
+            post(preview_scanned_folders::<M, T, F>),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not found") });
     let web = ServeDir::new(web_dir).fallback(ServeFile::new(web_dir.join("index.html")));
@@ -1163,6 +1185,35 @@ where
             new_episodes_only: is_new_episodes_only(saved.wanted),
         })
         .into_response(),
+        Err(e) => user_error(&e),
+    }
+}
+
+/// What the named folders would add if they were all of one Show. Writes nothing.
+async fn preview_scanned_folders<M, T, F>(
+    Extension(library_scan): Extension<Arc<LibraryScan<M, T, F>>>,
+    Extension(principal): Extension<Principal>,
+    Json(form): Json<PreviewForm>,
+) -> Response
+where
+    M: Metadata + TvdbLookup + ShowsByYear,
+    T: LibraryScanStore,
+    F: ShowFolders,
+{
+    let show = match show_id(form.tmdb_id) {
+        Ok(show) => show,
+        Err(res) => return res,
+    };
+    let folders: Vec<_> = form
+        .folders
+        .iter()
+        .map(|f| (f.folder.as_str(), f.files))
+        .collect();
+    match library_scan.preview(&principal, show, &folders).await {
+        Ok(folders) => {
+            let folders = folders.into_iter().map(ScannedFolderBody::from).collect();
+            Json(ScanBody { folders }).into_response()
+        }
         Err(e) => user_error(&e),
     }
 }
@@ -2232,9 +2283,9 @@ mod tests {
         }
     }
 
-    type NamedFolder = (OsString, Option<ShowFolder>);
+    type NamedFolder = (OsString, Result<ShowFolder, ScanRefusal>);
 
-    /// Show folders by name; a folder without content cannot be read.
+    /// Show folders by name; reading one gives its content or its refusal, and any other is missing.
     #[derive(Clone, Default)]
     struct FakeFolders {
         folders: Arc<Mutex<Vec<NamedFolder>>>,
@@ -2260,8 +2311,10 @@ mod tests {
             let folders = self.folders.lock().expect("lock");
             let folder = folders.iter().find(|(n, _)| n == name);
             folder
-                .and_then(|(_, folder)| folder.clone())
-                .ok_or(Error::ScanRefused(ScanRefusal::FolderUnreadable))
+                .map_or(Err(ScanRefusal::FolderMissing), |(_, folder)| {
+                    folder.clone()
+                })
+                .map_err(Error::ScanRefused)
         }
     }
 
@@ -2270,7 +2323,7 @@ mod tests {
             files: files.iter().map(PathBuf::from).collect(),
             tvdb_id: tvdb_id.and_then(TvdbId::new),
         };
-        (name.into(), Some(folder))
+        (name.into(), Ok(folder))
     }
 
     impl SonarrMigrationStore for FakeShows {
@@ -3222,6 +3275,7 @@ mod tests {
             "/api/lidarr-migration",
             "/api/library-scan",
             "/api/library-scan/shows",
+            "/api/library-scan/preview",
         ];
         let pages = ["/", "/library", "/index.html"];
         for cookie in [None, Some("entertainarr_session=deadbeef")] {
@@ -3590,6 +3644,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "one row per refused request")]
     async fn user_gets_403_on_admin_apis() {
         let fx = fixture().await;
         let cookie = sign_in_with(&fx, ALICE).await;
@@ -3665,6 +3720,12 @@ mod tests {
                 "not json",
             ),
             ("POST", "/api/library-scan/shows", vec![], "x=1"),
+            (
+                "POST",
+                "/api/library-scan/preview",
+                vec![("content-type", JSON)],
+                PREVIEW,
+            ),
             (
                 "POST",
                 "/api/library-scan/other",
@@ -4145,7 +4206,7 @@ mod tests {
             folder("zulu_b", Some(2), &["S01E01.mkv"]),
             folder("zulu_a", Some(2), &[]),
             folder("unknown", None, &["S01E01.mkv"]),
-            ("locked".into(), None),
+            ("locked".into(), Err(ScanRefusal::FolderUnreadable)),
             beta,
             bad_name,
             folder("alpha", Some(3), &[]),
@@ -4428,6 +4489,121 @@ mod tests {
 
         let r = confirm(&fx, &padded(8 * 1024)).await;
 
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    const PREVIEW: &str = r#"{"tmdb_id":4,"folders":[{"folder":"beta","files":1}]}"#;
+
+    async fn preview(fx: &Fixture, body: &str) -> Reply {
+        let cookie = sign_in(fx).await;
+        let headers = json_headers(&cookie);
+        send(&fx.app, "POST", "/api/library-scan/preview", &headers, body).await
+    }
+
+    #[tokio::test]
+    async fn a_preview_answers_each_folder_in_request_order_and_saves_nothing() {
+        let fx = fixture().await;
+        subscribe_for_scan(&fx).await;
+        *fx.folders.folders.lock().expect("lock") = vec![
+            folder("gamma", None, &["trailer.mkv"]),
+            folder("zeta", None, &["S01E01.mkv"]),
+        ];
+        let before = stored(&fx);
+        let body =
+            r#"{"tmdb_id":4,"folders":[{"folder":"zeta","files":1},{"folder":"gamma","files":1}]}"#;
+
+        let r = preview(&fx, body).await;
+
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let show = r#"{"tmdb_id":4,"title":"Beta Office","first_air_year":null,"poster_url":null}"#;
+        let row = |name: &str, add: u8, listed: &str| {
+            format!(
+                r#"{{"folder":"{name}","files":1,"match":{{"show":{show},"new_episodes_only":false,"episodes_to_add":{add},"listed":[{listed}]}},"to_check":null}}"#
+            )
+        };
+        let trailer = r#"{"path":"trailer.mkv","reason":"no_number","episodes":[],"more":0}"#;
+        let rows = [row("zeta", 1, ""), row("gamma", 0, trailer)].join(",");
+        assert_eq!(r.body, format!(r#"{{"folders":[{rows}]}}"#));
+        assert_eq!(stored(&fx), before);
+    }
+
+    #[tokio::test]
+    async fn a_refused_preview_names_only_the_folder_at_fault() {
+        let fx = fixture().await;
+        let body =
+            r#"{"tmdb_id":4,"folders":[{"folder":"good","files":1},{"folder":"bad","files":2}]}"#;
+        let one_file = folder("bad", None, &["S01E02.mkv"]).1;
+        let (mut answers, mut expected) = (Vec::new(), Vec::new());
+        for (bad, reason, message, named) in [
+            (None, "folder_missing", "the Show folder is missing", true),
+            (
+                Some(Err(ScanRefusal::FolderUnreadable)),
+                "folder_unreadable",
+                "the Show folder cannot be read",
+                true,
+            ),
+            (
+                Some(one_file),
+                "fewer_files",
+                "the Show folder has fewer files than at the scan",
+                true,
+            ),
+            (
+                Some(Err(ScanRefusal::LibraryMissing)),
+                "missing",
+                "the TV Library folder is missing",
+                false,
+            ),
+            (
+                Some(Err(ScanRefusal::LibraryUnreadable)),
+                "unreadable",
+                "the TV Library folder cannot be read",
+                false,
+            ),
+        ] {
+            let mut folders = vec![folder("good", None, &["S01E01.mkv"])];
+            folders.extend(bad.map(|bad| ("bad".into(), bad)));
+            *fx.folders.folders.lock().expect("lock") = folders;
+
+            let r = preview(&fx, body).await;
+
+            answers.push((r.status, r.body));
+            let named = if named { r#","folder":"bad""# } else { "" };
+            let answer = format!(r#"{{"error":"{message}","reason":"{reason}"{named}}}"#);
+            expected.push((StatusCode::CONFLICT, answer));
+        }
+        assert_eq!(answers, expected);
+    }
+
+    #[tokio::test]
+    async fn a_preview_refuses_an_unknown_show_unknown_fields_and_a_failing_source() {
+        let fx = fixture().await;
+        *fx.folders.folders.lock().expect("lock") = vec![folder("beta", None, &["S01E01.mkv"])];
+
+        let mut answers = Vec::new();
+        for id in ["999", "0"] {
+            let r = preview(&fx, &PREVIEW.replace(":4,", &format!(":{id},"))).await;
+            answers.push((r.status, r.body));
+        }
+        fx.metadata_down.store(true, Ordering::Relaxed);
+        let r = preview(&fx, PREVIEW).await;
+        answers.push((r.status, r.body));
+        fx.metadata_down.store(false, Ordering::Relaxed);
+        let unknown = (
+            StatusCode::NOT_FOUND,
+            r#"{"error":"unknown Show"}"#.to_owned(),
+        );
+        let down = r#"{"error":"metadata source failed"}"#.to_owned();
+        let down = (StatusCode::BAD_GATEWAY, down);
+        assert_eq!(answers, [unknown.clone(), unknown, down]);
+
+        let extra_at_top = PREVIEW.replace("]}", r#"],"path":"/tv"}"#);
+        let extra_in_folder = PREVIEW.replace("}]", r#","path":"/tv"}]"#);
+        for body in [extra_at_top, extra_in_folder] {
+            let r = preview(&fx, &body).await;
+            assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        let r = preview(&fx, PREVIEW).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     }
 
