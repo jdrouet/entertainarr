@@ -446,12 +446,55 @@ test('each listed file says why, and the summary counts files', async ({ page })
   await expect(rows(page, 'Nothing to add').locator('details')).toHaveCount(1)
 })
 
+test('a file with another title has its own list and is not called unused', async ({ page }) => {
+  const a = show(1, 'A')
+  await scanned(
+    page,
+    matched('a1', a, {
+      listed: [
+        listed('both.mkv', 'extra', [1]),
+        listed('both.mkv', 'other_title', [1]),
+        listed('alone.mkv', 'other_title', [2]),
+      ],
+    }),
+    matched('b_show', show(2, 'B'), { listed: [listed('b.mkv', 'other_title', [7])] }),
+    matched('c_show', show(3, 'C'), {
+      add: 0,
+      newOnly: false,
+      listed: [listed('c.mkv', 'other_title', [1])],
+    }),
+  )
+
+  await expect(page.locator('summary')).toHaveText([
+    '1 file not fully used in a1',
+    '2 files matched by number with another title in a1',
+    '1 file matched by number with another title in b_show',
+    '1 file matched by number with another title in c_show',
+  ])
+  const lines = (i: number) => page.locator('details').nth(i).locator('li')
+  await expect(lines(0)).toHaveText(['both.mkv: extra file for S01E01.'])
+  await expect(lines(1)).toHaveText([
+    'both.mkv: matched by number, but its title is not that of S01E01.',
+    'alone.mkv: matched by number, but its title is not that of S01E02.',
+  ])
+  await expect(lines(2)).toHaveText([
+    'b.mkv: matched by number, but its title is not that of S01E07.',
+  ])
+  await expect(lines(3)).toHaveText([
+    'c.mkv: matched by number, but its title is not that of S01E01.',
+  ])
+  await expect(page.locator('details[open]')).toHaveCount(0)
+  await expect(rows(page, 'Nothing to add').locator('details')).toHaveCount(1)
+})
+
 test('a long list of files stays closed until the keyboard opens it', async ({ page }) => {
   const files = Array.from({ length: 5000 }, (_, i) =>
-    listed(`file ${String(i + 1)}.mkv`, 'no_number'),
+    listed(`file ${String(i + 1)}.mkv`, 'other_title', [1]),
   )
   await scanned(page, matched('big', show(1, 'Big'), { listed: files }))
-  const last = page.getByText('file 5000.mkv: no season and Episode number.')
+  const last = page.getByText(
+    'file 5000.mkv: matched by number, but its title is not that of S01E01.',
+  )
 
   await expect(page.locator('details')).toHaveCount(1)
   await expect(last).toBeHidden()
@@ -582,6 +625,11 @@ test('a failed scan shows one alert and the next scan works', async ({ page }) =
     [
       'not on TMDB with no Episode',
       answer({ ...good, match: { ...good.match, listed: [listed('x', 'not_on_tmdb')] } }),
+      failed,
+    ],
+    [
+      'another title with no Episode',
+      answer({ ...good, match: { ...good.match, listed: [listed('x', 'other_title')] } }),
       failed,
     ],
     ['no match without a count', answer(toCheck('b', 'no_match', null)), failed],
@@ -1790,7 +1838,9 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   await scanned(
     page,
     matched(long, show(1, long), { listed: [listed(`${long}.mkv`, 'no_number')] }),
-    matched(`${long}3`, twice, { listed: [listed(`${long}3.mkv`, 'no_number')] }),
+    matched(`${long}3`, twice, {
+      listed: [listed(`${long}3.mkv`, 'no_number'), listed(`${long}3t.mkv`, 'other_title', [1])],
+    }),
     matched(`${long}4`, twice),
     toCheck(`${long}2`, 'no_match'),
   )
@@ -1802,7 +1852,7 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   await expect(page.getByText(`${long}.mkv`)).toBeVisible()
   await expect(page.getByText(`${long}3.mkv`)).toBeVisible()
   expect(await width()).toBeLessThanOrEqual(320)
-  const list = await page.locator('details ul', { hasText: `${long}3.mkv` }).boundingBox()
+  const list = await page.locator('details ul', { hasText: `${long}3t.mkv` }).boundingBox()
   const next = await page
     .locator('fieldset li > ul > li')
     .filter({ has: box(page, `${long}g (2001) from ${long}4`) })
@@ -1812,10 +1862,18 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
     .locator('fieldset li > ul > li')
     .filter({ has: box(page, `${long}g (2001) from ${long}3`) })
   const change = await first.locator('button').boundingBox()
-  const files = await first.locator('details').boundingBox()
+  const files = await first.locator('details').first().boundingBox()
+  const titled = await first.locator('details').last().boundingBox()
+  const between = (titled?.y ?? 0) - (files?.y ?? 0) - (files?.height ?? 0)
+  expect(between).toBeGreaterThan(0)
+  expect(between).toBeLessThan(8)
   const gap = (files?.y ?? 0) - (change?.y ?? 0) - (change?.height ?? 0)
   expect(gap).toBeGreaterThan(0)
   expect(gap).toBeLessThan(8)
+  const counts = await first.locator('p').boundingBox()
+  const under = (change?.y ?? 0) - (counts?.y ?? 0) - (counts?.height ?? 0)
+  expect(under).toBeGreaterThanOrEqual(4)
+  expect(under).toBeLessThan(8)
   const select = await choiceOf(page, `${long} (2001)`).boundingBox()
   const lone = await changeButton(page, long).boundingBox()
   expect((lone?.y ?? 0) - (select?.y ?? 0) - (select?.height ?? 0)).toBeGreaterThanOrEqual(8)
