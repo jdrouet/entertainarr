@@ -41,7 +41,8 @@ pub use imports::{
 };
 pub use library_scan::{
     ConfirmFolder, FileIssue, FolderOutcome, LibraryScan, LibraryScanStore, ListedFile, SavedShow,
-    ScanRefusal, ScannedFolder, ShowFolder, ShowFolders, StoredEpisode, StoredShow, ToCheck,
+    ScanRefusal, ScannedFolder, ShowFolder, ShowFolders, StoredEpisode, StoredShow, Suggestion,
+    ToCheck,
 };
 pub use lidarr_migration::{
     LidarrAlbum, LidarrArtist, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore,
