@@ -90,7 +90,7 @@ A one-time switch from sonarr, radarr or lidarr: their Shows, Movies and Artists
 _Avoid_: import, sync, schema migration
 
 **Library scan**:
-The Admin's check of the TV Library folder. It matches folders to Shows. For each matched Show the Admin confirms, it creates the Subscription, unless there is one, and marks the Episodes that have a file as in the Library. It can be repeated, removes nothing from the Library, and changes no file.
+The Admin's check of the TV Library folder. It matches folders to Shows; the Admin can choose the Show of a folder it could not match. For each matched Show the Admin confirms, it creates the Subscription, unless there is one, and marks the Episodes that have a file as in the Library. It can be repeated, removes nothing from the Library, and changes no file.
 _Avoid_: import, sync, Migration
 
 **Needs check**:

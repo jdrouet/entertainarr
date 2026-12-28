@@ -1,20 +1,33 @@
 <script lang="ts">
-  import { onMount, type Snippet } from 'svelte'
+  import { onMount, tick, type Snippet } from 'svelte'
   import { on } from 'svelte/events'
   import { label, searchShows, type Show } from './api'
 
+  // `preview` gives what applies its answer, the text of the alert, or null on the way to sign-in.
   let {
     folder,
+    files,
     poster,
+    taken,
+    preview,
     onclose,
-  }: { folder: string; poster: Snippet<[Show]>; onclose: () => void } = $props()
+  }: {
+    folder: string
+    files: string
+    poster: Snippet<[Show]>
+    taken: (tmdbId: number) => boolean
+    preview: (show: Show) => Promise<(() => void) | string | null>
+    onclose: () => void
+  } = $props()
 
   let dialog: HTMLDialogElement
+  let messages: HTMLDivElement | undefined
   let query = $state('')
   let status = $state('')
   let error = $state('')
   let results = $state<Show[]>([])
   let searches = 0
+  let pending = $state(false)
 
   // Reads `onclose` once: a late close of a replaced dialog must not close the new one.
   onMount(() => {
@@ -30,6 +43,7 @@
 
   async function search(event: SubmitEvent) {
     event.preventDefault()
+    if (pending) return
     const n = ++searches
     const sent = query
     results = []
@@ -45,18 +59,46 @@
       status = found.length === 0 ? `No Shows match "${sent}".` : `${count} found.`
     }
   }
+
+  // A result low in a long list leaves the status and the alert off screen.
+  async function showMessages() {
+    await tick()
+    messages?.scrollIntoView({ block: 'nearest' })
+  }
+
+  async function choose(show: Show) {
+    if (pending) return
+    pending = true
+    error = ''
+    status = `Reading the files for ${label(show)}.`
+    // Each opening has its own element, so a late answer finds this one closed.
+    const shown = dialog
+    void showMessages()
+    const answer = await preview(show)
+    if (!shown.open) return
+    pending = false
+    status = ''
+    if (typeof answer !== 'function') {
+      error = answer ?? ''
+      await showMessages()
+    } else {
+      // Closed first: the focus goes back while the button that opened it still exists.
+      shown.close()
+      answer()
+    }
+  }
 </script>
 
 <dialog bind:this={dialog} aria-labelledby="show-picker-title">
-  <h2 id="show-picker-title">Search TMDB for {folder}</h2>
-  <p>Name the folder like its Show, as in Title (Year), then scan again.</p>
+  <h2 id="show-picker-title">Choose a Show for {folder}</h2>
+  <p>{files}.</p>
   <form role="search" onsubmit={search}>
     <label>
       Show name
       <!-- Not a search field: Chromium's first Escape would clear it instead of closing. -->
       <input type="text" autocomplete="off" required bind:value={query} />
     </label>
-    <button type="submit">Search</button>
+    <button type="submit" aria-disabled={pending ? 'true' : undefined}>Search</button>
   </form>
   <button
     type="button"
@@ -67,14 +109,28 @@
     Cancel
   </button>
   <p>TMDB answers with 20 Shows at most. If yours is not listed, search for its full title.</p>
-  <p role="status">{status}</p>
-  {#if error}<p role="alert">{error}</p>{/if}
+  <div bind:this={messages}>
+    <p role="status">{status}</p>
+    {#if error}<p role="alert">{error}</p>{/if}
+  </div>
   {#if results.length > 0}
     <ul>
       {#each results as s (s.tmdb_id)}
         <li>
           {@render poster(s)}
           {name(s)}
+          {#if taken(s.tmdb_id)}
+            Already matched to another folder.
+          {:else}
+            <button
+              type="button"
+              aria-label="Choose {name(s)}"
+              aria-disabled={pending ? 'true' : undefined}
+              onclick={() => choose(s)}
+            >
+              Choose
+            </button>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -84,6 +140,9 @@
 <style>
   dialog {
     overflow-wrap: anywhere;
+  }
+  li {
+    margin-bottom: 0.5em;
   }
   input {
     max-width: 100%;

@@ -16,6 +16,8 @@
       listed: ListedFile[]
     }
     to_check: null
+    // The Admin chose the Show; the server then skips its own comparison when saving.
+    picked?: boolean
   }
   type ToCheck = {
     folder: string
@@ -127,6 +129,7 @@
   const choice = (newOnly: boolean) => (newOnly ? 'New Episodes only' : 'Everything')
   const rowName = ({ folder, match }: Matched) => `${label(match.show)} from ${folder}`
   const noAnswer = 'No answer. It may have been saved. Scan again to see.'
+  const notRead = 'The files could not be read. Nothing changed. Try again.'
   const adminOnly = 'Only the Admin can save Shows.'
   const siblingWarning =
     'Another folder of this Show was saved with Everything, so Episodes in this one may be Wanted and downloaded.'
@@ -204,13 +207,45 @@
   let statusLine = $state<HTMLParagraphElement>()
   const broken = new SvelteSet<number>()
   // A new object for each opening, so that the same row gets a new dialog.
-  let opening = $state.raw<{ row: ToCheck } | null>(null)
+  let opening = $state.raw<{ row: ToCheck; files: number } | null>(null)
 
   // Safari does not focus a clicked button, and the dialog gives the focus back to what had it.
-  function openPicker(row: ToCheck, button: HTMLButtonElement) {
+  function openPicker(row: ToCheck, files: number, button: HTMLButtonElement) {
     if (busy) return
     button.focus()
-    opening = { row }
+    opening = { row, files }
+  }
+
+  const taken = (tmdbId: number) => scanned?.some((f) => f.match?.show.tmdb_id === tmdbId) ?? false
+
+  async function preview({ row, files }: { row: ToCheck; files: number }, { tmdb_id }: Show) {
+    try {
+      const res = await call('POST', '/api/library-scan/preview', {
+        tmdb_id,
+        folders: [{ folder: row.folder, files }],
+      })
+      if (res.status === 401) return null
+      const body: unknown = res.ok ? await res.json() : null
+      if (isScan(body) && body.folders.length === 1) {
+        const [read] = body.folders
+        if (read.match === null || read.folder !== row.folder) return notRead
+        if (read.match.show.tmdb_id === tmdb_id) return () => void apply(row, read)
+      }
+      return notRead
+    } catch {
+      return notRead
+    }
+  }
+
+  // Replaces that very row: another folder can be displayed with the same name.
+  async function apply(row: ToCheck, read: Matched) {
+    error = ''
+    scanned = scanned?.map((f) => (f === row ? { ...read, picked: true } : f)) ?? null
+    await tick()
+    reviewHeading?.focus()
+    const { show, new_episodes_only: kept, episodes_to_add: add } = read.match
+    const toAdd = kept !== null && add === 0 ? 'No Episode to add.' : toAddText(add)
+    status = `${row.folder} is matched to ${label(show)}. ${fileCount(read.files)}. ${toAdd}`
   }
 
   const reasonOf = (body: unknown) =>
@@ -257,7 +292,7 @@
   }
 
   // Status 0 stands for no readable answer.
-  async function send({ folder, files, match }: Matched) {
+  async function send({ folder, files, match, picked }: Matched) {
     try {
       const res = await call('POST', '/api/library-scan/shows', {
         folder,
@@ -265,6 +300,7 @@
         tmdb_id: match.show.tmdb_id,
         new_episodes_only:
           match.new_episodes_only === null ? newOnly(match.show.tmdb_id) : undefined,
+        picked,
       })
       const body: unknown = res.status === 200 || res.status === 409 ? await res.json() : null
       return { code: res.status, body }
@@ -421,24 +457,27 @@
   {#if review.toCheck.length === 0}
     <p>None.</p>
   {:else}
-    <p>These folders are not saved. The next scan lists them again.</p>
+    <p>
+      These folders are not saved. Choose a Show for a folder, or leave it: the next scan lists it
+      again.
+    </p>
     <ul>
       {#each review.toCheck as row (row)}
         {@const { folder, files, to_check } = row}
         {@const why = lookUp(checkReasons, to_check.reason) ?? to_check.reason}
         <li>
           {folder}: {files === null ? '' : `${fileCount(files)}. `}{why}
-          <!-- The server cannot save a folder with these reasons. -->
-          {#if to_check.reason !== 'bad_name' && to_check.reason !== 'unreadable'}
+          <!-- The server cannot save a `bad_name` or unreadable folder; the latter has no count. -->
+          {#if files !== null && to_check.reason !== 'bad_name'}
             <button
               type="button"
-              aria-label="Search TMDB for {folder}"
+              aria-label="Choose a Show for {folder}"
               aria-disabled={busy ? 'true' : undefined}
               onclick={(e) => {
-                openPicker(row, e.currentTarget)
+                openPicker(row, files, e.currentTarget)
               }}
             >
-              Search TMDB
+              Choose a Show
             </button>
           {/if}
         </li>
@@ -450,7 +489,8 @@
   {:else}
     <p>
       Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if
-      you leave, the Shows already saved stay, and you can scan again for the rest.
+      you leave, the Shows already saved stay, and you can scan again for the rest. A new scan
+      discards the choices you have not saved.
     </p>
     <p>
       With New Episodes only, Episodes that aired before today and are not added to the Library are
@@ -536,10 +576,14 @@
 {/if}
 
 {#if opening}
-  {#key opening}
+  {@const chosen = opening}
+  {#key chosen}
     <ShowPicker
-      folder={opening.row.folder}
+      folder={chosen.row.folder}
+      files={fileCount(chosen.files)}
       {poster}
+      {taken}
+      preview={(show: Show) => preview(chosen, show)}
       onclose={() => {
         opening = null
       }}
@@ -565,6 +609,9 @@
   }
   label {
     display: block;
+  }
+  li:has(> button) {
+    margin-bottom: 0.5em;
   }
   fieldset > ul > li {
     margin-bottom: 1em;
