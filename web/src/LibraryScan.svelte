@@ -207,12 +207,12 @@
   let statusLine = $state<HTMLParagraphElement>()
   let checkList = $state<HTMLUListElement>()
   const broken = new SvelteSet<number>()
-  type Opening = { row: ToCheck; files: number; button: HTMLButtonElement }
+  type Opening = { row: Folder; files: number; button: HTMLButtonElement }
   // A new object for each opening, so that the same row gets a new dialog.
   let opening = $state.raw<Opening | null>(null)
 
   // Safari does not focus a clicked button, and the dialog gives the focus back to what had it.
-  function openPicker(row: ToCheck, files: number, button: HTMLButtonElement) {
+  function openPicker(row: Folder, files: number, button: HTMLButtonElement) {
     if (busy) return
     button.focus()
     opening = { row, files, button }
@@ -237,7 +237,7 @@
           ),
         )
         if (read.every((f) => f !== undefined))
-          return () => void apply([row, ...siblings], read, button)
+          return (name: string) => void apply([row, ...siblings], read, button, name)
       }
       return notRead
     } catch {
@@ -246,7 +246,12 @@
   }
 
   // Replaces those very rows: another folder can be displayed with the same name.
-  async function apply(asked: Folder[], read: Matched[], button: HTMLButtonElement) {
+  async function apply(
+    asked: Folder[],
+    read: Matched[],
+    button: HTMLButtonElement,
+    showName: string,
+  ) {
     error = ''
     // Taken before the rows change, while the chosen one is still between its neighbours.
     const buttons: (HTMLButtonElement | undefined)[] = [
@@ -261,15 +266,23 @@
         // Only the folder the dialog was opened from becomes picked; the others stay as they were.
         return { ...read[i], picked: i === 0 || (f.match !== null && f.picked) }
       }) ?? null
-    await tick()
-    ;(next ?? reviewHeading)?.focus()
     const [opened] = read
-    const { show, new_episodes_only: kept, episodes_to_add: add } = opened.match
+    cleared.delete(opened.folder)
+    await tick()
+    // A changed folder keeps the focus on its own button, which a group does not have.
+    const target =
+      asked[0].match === null
+        ? next
+        : [...document.querySelectorAll('button')].find(
+            (b) => b.getAttribute('aria-label') === `Change Show of ${opened.folder}`,
+          )
+    ;(target ?? reviewHeading)?.focus()
+    const { new_episodes_only: kept, episodes_to_add: add } = opened.match
     const none = kept !== null && read.every((f) => f.match.episodes_to_add === 0)
     const toAdd = none ? 'No Episode to add.' : toAddText(add)
     const shared =
       read.length > 1 ? ` ${String(read.length)} folders are matched to this Show.` : ''
-    status = `${opened.folder} is matched to ${label(show)}. ${fileCount(opened.files)}. ${toAdd}${shared}`
+    status = `${opened.folder} is matched to ${showName}. ${fileCount(opened.files)}. ${toAdd}${shared}`
   }
 
   const reasonOf = (body: unknown) =>
@@ -459,6 +472,19 @@
   {/if}
 {/snippet}
 
+{#snippet changeShow(row: Matched)}
+  <button
+    type="button"
+    aria-label="Change Show of {row.folder}"
+    aria-disabled={busy ? 'true' : undefined}
+    onclick={(e) => {
+      openPicker(row, row.files, e.currentTarget)
+    }}
+  >
+    Change Show
+  </button>
+{/snippet}
+
 <!-- A folder with its checkbox; a group shows the poster once, above its folders. -->
 {#snippet selectable(row: Matched, withPoster: boolean)}
   <label>
@@ -475,9 +501,10 @@
   <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}</p>
 {/snippet}
 
-{#snippet unchanged(row: Matched)}
+{#snippet unchanged(row: Matched, alone: boolean)}
   {rowName(row)}
   <p>{fileCount(row.files)}. No Episode to add.</p>
+  {#if alone}{@render changeShow(row)}{/if}
   {@render listedDetails(row.folder, row.match.listed)}
 {/snippet}
 
@@ -546,6 +573,7 @@
             {#if folders.length === 1}
               {@render selectable(folders[0], true)}
               {@render wanted(group, rowName(folders[0]))}
+              {@render changeShow(folders[0])}
               {@render listedDetails(folders[0].folder, folders[0].match.listed)}
             {:else}
               {@render poster(show)}
@@ -584,13 +612,13 @@
         <li>
           {@render poster(show)}
           {#if folders.length === 1}
-            {@render unchanged(folders[0])}
+            {@render unchanged(folders[0], true)}
           {:else}
             {label(show)}
             <p>{folders.length} folders are matched to this Show.</p>
             <ul>
               {#each folders as row (row.folder)}
-                <li>{@render unchanged(row)}</li>
+                <li>{@render unchanged(row, false)}</li>
               {/each}
             </ul>
           {/if}
@@ -622,6 +650,7 @@
     <ShowPicker
       folder={chosen.row.folder}
       files={fileCount(chosen.files)}
+      current={chosen.row.match}
       {poster}
       preview={(show: Show) => preview(chosen, show)}
       onclose={() => {
@@ -663,7 +692,7 @@
     margin-top: 0.5em;
   }
   li li > p {
-    margin-top: 0;
+    margin-block: 0;
   }
   select {
     max-width: 100%;

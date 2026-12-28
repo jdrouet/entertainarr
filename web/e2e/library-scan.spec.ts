@@ -71,6 +71,8 @@ const box = (page: Page, name: string) => page.getByRole('checkbox', { name })
 const choiceOf = (page: Page, title: string) => page.getByLabel(`Episodes wanted for ${title}`)
 const chooseButton = (page: Page, folder = 'night_ferry') =>
   page.getByRole('button', { name: `Choose a Show for ${folder}`, exact: true })
+const changeButton = (page: Page, folder: string) =>
+  page.getByRole('button', { name: `Change Show of ${folder}`, exact: true })
 const picker = (page: Page, folder = 'night_ferry') =>
   page.getByRole('dialog', { name: `Choose a Show for ${folder}`, exact: true })
 const resultButton = (page: Page, name: string, folder = 'night_ferry') =>
@@ -189,11 +191,11 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   ])
   await expect(rows(page, 'Matched')).toHaveText([
     'Fallout (2024) 2 folders are matched to this Show. An Episode in more than one selected folder is added once. Already subscribed. It keeps its choice: Everything. Fallout (2024) from Fallout (2024) 1 file. 3 Episodes will be added to the Library. Fallout (2024) from fallout_2024 10 files. 1 Episode will be added to the Library.',
-    /^\s*Zulu from zulu\s+1 file\.\s+No Episode will be added to the Library\.\s+Episodes wanted\s+New Episodes only\s*Everything\s*$/,
+    /^\s*Zulu from zulu\s+1 file\.\s+No Episode will be added to the Library\.\s+Episodes wanted\s+New Episodes only\s*Everything\s+Change Show\s*$/,
   ])
   await expect(rows(page, 'Nothing to add')).toHaveText([
-    'amber Tide (2001) from amber 2 files. No Episode to add.',
-    'Harbour Lights (2019) from harbour_lights_2019 4 files. No Episode to add.',
+    'amber Tide (2001) from amber 2 files. No Episode to add. Change Show',
+    'Harbour Lights (2019) from harbour_lights_2019 4 files. No Episode to add. Change Show',
   ])
   await expect(review(page)).toBeFocused()
   await expect(page.getByRole('status')).toHaveText(
@@ -210,7 +212,10 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'Scan the TV Library folder',
     'Choose a Show',
     'Choose a Show',
+    'Change Show',
     'Save selected Shows',
+    'Change Show',
+    'Change Show',
   ])
   for (const text of [
     'Each folder in the TV Library folder is read as one Show. Links are not listed. No file is moved, renamed or changed.',
@@ -283,6 +288,7 @@ test('a Show is placed whole, with a checkbox on each folder under Matched', asy
   await expect(box(page, 'A (2001) from a2')).toBeChecked()
   await expect(nothing.getByRole('checkbox')).toHaveCount(0)
   await expect(nothing.getByRole('combobox')).toHaveCount(0)
+  await expect(nothing.getByRole('button')).toHaveCount(0)
   await expect(page.getByRole('status')).toHaveText(
     'Scan finished: 2 to save, 0 to check, 2 with nothing to add.',
   )
@@ -974,6 +980,8 @@ test('100 folders are chosen and saved by keyboard, with the progress in view', 
     await page.keyboard.press('Tab')
     await expect(selects.nth(i)).toBeFocused()
     if (i === 2) await page.keyboard.press('e')
+    await page.keyboard.press('Tab')
+    await expect(changeButton(page, String(i + 100))).toBeFocused()
     if (i === 0) {
       await page.keyboard.press('Tab')
       await expect(page.locator('summary')).toBeFocused()
@@ -1230,20 +1238,31 @@ test('Choose a Show is ignored while a save runs', async ({ page }) => {
   await searches(page)
   const first = held()
   await saves(page, first.answer)
-  await scanned(page, matched('a', show(1, 'A')), toCheck('night_ferry', 'no_match'))
+  await scanned(
+    page,
+    matched('a', show(1, 'A')),
+    matched('b', show(2, 'B'), { add: 0, newOnly: true }),
+    toCheck('night_ferry', 'no_match'),
+  )
   await saveButton(page).click()
   await first.heldHit
 
-  await expect(chooseButton(page)).toHaveAttribute('aria-disabled', 'true')
-  await chooseButton(page).click({ force: true })
-  await chooseButton(page).press('Enter')
-  await expect(page.getByRole('dialog')).toHaveCount(0)
+  for (const control of [chooseButton(page), changeButton(page, 'b')]) {
+    await expect(control).toHaveAttribute('aria-disabled', 'true')
+    await control.click({ force: true })
+    await control.press('Enter')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+  }
+  await expect(changeButton(page, 'a').and(page.locator(':disabled'))).toHaveCount(1)
 
   first.release()
   await expect(report(page)).toBeVisible()
   await button(page).click()
   await chooseButton(page).click()
   await expect(picker(page)).toBeVisible()
+  await page.keyboard.press('Escape')
+  await changeButton(page, 'b').click()
+  await expect(picker(page, 'b')).toBeVisible()
 })
 
 const harbour = show(8, 'Harbour Lights', 2019)
@@ -1304,7 +1323,7 @@ test('a chosen folder is placed like a scanned one', async ({ page }) => {
 
   await choose(page, 'A (2001)', 'amber')
   await expect(rows(page, 'Nothing to add')).toHaveText([
-    'A (2001) from amber 6 files. No Episode to add.',
+    'A (2001) from amber 6 files. No Episode to add. Change Show',
   ])
   await expect(page.getByRole('status')).toHaveText(
     'amber is matched to A (2001). 6 files. No Episode to add.',
@@ -1772,6 +1791,12 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
     .filter({ has: box(page, `${long}g (2001) from ${long}4`) })
     .boundingBox()
   expect((next?.y ?? 0) - (list?.y ?? 0) - (list?.height ?? 0)).toBeGreaterThanOrEqual(8)
+  const first = page
+    .locator('fieldset li > ul > li')
+    .filter({ has: box(page, `${long}g (2001) from ${long}3`) })
+  const counts = await first.locator('p').boundingBox()
+  const files = await first.locator('details').boundingBox()
+  expect((files?.y ?? 0) - (counts?.y ?? 0) - (counts?.height ?? 0)).toBeLessThan(8)
 
   await chooseButton(page, `${long}2`).click()
   const dialog = picker(page, `${long}2`)
@@ -1788,6 +1813,12 @@ test('nothing scrolls sideways at 320px', async ({ page }) => {
   await fits()
   await searchFor(page, long)
   await expect(dialog.getByRole('status')).toHaveText(`No Shows match "${long}".`)
+  await fits()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+
+  await changeButton(page, long).click()
+  await expect(picker(page, long)).toContainText(`Now matched to ${long} (2001).`)
   await fits()
   await page.keyboard.press('Escape')
 
@@ -1878,6 +1909,186 @@ test('after a choice the focus goes to the next folder to check', async ({ page 
   await chooseButton(page, 'b').focus()
   await byKeyboard('b', 'Last (2001)')
   await expect(review(page)).toBeFocused()
+})
+
+test('Change Show names the current Show, does not offer it, and Cancel moves nothing', async ({
+  page,
+}) => {
+  const fallout = show(1, 'Fallout', 2024)
+  await searches(page, found(fallout, harbour), found(fallout, harbour))
+  await scanned(
+    page,
+    matched('fallout_2024', fallout, { files: 10, newOnly: false }),
+    matched('harbour_lights_2019', harbour),
+    toCheck('night_ferry', 'no_match'),
+  )
+  const texts = await rows(page, 'Matched').allTextContents()
+  const advice =
+    'TMDB answers with 20 Shows at most. If yours is not listed, search for its full title.'
+
+  await changeButton(page, 'fallout_2024').click()
+  const dialog = picker(page, 'fallout_2024')
+  await expect(dialog.getByRole('listitem')).toHaveText([
+    'Fallout (2024) Current Show',
+    'Harbour Lights (2019) Choose',
+  ])
+  await expect(dialog.locator('p:not([role])')).toHaveText([
+    '10 files. Now matched to Fallout (2024).',
+    'Fallout (2024) stays subscribed, and its Episodes already in the Library stay there.',
+    advice,
+  ])
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(changeButton(page, 'fallout_2024')).toBeFocused()
+  expect(await rows(page, 'Matched').allTextContents()).toEqual(texts)
+
+  await changeButton(page, 'harbour_lights_2019').click()
+  await expect(picker(page, 'harbour_lights_2019').locator('p:not([role])')).toHaveText([
+    '2 files. Now matched to Harbour Lights (2019).',
+    advice,
+  ])
+})
+
+test('a changed folder is read alone, selected under its new Show, focused and saved as picked', async ({
+  page,
+}) => {
+  const bodies = await saves(page)
+  const read = await previews(page, answer(matched('fallout_2024', harbour, { files: 11, add: 4 })))
+  await searches(page, found(harbour))
+  await scanned(
+    page,
+    matched('keep', show(1, 'A')),
+    matched('all', show(2, 'B')),
+    matched('fallout_2024', show(3, 'Fallout', 2024), { files: 10 }),
+    toCheck('night_ferry', 'no_match'),
+  )
+  await box(page, 'A (2001) from keep').uncheck()
+  await box(page, 'Fallout (2024) from fallout_2024').uncheck()
+  await choiceOf(page, 'B (2001)').selectOption('Everything')
+  await changeButton(page, 'fallout_2024').click()
+  await resultButton(page, harbourName, 'fallout_2024').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  await expect(box(page, 'Harbour Lights (2019) from fallout_2024')).toBeChecked()
+  await expect(box(page, 'A (2001) from keep')).not.toBeChecked()
+  await expect(choiceOf(page, 'B (2001)').locator('option:checked')).toHaveText('Everything')
+  await expect(rows(page, 'Matched').nth(2)).toContainText(
+    'Harbour Lights (2019) from fallout_2024 11 files. 4 Episodes will be added to the Library.',
+  )
+  await expect(box(page, 'Fallout (2024) from fallout_2024')).toHaveCount(0)
+  expect(read).toEqual([{ tmdb_id: 8, folders: [{ folder: 'fallout_2024', files: 10 }] }])
+  await expect(changeButton(page, 'fallout_2024')).toBeFocused()
+
+  await saveButton(page).click()
+  await expect(report(page)).toBeVisible()
+  expect(bodies).toEqual([
+    { folder: 'all', files: 2, tmdb_id: 2, new_episodes_only: false },
+    { folder: 'fallout_2024', files: 11, tmdb_id: 8, new_episodes_only: true, picked: true },
+  ])
+})
+
+test('a changed folder moves between Nothing to add and Matched, and keeps the focus', async ({
+  page,
+}) => {
+  const kept = show(9, 'B')
+  await previews(
+    page,
+    answer(matched('slow_tide_2018', harbour, { files: 4, add: 3 })),
+    answer(matched('slow_tide_2018', kept, { files: 4, add: 0, newOnly: false })),
+  )
+  await searches(page, found(harbour), found(kept))
+  await scanned(
+    page,
+    matched('slow_tide_2018', show(1, 'Slow Tide', 2018), { files: 4, add: 0, newOnly: true }),
+    toCheck('night_ferry', 'no_match'),
+  )
+  const change = changeButton(page, 'slow_tide_2018')
+
+  await change.click()
+  await resultButton(page, harbourName, 'slow_tide_2018').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(box(page, 'Harbour Lights (2019) from slow_tide_2018')).toBeChecked()
+  await expect(change).toBeFocused()
+
+  await change.click()
+  await resultButton(page, 'B (2001)', 'slow_tide_2018').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(rows(page, 'Nothing to add')).toHaveText([
+    'B (2001) from slow_tide_2018 4 files. No Episode to add. Change Show',
+  ])
+  await expect(page.getByRole('status')).toHaveText(
+    'slow_tide_2018 is matched to B (2001). 4 files. No Episode to add.',
+  )
+  await expect(change).toBeFocused()
+})
+
+test('a change that fails moves nothing, then joins the folder to a Show other folders have', async ({
+  page,
+}) => {
+  const read = await previews(
+    page,
+    (route) => route.fulfill({ status: 500 }),
+    answer(matched('lone', harbour), matched('h1', harbour), matched('h2', harbour)),
+  )
+  await searches(page, found(harbour))
+  await scanned(page, matched('lone', show(1, 'A')), matched('h1', harbour), matched('h2', harbour))
+  const texts = await rows(page, 'Matched').allTextContents()
+  await changeButton(page, 'lone').click()
+  const result = resultButton(page, harbourName, 'lone')
+
+  await result.click()
+  await expect(picker(page, 'lone').getByRole('alert')).toHaveText(notRead)
+  expect(await rows(page, 'Matched').allTextContents()).toEqual(texts)
+
+  await result.click()
+  const sent = {
+    tmdb_id: 8,
+    folders: ['lone', 'h1', 'h2'].map((folder) => ({ folder, files: 2 })),
+  }
+  await expect.poll(() => read).toEqual([sent, sent])
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(rows(page, 'Matched')).toHaveCount(1)
+  await expect(rows(page, 'Matched').getByRole('checkbox')).toHaveCount(3)
+  await expect(page.getByRole('status')).toContainText(/3 folders are matched to this Show\.$/)
+  await expect(review(page)).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Change Show' })).toHaveCount(0)
+})
+
+test('a Show that shares its label with the current one is named with its TMDB id', async ({
+  page,
+}) => {
+  const one = show(101, 'Night Ferry', 2020)
+  const two = show(102, 'Night Ferry', 2020)
+  const late = held(answer(matched('night_ferry', two)))
+  await previews(page, late.answer)
+  await searches(page, found(one, two), found(one))
+  await scanned(page, matched('night_ferry', one, { newOnly: true }))
+
+  await changeButton(page, 'night_ferry').click()
+  await expect(picker(page).getByRole('listitem')).toHaveText([
+    'Night Ferry (2020), TMDB 101 Current Show',
+    'Night Ferry (2020), TMDB 102 Choose',
+  ])
+  await expect(picker(page).locator('p:not([role])')).toHaveText([
+    '2 files. Now matched to Night Ferry (2020), TMDB 101.',
+    'Night Ferry (2020), TMDB 101 stays subscribed, and its Episodes already in the Library stay there.',
+    'TMDB answers with 20 Shows at most. If yours is not listed, search for its full title.',
+  ])
+  await resultButton(page, 'Night Ferry (2020), TMDB 102').click()
+  await late.heldHit
+  await expect(picker(page).getByRole('status')).toHaveText(
+    'Reading the files for Night Ferry (2020), TMDB 102.',
+  )
+  late.release()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText(
+    'night_ferry is matched to Night Ferry (2020), TMDB 102. 2 files. 1 Episode will be added to the Library.',
+  )
+
+  await changeButton(page, 'night_ferry').click()
+  await expect(picker(page).getByRole('listitem')).toHaveText([
+    'Night Ferry (2020), TMDB 101 Choose',
+  ])
 })
 
 // Subscriptions are household-wide and other specs change them, so Stub Other may be in either section.
