@@ -131,6 +131,7 @@
   const noAnswer = 'No answer. It may have been saved. Scan again to see.'
   const notRead = 'The files could not be read. Nothing changed. Try again.'
   const adminOnly = 'Only the Admin can save Shows.'
+  const showGone = 'TMDB no longer knows this Show. Choose another.'
   const siblingWarning =
     'Another folder of this Show was saved with Everything, so Episodes in this one may be Wanted and downloaded.'
   const episodeCount = (n: number) => (n === 1 ? '1 Episode' : `${String(n)} Episodes`)
@@ -218,10 +219,8 @@
     opening = { row, files, button }
   }
 
-  async function preview({ row, files, button }: Opening, { tmdb_id }: Show) {
-    // The server reads all the folders of a Show together.
-    const siblings = scanned?.filter((f): f is Matched => f.match?.show.tmdb_id === tmdb_id) ?? []
-    const asked = [{ folder: row.folder, files }, ...siblings]
+  // The rows in the order asked, the text of a refusal, or null on the way to sign-in.
+  async function readFolders(tmdb_id: number, asked: { folder: string; files: number }[]) {
     try {
       const res = await call('POST', '/api/library-scan/preview', {
         tmdb_id,
@@ -236,8 +235,7 @@
             (f): f is Matched => f.folder === folder && f.match?.show.tmdb_id === tmdb_id,
           ),
         )
-        if (read.every((f) => f !== undefined))
-          return (name: string) => void apply([row, ...siblings], read, button, name)
+        if (read.every((f) => f !== undefined)) return read
       }
       return notRead
     } catch {
@@ -245,10 +243,36 @@
     }
   }
 
+  async function preview({ row, files, button }: Opening, { tmdb_id }: Show) {
+    // The server reads all the folders of a Show together.
+    const siblings = scanned?.filter((f): f is Matched => f.match?.show.tmdb_id === tmdb_id) ?? []
+    const read = await readFolders(tmdb_id, [{ folder: row.folder, files }, ...siblings])
+    if (!Array.isArray(read)) return read
+    // The Show left behind is read too: a file listed as extra may now be one to add.
+    const old = row.match?.show
+    const left =
+      scanned?.filter(
+        (f): f is Matched => f !== row && !!old && f.match?.show.tmdb_id === old.tmdb_id,
+      ) ?? []
+    let behind: Matched[] = []
+    if (old && left.length > 0) {
+      const again = await readFolders(old.tmdb_id, left)
+      // Choosing another result would not help here.
+      if (again === showGone)
+        return `TMDB no longer knows ${label(old)}. Nothing changed. Scan again.`
+      if (!Array.isArray(again)) return again
+      behind = again
+    }
+    return (name: string) =>
+      void apply([row, ...siblings, ...left], [...read, ...behind], read.length, button, name)
+  }
+
   // Replaces those very rows: another folder can be displayed with the same name.
   async function apply(
     asked: Folder[],
     read: Matched[],
+    // How many of them are of the chosen Show.
+    joined: number,
     button: HTMLButtonElement,
     showName: string,
   ) {
@@ -269,7 +293,7 @@
     const [opened] = read
     cleared.delete(opened.folder)
     await tick()
-    // A changed folder keeps the focus on its own button, which a group does not have.
+    // A changed folder keeps the focus on its own button, in its new place.
     const target =
       asked[0].match === null
         ? next
@@ -278,10 +302,10 @@
           )
     ;(target ?? reviewHeading)?.focus()
     const { new_episodes_only: kept, episodes_to_add: add } = opened.match
-    const none = kept !== null && read.every((f) => f.match.episodes_to_add === 0)
+    const shown = read.slice(0, joined)
+    const none = kept !== null && shown.every((f) => f.match.episodes_to_add === 0)
     const toAdd = none ? 'No Episode to add.' : toAddText(add)
-    const shared =
-      read.length > 1 ? ` ${String(read.length)} folders are matched to this Show.` : ''
+    const shared = joined > 1 ? ` ${String(joined)} folders are matched to this Show.` : ''
     status = `${opened.folder} is matched to ${showName}. ${fileCount(opened.files)}. ${toAdd}${shared}`
   }
 
@@ -354,7 +378,7 @@
   }
 
   function previewRefusal(code: number, body: unknown) {
-    if (code === 404) return 'TMDB no longer knows this Show. Choose another.'
+    if (code === 404) return showGone
     if (code === 403 || code === 502) return alerts[code]
     const reason = reasonOf(body)
     if (reason === 'missing' || reason === 'unreadable') return alerts[reason]
@@ -501,10 +525,10 @@
   <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}</p>
 {/snippet}
 
-{#snippet unchanged(row: Matched, alone: boolean)}
+{#snippet unchanged(row: Matched)}
   {rowName(row)}
   <p>{fileCount(row.files)}. No Episode to add.</p>
-  {#if alone}{@render changeShow(row)}{/if}
+  {@render changeShow(row)}
   {@render listedDetails(row.folder, row.match.listed)}
 {/snippet}
 
@@ -590,6 +614,7 @@
                 {#each folders as row (row.folder)}
                   <li>
                     {@render selectable(row, false)}
+                    {@render changeShow(row)}
                     {@render listedDetails(row.folder, row.match.listed)}
                   </li>
                 {/each}
@@ -612,13 +637,13 @@
         <li>
           {@render poster(show)}
           {#if folders.length === 1}
-            {@render unchanged(folders[0], true)}
+            {@render unchanged(folders[0])}
           {:else}
             {label(show)}
             <p>{folders.length} folders are matched to this Show.</p>
             <ul>
               {#each folders as row (row.folder)}
-                <li>{@render unchanged(row, false)}</li>
+                <li>{@render unchanged(row)}</li>
               {/each}
             </ul>
           {/if}
@@ -696,5 +721,11 @@
   }
   select {
     max-width: 100%;
+  }
+  label + button {
+    margin-top: 8px;
+  }
+  button + details {
+    margin-top: 0.25em;
   }
 </style>
