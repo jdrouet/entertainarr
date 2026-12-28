@@ -116,9 +116,9 @@
   }
   const saveReasons: Record<string, string> = {
     folder_missing: 'Its folder is no longer there. Scan again.',
-    match_changed: 'Its folder changed since the scan and no longer matches this Show. Scan again.',
+    match_changed: 'Its folder no longer matches this Show. Scan again.',
     folder_unreadable: 'Its folder cannot be read. Scan again.',
-    fewer_files: 'Its folder has fewer files than at the scan. Scan again.',
+    fewer_files: 'Its folder has fewer files than this page showed. Scan again.',
     not_subscribed: 'Someone unsubscribed from it since the scan. Scan again.',
   }
   // Codes come from the answer, so `constructor` must not find an inherited member.
@@ -228,7 +228,8 @@
         folders: asked.map(({ folder, files }) => ({ folder, files })),
       })
       if (res.status === 401) return null
-      const body: unknown = res.ok ? await res.json() : null
+      if (!res.ok) return previewRefusal(res.status, res.status === 409 ? await res.json() : null)
+      const body: unknown = await res.json()
       if (isScan(body) && body.folders.length === asked.length) {
         const read = asked.map(({ folder }) =>
           body.folders.find(
@@ -333,9 +334,26 @@
   }
 
   function refusal(code: number, body: unknown) {
+    if (code === 404) return 'TMDB no longer knows this Show. Scan again and choose another.'
     if (code === 502) return alerts[502]
     const reason = code === 409 ? reasonOf(body) : ''
     return reason ? (lookUp(saveReasons, reason) ?? lookUp(alerts, reason) ?? reason) : noAnswer
+  }
+
+  function previewRefusal(code: number, body: unknown) {
+    if (code === 404) return 'TMDB no longer knows this Show. Choose another.'
+    if (code === 403 || code === 502) return alerts[code]
+    const reason = reasonOf(body)
+    if (reason === 'missing' || reason === 'unreadable') return alerts[reason]
+    const oneFolder =
+      reason === 'folder_missing' || reason === 'folder_unreadable' || reason === 'fewer_files'
+    return oneFolder &&
+      typeof body === 'object' &&
+      body !== null &&
+      'folder' in body &&
+      typeof body.folder === 'string'
+      ? `Nothing changed. ${body.folder}: ${saveReasons[reason]}`
+      : notRead
   }
 
   async function save() {
