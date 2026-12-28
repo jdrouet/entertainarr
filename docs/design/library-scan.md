@@ -88,7 +88,6 @@ dialog aria-labelledby=h2
   ul  li  [poster] Harbour Lights (2019)              button "Choose"
       li  [poster] Night Ferry (2020), TMDB 101       button "Choose"
       li  [poster] Night Ferry (2020), TMDB 102       button "Choose"
-      li  [poster] Fallout (2024)                     Already matched to another folder.
 ```
 
 - **Rows.** The folders matched to one Show share a row: the group. A Show with one folder has no group. Matched and Nothing to add are sorted by `label()` with `localeCompare`, then by TMDB id; the folders of a group and To check are sorted by folder name with `localeCompare`. The file count covers every video file in the folder, season folders included. Inside a Show's folder, folders whose name starts with `.` and files whose name starts with `._` are skipped. A Show's folder may itself start with `.`. `label()` omits a null year.
@@ -101,7 +100,7 @@ dialog aria-labelledby=h2
 
 ## Choose the Show of a folder
 
-When the scan could not match a folder, the Admin chooses its Show among the TMDB results. The server reads the folder's files against that Show and saves nothing. **Save selected Shows** then saves the folder like any matched one, and a folder left alone is not saved.
+When the scan could not match a folder, the Admin chooses its Show among the TMDB results. The server reads the folder's files against that Show, together with the other folders the page gives that Show, and saves nothing. **Save selected Shows** then saves the folder like any matched one, and a folder left alone is not saved.
 
 One native `<dialog>`, opened with `showModal()`, so a scan, a save or a second dialog cannot start while it is open. The field is `type="text"`: with `search`, Chromium's first Escape clears the field instead of closing.
 
@@ -109,7 +108,7 @@ One native `<dialog>`, opened with `showModal()`, so a scan, a save or a second 
 |---|---|
 | Just opened | Empty focused field, empty status, no list. No request is sent. |
 | Searching | The last results and alert are removed. Status `Searching…`. The field and Search stay usable. |
-| Results | Status `3 Shows found.` or `1 Show found.` The list is in TMDB's order: poster, `label()`, **Choose**. A Show that another folder on the page has shows `Already matched to another folder.` instead of the button. |
+| Results | Status `3 Shows found.` or `1 Show found.` The list is in TMDB's order: poster, `label()`, **Choose**. |
 | No result | Status `No Shows match "<title sent>".` |
 | Blank title (400) | Alert `Enter a show name.` |
 | 502 | Alert `TMDB is not responding. Try again later.` |
@@ -121,10 +120,12 @@ An alert leaves the status empty. Two results with the same label each end with 
 | After a choice | What the Admin sees |
 |---|---|
 | Preview pending | Dialog status `Reading the files for Harbour Lights (2019).`, no alert, the results stay. Search and every Choose are `aria-disabled` and ignore activation, and submitting the form does nothing. Focus stays on the chosen button, and the status is scrolled into view, because a long list can hide it. |
-| Done | The dialog closes and the folder is in its section, selected if under Matched. Focus moves to the Review h2, the page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` |
-| Done, under Nothing to add | The same, with `6 files. No Episode to add.` |
+| Done | The dialog closes and the folder is in its section, selected if under Matched. Focus moves to the Review h2, the page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` When the Show has other folders, the folder joins them as one group and the status ends with `2 folders are matched to this Show.` |
+| Done, under Nothing to add | The same, with `6 files. No Episode to add.` A group is there only when the Show is subscribed to and no folder of it adds an Episode. |
 | 401 | Sign-in page. |
-| Other status, network cut, or an answer that is malformed or not for this folder and Show | Dialog alert `The files could not be read. Nothing changed. Try again.`, empty status. The alert is scrolled into view. Nothing moves, and the results can be used again. |
+| Other status, network cut, or an answer that is malformed or not for the folders asked and this Show | Dialog alert `The files could not be read. Nothing changed. Try again.`, empty status. The alert is scrolled into view. Nothing moves, and the results can be used again. |
+
+**The Show's other folders.** Their counts and listed files are read again, because an Episode in two folders is counted once. Their checkboxes and the Show's choice stay as they were, and a group that comes from Nothing to add starts selected.
 
 **Closing.** Cancel and Escape close the dialog, and focus returns to the button that opened it. Each opening starts empty.
 
@@ -161,7 +162,7 @@ Unsubscribing from a Show removes its records. A folder matched only by them is 
 
 ## Two folders for one Show
 
-The folders of one Show form one group, subscribed to or not, and each is saved by itself, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. A Show not subscribed to has one choice, sent with each folder, and the first folder saved sets it. The review counts an Episode to add that is in both folders once, in the folder whose file the scan chose, and lists the other file as `extra`. A save reads one folder at a time, so the first folder saved gets the Episode and its file is recorded, even a sample or a file the review listed as `extra`. Later scans keep the recorded file as the one used and list the other as extra. The Episode is in the Library either way, and the report gives the real counts, which can be split differently between the folders. Clearing a checkbox does not recount the review.
+The folders of one Show form one group, subscribed to or not, and each is saved by itself, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. A Show not subscribed to has one choice, sent with each folder, and the first folder saved sets it. The review counts an Episode to add that is in both folders once, in the folder whose file is used, and lists the other file as `extra`. A save reads one folder at a time, so the first folder saved gets the Episode and its file is recorded, even a sample or a file the review listed as `extra`. Later scans keep the recorded file as the one used and list the other as extra. The Episode is in the Library either way, and the report gives the real counts, which can be split differently between the folders. Clearing a checkbox does not recount the review.
 
 With Everything, an aired Episode is Wanted when it is not in the Library. So once one folder is saved, an aired Episode found only in a folder that is not saved, or not saved yet, is Wanted and may be downloaded, unless it is in the Library already. The page says so before the save, in a group not subscribed to. After the save, the report says it only for a folder that was selected and not saved (see "Save states"). With New Episodes only, such an Episode is Left out if it aired before the day the Show was subscribed to. A new scan lists it as an addition again, and saving that folder then adds it.
 
@@ -243,8 +244,8 @@ Fields only. The architect names and shapes them.
   - To check: reason.
 - **Scan refused:** reason.
 - **Save sends:** folder name, file count shown, TMDB id shown, and the choice, which is absent for a Show shown as already subscribed to; for a folder whose Show the Admin chose, a flag that says so.
-- **Preview sends:** TMDB id of the chosen Show; folder name and file count shown.
-- **Preview answers:** one row for the folder, in the shape of a matched scan row; or a refusal.
+- **Preview sends:** TMDB id of the chosen Show; name and file count shown of the folder and of each other folder of that Show.
+- **Preview answers:** one row per folder, in the shape of a matched scan row; or a refusal.
 - **Save answers:** number of Episodes added and the Show's choice after the save; or a refusal reason.
 - **Search:** the title. Answer: per Show, TMDB id, title, first-air year, poster URL.
 
@@ -277,7 +278,7 @@ Fields only. The architect names and shapes them.
 9. Each refused or failed scan shows its alert, no review, and focus on the scan button. Scanning again works.
 10. At 320px nothing scrolls sideways, and every control works by keyboard.
 11. Every To check row but `bad_name` and `unreadable` has Choose a Show. The dialog follows "Choose the Show of a folder": it sends nothing before a search, shows only the latest answer, and returns focus to its button on Cancel and Escape.
-12. Choosing a result sends one preview and no save. The folder moves only when the answer is for that folder and Show. A Show that another folder on the page has cannot be chosen.
+12. Choosing a result sends one preview and no save. The folder moves only when the answer is for the folders asked and that Show. A Show that other folders on the page have can be chosen: its folders are read together and shown as one group.
 
 ## Affected surfaces (hints)
 

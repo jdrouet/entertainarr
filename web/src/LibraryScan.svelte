@@ -216,20 +216,24 @@
     opening = { row, files }
   }
 
-  const taken = (tmdbId: number) => scanned?.some((f) => f.match?.show.tmdb_id === tmdbId) ?? false
-
   async function preview({ row, files }: { row: ToCheck; files: number }, { tmdb_id }: Show) {
+    // The server reads all the folders of a Show together.
+    const siblings = scanned?.filter((f): f is Matched => f.match?.show.tmdb_id === tmdb_id) ?? []
+    const asked = [{ folder: row.folder, files }, ...siblings]
     try {
       const res = await call('POST', '/api/library-scan/preview', {
         tmdb_id,
-        folders: [{ folder: row.folder, files }],
+        folders: asked.map(({ folder, files }) => ({ folder, files })),
       })
       if (res.status === 401) return null
       const body: unknown = res.ok ? await res.json() : null
-      if (isScan(body) && body.folders.length === 1) {
-        const [read] = body.folders
-        if (read.match === null || read.folder !== row.folder) return notRead
-        if (read.match.show.tmdb_id === tmdb_id) return () => void apply(row, read)
+      if (isScan(body) && body.folders.length === asked.length) {
+        const read = asked.map(({ folder }) =>
+          body.folders.find(
+            (f): f is Matched => f.folder === folder && f.match?.show.tmdb_id === tmdb_id,
+          ),
+        )
+        if (read.every((f) => f !== undefined)) return () => void apply([row, ...siblings], read)
       }
       return notRead
     } catch {
@@ -237,15 +241,25 @@
     }
   }
 
-  // Replaces that very row: another folder can be displayed with the same name.
-  async function apply(row: ToCheck, read: Matched) {
+  // Replaces those very rows: another folder can be displayed with the same name.
+  async function apply(asked: Folder[], read: Matched[]) {
     error = ''
-    scanned = scanned?.map((f) => (f === row ? { ...read, picked: true } : f)) ?? null
+    scanned =
+      scanned?.map((f) => {
+        const i = asked.indexOf(f)
+        if (i === -1) return f
+        // Only the folder the dialog was opened from becomes picked; the others stay as they were.
+        return { ...read[i], picked: i === 0 || (f.match !== null && f.picked) }
+      }) ?? null
     await tick()
     reviewHeading?.focus()
-    const { show, new_episodes_only: kept, episodes_to_add: add } = read.match
-    const toAdd = kept !== null && add === 0 ? 'No Episode to add.' : toAddText(add)
-    status = `${row.folder} is matched to ${label(show)}. ${fileCount(read.files)}. ${toAdd}`
+    const [opened] = read
+    const { show, new_episodes_only: kept, episodes_to_add: add } = opened.match
+    const none = kept !== null && read.every((f) => f.match.episodes_to_add === 0)
+    const toAdd = none ? 'No Episode to add.' : toAddText(add)
+    const shared =
+      read.length > 1 ? ` ${String(read.length)} folders are matched to this Show.` : ''
+    status = `${opened.folder} is matched to ${label(show)}. ${fileCount(opened.files)}. ${toAdd}${shared}`
   }
 
   const reasonOf = (body: unknown) =>
@@ -582,7 +596,6 @@
       folder={chosen.row.folder}
       files={fileCount(chosen.files)}
       {poster}
-      {taken}
       preview={(show: Show) => preview(chosen, show)}
       onclose={() => {
         opening = null
