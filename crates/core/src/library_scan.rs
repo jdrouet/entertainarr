@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::imports::{VIDEO_EXTENSIONS, is_sample, known_extension};
 use crate::shows::show_by_tvdb;
 use crate::{
-    AirDate, EpisodeNumber, Error, Metadata, Principal, SeasonNumber, Show, ShowSummary,
-    ShowsByYear, TmdbId, TvdbId, TvdbLookup, WantedEpisodes, library_file,
+    AirDate, EpisodeNumber, Error, Metadata, Principal, Resolution, SeasonNumber, Show,
+    ShowSummary, ShowsByYear, TmdbId, TvdbId, TvdbLookup, WantedEpisodes, library_file,
 };
 
 /// The longest range written without an `E`, where the number may be a resolution instead.
@@ -16,6 +16,19 @@ const BARE_RANGE_MAX: u16 = 50;
 
 /// How many of a file's numbers that the Show lacks are listed one by one.
 const MISSING_LISTED_MAX: usize = 20;
+
+/// Words no title holds, besides resolutions: whatever follows one is release text.
+const SURE_WORDS: &str = "1080i x264 x265 h264 h265 hevc avc xvid divx";
+
+/// Other words of a file name that are never part of an Episode's title.
+const STRONG_WORDS: &str = "4k uhd av1 webrip webdl bluray bdrip brrip dvdrip hdtv hdrip remux \
+    hdr10 10bit aac ac3 eac3 ddp dts truefrench vostfr vff amzn dsnp hmax atvp atmos";
+
+/// Quality words that a title can hold too, as it can hold a year.
+const WEAK_WORDS: &str = "web blu dvd hdr proper repack internal multi french nf";
+
+/// The rest of `WEB-DL`, `Blu-ray` and `H.264`: not title words, but no title ends before them.
+const PART_WORDS: &str = "dl ray h";
 
 /// The title and year of a folder named like `The Wire (2002)`.
 #[must_use]
@@ -36,30 +49,168 @@ fn folder_title(name: &str) -> Option<(String, u16)> {
     (!title.is_empty()).then_some((title, year))
 }
 
+/// A title without its case, punctuation and spacing.
+fn title_key(title: &str) -> String {
+    title
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
 /// Whether two titles differ only in case, punctuation and spacing.
 #[must_use]
 fn same_title(a: &str, b: &str) -> bool {
-    let key = |title: &str| -> String {
-        title
-            .chars()
-            .flat_map(char::to_lowercase)
-            .filter(|c| c.is_alphanumeric())
-            .collect()
+    let a = title_key(a);
+    !a.is_empty() && a == title_key(b)
+}
+
+/// The Episodes of each title key.
+type Titles = BTreeMap<String, BTreeSet<(SeasonNumber, EpisodeNumber)>>;
+
+/// Whether a title key is empty or a placeholder, which says nothing about an Episode.
+fn names_nothing(key: &str) -> bool {
+    let number = key.strip_prefix("episode");
+    key.is_empty()
+        || key == "tba"
+        || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn titles(show: &Show) -> Titles {
+    let mut titles = Titles::new();
+    for episode in &show.episodes {
+        let key = title_key(&episode.title);
+        if !names_nothing(&key) {
+            let episodes = titles.entry(key).or_default();
+            episodes.insert((episode.season, episode.number));
+        }
+    }
+    titles
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Never in a title, nor is what follows.
+    Sure,
+    /// Never in a title.
+    Strong,
+    /// A quality word that a title can hold too.
+    Weak,
+    /// The rest of a quality word written in two.
+    Part,
+    /// A word only a title holds.
+    Ordinary,
+    Other,
+}
+
+/// A run of letters and digits of the text after a file's numbering.
+struct Word {
+    start: usize,
+    kind: Kind,
+    bracketed: bool,
+    /// The name of a release group.
+    group: bool,
+}
+
+fn words(tail: &str) -> Vec<Word> {
+    let listed = |words: &str, word: &str| words.split_whitespace().any(|w| w == word);
+    let mut words = Vec::new();
+    let mut at = 0;
+    for piece in tail.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let start = at;
+        at += piece.len();
+        let word = piece.trim_end_matches(|c: char| !c.is_alphanumeric());
+        if word.is_empty() {
+            continue;
+        }
+        let mut before = tail.get(..start).unwrap_or_default().chars().rev();
+        let mark = before.next();
+        let bracketed = matches!(mark, Some('[' | '{'));
+        let attached =
+            bracketed || (mark == Some('-') && !before.next().is_some_and(char::is_whitespace));
+        let lower = word.to_lowercase();
+        let year = word.len() == 4 && word.parse().is_ok_and(|y: u16| (1900..=2099).contains(&y));
+        let kind = if Resolution::parse(word).is_some() || listed(SURE_WORDS, &lower) {
+            Kind::Sure
+        } else if listed(STRONG_WORDS, &lower) {
+            Kind::Strong
+        } else if year || listed(WEAK_WORDS, &lower) {
+            Kind::Weak
+        } else if listed(PART_WORDS, &lower) {
+            Kind::Part
+        } else if word.chars().all(char::is_alphabetic)
+            && !word.chars().skip(1).any(char::is_uppercase)
+        {
+            Kind::Ordinary
+        } else {
+            Kind::Other
+        };
+        let mut letters = word.chars();
+        let capitalised =
+            letters.next().is_some_and(char::is_uppercase) && letters.all(char::is_lowercase);
+        words.push(Word {
+            start,
+            kind,
+            bracketed,
+            group: attached && !capitalised && !word.chars().all(char::is_numeric),
+        });
+    }
+    words
+}
+
+/// Whether the title can end before the word at `at`.
+fn is_cut(words: &[Word], at: usize) -> bool {
+    let Some(rest) = words.get(at..) else {
+        return false;
     };
-    let a = key(a);
-    !a.is_empty() && a == key(b)
+    let starts = rest.first().is_some_and(|w| {
+        matches!(w.kind, Kind::Sure | Kind::Strong | Kind::Weak)
+            || (w.group && w.bracketed && w.kind != Kind::Part)
+    });
+    // What follows a sure word is not looked at.
+    let sure = rest.iter().position(|w| w.kind == Kind::Sure);
+    let looked = sure.and_then(|end| rest.get(..=end)).unwrap_or(rest);
+    starts
+        && !looked.iter().any(|w| w.kind == Kind::Ordinary && !w.group)
+        && (looked
+            .iter()
+            .any(|w| matches!(w.kind, Kind::Sure | Kind::Strong))
+            || at == 0
+            || rest.last().is_some_and(|w| w.group))
+}
+
+/// The Episodes with the title in the text after a file's numbering, `None` if it holds no title.
+fn titled(tail: &str, titles: &Titles) -> Option<BTreeSet<(SeasonNumber, EpisodeNumber)>> {
+    let words = words(tail);
+    let cuts: Vec<_> = (0..words.len())
+        .filter(|&at| is_cut(&words, at))
+        .filter_map(|at| words.get(at).map(|w| w.start))
+        .collect();
+    // The longest first, so that a title holding a quality word is found whole.
+    let mut ends = std::iter::once(tail.len()).chain(cuts.iter().rev().copied());
+    let found = ends.find_map(|end| titles.get(&title_key(tail.get(..end)?)));
+    if let Some(episodes) = found {
+        return Some(episodes.clone());
+    }
+    let end = cuts.first().copied().unwrap_or(tail.len());
+    let mut in_title = words.iter().filter(|w| w.start < end);
+    let only_group = in_title.next().is_some_and(|w| w.group) && in_title.next().is_none();
+    let key = title_key(tail.get(..end)?);
+    (!names_nothing(&key) && !only_group).then(BTreeSet::new)
 }
 
 /// The Episodes a file name numbers, all of one season.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileEpisodes {
+struct FileEpisodes<'a> {
     season: SeasonNumber,
     /// Inclusive bounds, ascending and disjoint: `S01E05-E12` is one pair, never eight numbers.
     spans: Vec<(EpisodeNumber, EpisodeNumber)>,
+    /// The text after the numbering.
+    tail: &'a str,
 }
 
 /// The first `SxxEyy` numbering in a file's stem, `None` if it has no usable one.
-fn file_episodes(stem: &str) -> Option<FileEpisodes> {
+fn file_episodes(stem: &str) -> Option<FileEpisodes<'_>> {
     let mut previous = None;
     for (at, c) in stem.char_indices() {
         if previous.replace(c).is_some_and(char::is_alphanumeric) {
@@ -93,6 +244,7 @@ fn file_episodes(stem: &str) -> Option<FileEpisodes> {
                     .into_iter()
                     .map(|(from, to)| (EpisodeNumber::new(from), EpisodeNumber::new(to)))
                     .collect(),
+                tail: rest,
             });
         }
     }
@@ -251,6 +403,8 @@ pub enum FileIssue {
     Special,
     /// The path cannot be stored.
     BadName,
+    /// The title in the name is not that of the Episode with its number.
+    OtherTitle,
 }
 
 /// A video of a Show folder that the review names.
@@ -259,7 +413,7 @@ pub struct ListedFile {
     /// Relative to the Show folder.
     pub path: String,
     pub issue: FileIssue,
-    /// Filled only for `NotOnTmdb` and `Extra`.
+    /// Filled only for `NotOnTmdb`, `Extra` and `OtherTitle`.
     pub episodes: Vec<(SeasonNumber, EpisodeNumber)>,
     /// Missing numbers beyond the first 20, for `NotOnTmdb` only.
     pub more: usize,
@@ -289,6 +443,7 @@ struct Video {
     path: String,
     full: String,
     episodes: Vec<(SeasonNumber, EpisodeNumber)>,
+    other_title: bool,
 }
 
 /// Chooses over all the folders of one Show together, giving one result per folder, in order.
@@ -303,19 +458,20 @@ fn choose_files(
         .iter()
         .map(|(season, number, path)| ((*season, *number), path.as_deref()))
         .collect();
+    let titles = titles(show);
     let (mut chosen, videos): (Vec<_>, Vec<_>) = folders
         .iter()
-        .map(|(name, folder)| read_folder(library, name, folder, &known))
+        .map(|(name, folder)| read_folder(library, name, folder, &known, &titles))
         .unzip();
 
     let mut used = BTreeMap::new();
     for video in videos.iter().flatten() {
         for episode in &video.episodes {
             let path = stored.get(episode).copied().flatten();
-            // The stored file first, then by path with samples last.
+            // The stored file first, then no sample, then no other title, then by path.
             let rank = |v: &Video| {
                 let sample = is_sample(Path::new(&v.path));
-                (path != Some(v.full.as_str()), sample)
+                (path != Some(v.full.as_str()), sample, v.other_title)
             };
             let best = used.entry(*episode).or_insert(video);
             if (rank(video), Path::new(&video.full)) < (rank(best), Path::new(&best.full)) {
@@ -367,6 +523,7 @@ fn read_folder(
     name: &str,
     folder: &ShowFolder,
     known: &BTreeSet<(SeasonNumber, EpisodeNumber)>,
+    titles: &Titles,
 ) -> (FolderFiles, Vec<Video>) {
     let mut files = FolderFiles::default();
     let mut videos = Vec::new();
@@ -406,17 +563,33 @@ fn read_folder(
             let listed = ListedFile::new(path.clone(), FileIssue::NotOnTmdb, first);
             files.listed.push(ListedFile { more, ..listed });
         }
+        let other_title = match episodes[..] {
+            [episode] if total == 1 => titled(numbers.tail, titles).is_some_and(|found| {
+                !found.contains(&episode)
+                    && (!found.is_empty() || titles.values().any(|of| of.contains(&episode)))
+            }),
+            _ => false,
+        };
+        if other_title {
+            let listed = ListedFile::new(path.clone(), FileIssue::OtherTitle, episodes.clone());
+            files.listed.push(listed);
+        }
         videos.push(Video {
             path,
             full,
             episodes,
+            other_title,
         });
     }
     (files, videos)
 }
 
 /// A video's full path and numbering, or why it cannot be used.
-fn numbered(library: &Path, name: &str, file: &Path) -> Result<(String, FileEpisodes), FileIssue> {
+fn numbered<'a>(
+    library: &Path,
+    name: &str,
+    file: &'a Path,
+) -> Result<(String, FileEpisodes<'a>), FileIssue> {
     let full = library.join(name).join(file);
     let full = full
         .to_str()
@@ -887,7 +1060,14 @@ mod tests {
         episodes: &[(u16, u16, u16)],
         stored: &[StoredEpisode],
     ) -> Vec<FolderFiles> {
-        let show = show(summary(1, "Show", ""), episodes);
+        choose_show(folders, &show(summary(1, "Show", ""), episodes), stored)
+    }
+
+    fn choose_show<P: AsRef<Path>>(
+        folders: &[(&str, &[P])],
+        show: &Show,
+        stored: &[StoredEpisode],
+    ) -> Vec<FolderFiles> {
         let owned: Vec<_> = folders
             .iter()
             .map(|(_, files)| ShowFolder {
@@ -897,7 +1077,20 @@ mod tests {
             .collect();
         let folders = folders.iter().zip(&owned);
         let folders: Vec<_> = folders.map(|((name, _), folder)| (*name, folder)).collect();
-        choose_files(Path::new("/data/tv"), &folders, &show, stored)
+        choose_files(Path::new("/data/tv"), &folders, show, stored)
+    }
+
+    fn titled_show(episodes: &[(u16, u16, &str)]) -> Show {
+        let episodes = episodes.iter().map(|&(season, number, title)| Episode {
+            season: SeasonNumber::new(season),
+            number: EpisodeNumber::new(number),
+            title: title.to_owned(),
+            air_date: None,
+        });
+        Show {
+            summary: summary(1, "Show", ""),
+            episodes: episodes.collect(),
+        }
     }
 
     /// Season, number and the path under the TV Library folder.
@@ -1042,6 +1235,177 @@ mod tests {
             assert_eq!(got[0].add.len(), 1, "{file}");
             assert_eq!(got[0].listed, [], "{file}");
         }
+    }
+
+    /// Whether a file alone is added by its numbers, and flagged or not as said.
+    fn gives(show: &Show, stem: &str, flagged: bool) -> bool {
+        let file = format!("{stem}.mkv");
+        let got = choose_show(&[("Show", &[&file])], show, &[]);
+        let numbers = file_episodes(stem).expect("numbered");
+        let known: Vec<_> = show
+            .episodes
+            .iter()
+            .map(|e| (e.season, e.number))
+            .filter(|&(s, n)| {
+                let spans = numbers.spans.iter();
+                s == numbers.season && { spans }.any(|&(from, to)| (from..=to).contains(&n))
+            })
+            .map(|(s, n)| (s.get(), n.get()))
+            .collect();
+        let path = format!("Show/{file}");
+        let add: Vec<_> = known.iter().map(|&(s, n)| (s, n, path.as_str())).collect();
+        let expected = flagged.then(|| entry(&file, FileIssue::OtherTitle, &known));
+        let listed = got[0].listed.iter();
+        let found = listed.filter(|f| f.issue == FileIssue::OtherTitle);
+        found.eq(&expected) && added(&got[0]) == add
+    }
+
+    #[test]
+    fn a_file_whose_title_is_not_that_of_its_number_is_flagged() {
+        let show = titled_show(&[
+            (1, 1, "Pilot"),
+            (1, 2, "The Web"),
+            (1, 3, "1969"),
+            (1, 4, "Law & Order"),
+            (1, 5, "Pokémon"),
+            (1, 6, "Episode 6"),
+            (1, 7, ""),
+            (1, 8, "The Gift"),
+            (1, 9, "The Gift (2)"),
+            (1, 10, "!!!"),
+            (1, 11, "TBA"),
+            (1, 12, "The"),
+            (1, 13, "Proper"),
+            (1, 15, "Pilot HDTV"),
+            (2, 1, "Pilot"),
+        ]);
+        let mut wrong = Vec::new();
+        for (stem, flagged) in [
+            ("Show 1999 - S01E01 - Pilot", false),
+            ("Show.S01E01.Pilot.1080p", false),
+            ("S01E01.Pilot.x264", false),
+            ("S01E01.Pilot.BluRay", false),
+            ("S01E01.Pilot.1080i", false),
+            ("S01E01.1080i", false),
+            ("S01E01.Pilot.1080p.BluRay.x264-Silence", false),
+            ("S01E01.Pilot.1080p.WEB-DL.DDP5.1.H.264-NTb", false),
+            ("s01e01.pilot.web.dl.1080p", false),
+            ("S01E01 - Pilot Blu-Ray 1080p", false),
+            ("S01E01.Pilot.WEB.H.264-NTb", false),
+            ("S01E01 - Pilot (1080p BluRay x265 Silence)", false),
+            ("S01E01.Pilot.1080p.BluRay.Dual.Audio.x265", false),
+            ("S01E01.Pilot.1080p.BluRay.x264-DEMAND.rarbg", false),
+            ("S02E01 - Pilot", false),
+            ("S01E15 - Pilot HDTV", false),
+            ("Show.S01E01.Pilot.WEB.x264-GRP", false),
+            ("S01E01.Pilot.1999.1080p", false),
+            ("S01E01.Pilot.WEB-GRP", false),
+            ("S01E01 - Pilot [GRP]", false),
+            ("S01E02 - The Web", false),
+            ("S01E02.The.Web.1080p", false),
+            ("S01E03 - 1969", false),
+            ("S01E04 - law order", false),
+            ("S01E09 - The Gift (2)", false),
+            ("S01E13 - Proper", false),
+            ("S01E01", false),
+            ("S01E01.1080p", false),
+            ("S01E01.WEB.x264-GRP", false),
+            ("S01E01.FRENCH.720p", false),
+            ("S01E01.REPACK", false),
+            ("S01E01 - !!!", false),
+            ("S01E01-LOL", false),
+            ("S01E01-LOL[eztv]", false),
+            ("S01E01 - Episode 1", false),
+            ("S01E01 - Episode #1.5", false),
+            ("S01E01 - TBA", false),
+            ("S01E06 - Anything", false),
+            ("S01E07 - Anything", false),
+            ("S01E10 - Anything", false),
+            ("S01E11 - Anything", false),
+            ("S01E01-E02 - Anything", false),
+            ("S01E13-E14 - Pilot", false),
+            ("S01E01 - Something Else", true),
+            ("S01E01 - Pilot [dl]", true),
+            ("S01E12 - The BluRay Revolution", true),
+            ("S01E01.Something.Else.1080p", true),
+            ("S01E02 - Pilot", true),
+            ("S01E02-Pilot", true),
+            ("S01E01-Extra", true),
+            ("S01E01-Something Else", true),
+            ("S01E01 - The Web of Lies", true),
+            ("S01E12 - The Web of Lies", true),
+            ("S01E08 - The Gift [3]", true),
+            ("S01E08 - The Gift (3)", true),
+            ("S01E01 - Pilot 1969", true),
+            ("S01E12 - The 4K Revolution", true),
+            ("S01E12 - The French Web of Lies", true),
+            ("S01E08 - The Gift [Final]", true),
+            ("S01E01 - Web of Lies", true),
+            ("S01E01 - French Connection", true),
+            ("S01E01 - 1999 Problems", true),
+            ("S01E01 - French Web of Lies", true),
+            ("S01E01 - 1969", true),
+            ("S01E08 - The Gift (2)", true),
+            ("S01E12 - The Web 1080p", true),
+            ("S01E04 - Law and Order", true),
+            ("S01E05 - Pokemon", true),
+            ("S01E07 - Pilot", true),
+            ("S01E06 - Pilot", true),
+        ] {
+            if !gives(&show, stem, flagged) {
+                wrong.push(stem);
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    #[test]
+    fn a_file_without_its_number_on_tmdb_is_not_flagged() {
+        let show = titled_show(&[(1, 1, "Pilot")]);
+        let file = "S02E09 - Pilot.mkv";
+        let got = choose_show(&[("Show", &[file])], &show, &[]);
+        let missing = entry(file, FileIssue::NotOnTmdb, &[(2, 9)]);
+        assert_eq!(got[0].listed, [missing]);
+        assert_eq!(added(&got[0]), []);
+    }
+
+    #[test]
+    fn the_file_with_the_right_title_is_used() {
+        let show = titled_show(&[(1, 1, "Pilot")]);
+        let files: &[&str] = &["a S01E01 - Nothing.mkv", "b S01E01 - Pilot.mkv"];
+        let got = choose_show(&[("Show", files)], &show, &[]);
+        assert_eq!(added(&got[0]), [(1, 1, "Show/b S01E01 - Pilot.mkv")]);
+        assert_eq!(
+            got[0].listed,
+            [
+                entry(files[0], FileIssue::Extra, &[(1, 1)]),
+                entry(files[0], FileIssue::OtherTitle, &[(1, 1)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_flagged_file_wins_over_a_sample() {
+        let show = titled_show(&[(1, 1, "Pilot")]);
+        let files: &[&str] = &["Sample/S01E01 - Pilot.mkv", "S01E01 - Nothing.mkv"];
+        let got = choose_show(&[("Show", files)], &show, &[]);
+        assert_eq!(added(&got[0]), [(1, 1, "Show/S01E01 - Nothing.mkv")]);
+    }
+
+    #[test]
+    fn a_recorded_file_is_used_even_when_flagged() {
+        let show = titled_show(&[(1, 1, "Pilot")]);
+        let files: &[&str] = &["a S01E01 - Nothing.mkv", "b S01E01 - Pilot.mkv"];
+        let recorded = pilot(Some(format!("/data/tv/Show/{}", files[0])));
+        let got = choose_show(&[("Show", files)], &show, &[recorded]);
+        assert_eq!(added(&got[0]), []);
+        assert_eq!(
+            got[0].listed,
+            [
+                entry(files[0], FileIssue::OtherTitle, &[(1, 1)]),
+                entry(files[1], FileIssue::Extra, &[(1, 1)]),
+            ]
+        );
     }
 
     #[test]

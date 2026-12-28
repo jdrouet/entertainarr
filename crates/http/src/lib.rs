@@ -312,6 +312,7 @@ impl From<ListedFile> for ListedFileBody {
                 FileIssue::Extra => "extra",
                 FileIssue::Special => "special",
                 FileIssue::BadName => "bad_name",
+                FileIssue::OtherTitle => "other_title",
             },
             episodes: file
                 .episodes
@@ -4187,7 +4188,7 @@ mod tests {
             &[
                 "Beta - S01E01.mkv",
                 "Beta - S01E01.mp4",
-                "Beta - S01E03.mkv",
+                "Beta - S01E03 - Nope.mkv",
                 "Beta - S01E09.mkv",
                 "extras/Beta - S00E01.mkv",
                 "trailer.mkv",
@@ -4222,6 +4223,7 @@ mod tests {
         let listed = [
             r#"{"path":"Beta - S01E01.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0}"#,
             "{\"path\":\"Beta - S01E02\u{fffd}.mkv\",\"reason\":\"bad_name\",\"episodes\":[],\"more\":0}",
+            r#"{"path":"Beta - S01E03 - Nope.mkv","reason":"other_title","episodes":[{"season":1,"number":3}],"more":0}"#,
             r#"{"path":"Beta - S01E09.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":9}],"more":0}"#,
             r#"{"path":"extras/Beta - S00E01.mkv","reason":"special","episodes":[],"more":0}"#,
             r#"{"path":"trailer.mkv","reason":"no_number","episodes":[],"more":0}"#,

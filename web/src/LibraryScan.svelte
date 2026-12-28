@@ -37,7 +37,8 @@
     'number' in v &&
     typeof v.number === 'number'
 
-  // The text of `extra` and `not_on_tmdb` names Episodes, so one of them must be there.
+  // The text of these reasons names Episodes, so one of them must be there.
+  const namesEpisodes = ['extra', 'not_on_tmdb', 'other_title']
   const isListedFile = (v: unknown) =>
     typeof v === 'object' &&
     v !== null &&
@@ -48,7 +49,7 @@
     'episodes' in v &&
     Array.isArray(v.episodes) &&
     v.episodes.every(isEpisode) &&
-    (v.episodes.length > 0 || (v.reason !== 'extra' && v.reason !== 'not_on_tmdb')) &&
+    (v.episodes.length > 0 || !namesEpisodes.includes(v.reason)) &&
     'more' in v &&
     typeof v.more === 'number'
 
@@ -161,6 +162,7 @@
   function listedText({ reason, episodes, more }: ListedFile) {
     const codes = episodes.map((e) => `S${pad(e.season)}E${pad(e.number)}`).join(', ')
     if (reason === 'extra') return `extra file for ${codes}.`
+    if (reason === 'other_title') return `matched by number, but its title is not that of ${codes}.`
     if (reason !== 'not_on_tmdb') return lookUp(listedReasons, reason) ?? reason
     if (more > 0) return `${codes} and ${String(more)} more are not on TMDB.`
     return `${codes} ${episodes.length === 1 ? 'is' : 'are'} not on TMDB.`
@@ -467,11 +469,21 @@
 {/snippet}
 
 {#snippet listedDetails(folder: string, listed: ListedFile[])}
-  {#if listed.length > 0}
+  {@const unused = listed.filter((f) => f.reason !== 'other_title')}
+  {@const titled = listed.filter((f) => f.reason === 'other_title')}
+  {@render fileList(`${fileCount(listedFiles(unused))} not fully used in ${folder}`, unused)}
+  {@render fileList(
+    `${fileCount(listedFiles(titled))} matched by number with another title in ${folder}`,
+    titled,
+  )}
+{/snippet}
+
+{#snippet fileList(summary: string, files: ListedFile[])}
+  {#if files.length > 0}
     <details>
-      <summary>{fileCount(listedFiles(listed))} not fully used in {folder}</summary>
+      <summary>{summary}</summary>
       <ul>
-        {#each listed as file, j (j)}
+        {#each files as file, j (j)}
           <li>{file.path}: {listedText(file)}</li>
         {/each}
       </ul>
@@ -725,7 +737,11 @@
   label + button {
     margin-top: 8px;
   }
-  button + details {
+  button + details,
+  details + details {
     margin-top: 0.25em;
+  }
+  li li > button {
+    margin-top: 4px;
   }
 </style>
