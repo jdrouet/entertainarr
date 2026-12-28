@@ -80,7 +80,7 @@ dialog aria-labelledby=h2
   h2  Choose a Show for night_ferry
   p   6 files.
   form role=search
-    label Show name [input type=text autocomplete=off required]     button Search
+    label Show name [input type=text autocomplete=off required], prefilled: night ferry     button Search
   button  Cancel
   p   TMDB answers with 20 Shows at most. If yours is not listed, search for its full title.
   p role=status  (always in the dialog)
@@ -106,7 +106,7 @@ One native `<dialog>`, opened with `showModal()`, so a scan, a save or a second 
 
 | State | What the Admin sees in the dialog |
 |---|---|
-| Just opened | Empty focused field, empty status, no list. No request is sent. |
+| Just opened | Focused field, prefilled with the title in the folder's name. Its search starts at once, as under Searching. With an empty title, the field is empty, no request is sent and the status is empty. |
 | Searching | The last results and alert are removed. Status `Searching…`. The field and Search stay usable. |
 | Results | Status `3 Shows found.` or `1 Show found.` The list is in TMDB's order: poster, `label()`, **Choose**. |
 | No result | Status `No Shows match "<title sent>".` |
@@ -117,17 +117,29 @@ One native `<dialog>`, opened with `showModal()`, so a scan, a save or a second 
 
 An alert leaves the status empty. Two results with the same label each end with `, TMDB <id>`, also in the name of the button. The search answers with TMDB's first 20 Shows, and the dialog says so. A Show that is not listed can still be matched: name the folder `Title (Year)`, when TMDB has exactly one Show with that title and year, or put a TVDB id in its `tvshow.nfo`, then scan again.
 
+**Title of a folder name.** Each run of `_` becomes one space. When the name has no space, so does each run of `.`, or of `.` and `_`. The text is cut before its last separate year from 1900 to 2099 (no letter or digit on either side), unless nothing would be left before it. Spaces are trimmed at the start; spaces, `-`, `(`, `[` and `{` at the end.
+
+| Folder name | Title |
+|---|---|
+| `night_ferry` | `night ferry` |
+| `The Wire (2002) [1080p]` | `The Wire` |
+| `Harbour.Lights.2019.1080p` | `Harbour Lights` |
+| `1923_2022` | `1923` |
+| `What If...? (2021)` | `What If...?` |
+| `space_1999` | `space` (the Admin corrects it) |
+| `___` | empty |
+
 | After a choice | What the Admin sees |
 |---|---|
 | Preview pending | Dialog status `Reading the files for Harbour Lights (2019).`, no alert, the results stay. Search and every Choose are `aria-disabled` and ignore activation, and submitting the form does nothing. Focus stays on the chosen button, and the status is scrolled into view, because a long list can hide it. |
-| Done | The dialog closes and the folder is in its section, selected if under Matched. Focus moves to the Review h2, the page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` When the Show has other folders, the folder joins them as one group and the status ends with `2 folders are matched to this Show.` |
+| Done | The dialog closes and the folder is in its section, selected if under Matched. Focus moves to the next **Choose a Show** button under To check, else the previous one, else the Review h2. The page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` When the Show has other folders, the folder joins them as one group and the status ends with `2 folders are matched to this Show.` |
 | Done, under Nothing to add | The same, with `6 files. No Episode to add.` A group is there only when the Show is subscribed to and no folder of it adds an Episode. |
 | 401 | Sign-in page. |
 | Other status, network cut, or an answer that is malformed or not for the folders asked and this Show | Dialog alert `The files could not be read. Nothing changed. Try again.`, empty status. The alert is scrolled into view. Nothing moves, and the results can be used again. |
 
 **The Show's other folders.** Their counts and listed files are read again, because an Episode in two folders is counted once. Their checkboxes and the Show's choice stay as they were, and a group that comes from Nothing to add starts selected.
 
-**Closing.** Cancel and Escape close the dialog, and focus returns to the button that opened it. Each opening starts empty.
+**Closing.** Cancel and Escape close the dialog, and focus returns to the button that opened it. Each opening starts with the title of its folder.
 
 ## Listed files
 
@@ -253,7 +265,7 @@ Fields only. The architect names and shapes them.
 
 - Tab order: Back to home, scan button, Choose a Show per To check row, then per Matched row its checkbox, select and summary; for a group, the select, then per folder its checkbox and summary; then Save selected Shows, then the summaries under Nothing to add. In the dialog, focus starts in the field, then Search, Cancel and each Choose.
 - Each row button is named `Choose a Show for <folder>`, and each result button `Choose <label>`, with `, TMDB <id>` when shown. The dialog is named by its h2.
-- After a choice, focus is on the Review h2. The page's status is set after the dialog closes, or it would not be announced.
+- After a choice, focus is on the next **Choose a Show** button under To check, else the previous one, else the Review h2. The page's status is set after the dialog closes, or it would not be announced.
 - The label text `<Show> from <folder>` is the checkbox's name, so two folders of one Show stay distinct. The select of a Show with one folder has `aria-label="Episodes wanted for <Show> from <folder>"`, because two different Shows can have the same label; in a group it is `Episodes wanted for <Show>`. Both begin with the visible label. The summary names its folder.
 - The poster has `alt=""` and is not rendered when its URL is null or fails, as on `/shows`.
 - The page's only live regions are the one status and the alert. The dialog has its own pair, because the page's are inert behind it. The status gives one message per folder sent, and one after a choice. The review and report are read from the focused h2.
@@ -277,7 +289,7 @@ Fields only. The architect names and shapes them.
 8. A 401 during a run sends no further request and opens the sign-in page. A 403 sends no further request and lists the unsent rows as not saved.
 9. Each refused or failed scan shows its alert, no review, and focus on the scan button. Scanning again works.
 10. At 320px nothing scrolls sideways, and every control works by keyboard.
-11. Every To check row but `bad_name` and `unreadable` has Choose a Show. The dialog follows "Choose the Show of a folder": it sends nothing before a search, shows only the latest answer, and returns focus to its button on Cancel and Escape.
+11. Every To check row but `bad_name` and `unreadable` has Choose a Show. The dialog follows "Choose the Show of a folder": a scan sends no search, and opening the dialog sends one, unless the title is empty. The dialog shows only the latest answer and returns focus to its button on Cancel and Escape.
 12. Choosing a result sends one preview and no save. The folder moves only when the answer is for the folders asked and that Show. A Show that other folders on the page have can be chosen: its folders are read together and shown as one group.
 
 ## Affected surfaces (hints)

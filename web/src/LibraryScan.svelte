@@ -205,18 +205,20 @@
   let report = $state<{ title: string; lines: string[] }[] | null>(null)
   let reportHeading = $state<HTMLHeadingElement>()
   let statusLine = $state<HTMLParagraphElement>()
+  let checkList = $state<HTMLUListElement>()
   const broken = new SvelteSet<number>()
+  type Opening = { row: ToCheck; files: number; button: HTMLButtonElement }
   // A new object for each opening, so that the same row gets a new dialog.
-  let opening = $state.raw<{ row: ToCheck; files: number } | null>(null)
+  let opening = $state.raw<Opening | null>(null)
 
   // Safari does not focus a clicked button, and the dialog gives the focus back to what had it.
   function openPicker(row: ToCheck, files: number, button: HTMLButtonElement) {
     if (busy) return
     button.focus()
-    opening = { row, files }
+    opening = { row, files, button }
   }
 
-  async function preview({ row, files }: { row: ToCheck; files: number }, { tmdb_id }: Show) {
+  async function preview({ row, files, button }: Opening, { tmdb_id }: Show) {
     // The server reads all the folders of a Show together.
     const siblings = scanned?.filter((f): f is Matched => f.match?.show.tmdb_id === tmdb_id) ?? []
     const asked = [{ folder: row.folder, files }, ...siblings]
@@ -233,7 +235,8 @@
             (f): f is Matched => f.folder === folder && f.match?.show.tmdb_id === tmdb_id,
           ),
         )
-        if (read.every((f) => f !== undefined)) return () => void apply([row, ...siblings], read)
+        if (read.every((f) => f !== undefined))
+          return () => void apply([row, ...siblings], read, button)
       }
       return notRead
     } catch {
@@ -242,8 +245,14 @@
   }
 
   // Replaces those very rows: another folder can be displayed with the same name.
-  async function apply(asked: Folder[], read: Matched[]) {
+  async function apply(asked: Folder[], read: Matched[], button: HTMLButtonElement) {
     error = ''
+    // Taken before the rows change, while the chosen one is still between its neighbours.
+    const buttons: (HTMLButtonElement | undefined)[] = [
+      ...(checkList?.querySelectorAll('button') ?? []),
+    ]
+    const i = buttons.indexOf(button)
+    const next = buttons[i + 1] ?? buttons[i - 1]
     scanned =
       scanned?.map((f) => {
         const i = asked.indexOf(f)
@@ -252,7 +261,7 @@
         return { ...read[i], picked: i === 0 || (f.match !== null && f.picked) }
       }) ?? null
     await tick()
-    reviewHeading?.focus()
+    ;(next ?? reviewHeading)?.focus()
     const [opened] = read
     const { show, new_episodes_only: kept, episodes_to_add: add } = opened.match
     const none = kept !== null && read.every((f) => f.match.episodes_to_add === 0)
@@ -475,7 +484,7 @@
       These folders are not saved. Choose a Show for a folder, or leave it: the next scan lists it
       again.
     </p>
-    <ul>
+    <ul bind:this={checkList}>
       {#each review.toCheck as row (row)}
         {@const { folder, files, to_check } = row}
         {@const why = lookUp(checkReasons, to_check.reason) ?? to_check.reason}
@@ -630,6 +639,9 @@
     margin-bottom: 1em;
   }
   li > ul {
+    margin-top: 0.5em;
+  }
+  li > ul > li + li {
     margin-top: 0.5em;
   }
   li li > p {
