@@ -884,6 +884,7 @@ mod tests {
             show: show_id(),
             picked: false,
             new_episodes_only: None,
+            suggestions: None,
         };
         block_on(scan.confirm(&admin(), &request)).expect("confirm");
         block_on(task).expect("run");

@@ -9,7 +9,7 @@ mod mcp;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, Request, State};
+use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -138,7 +138,8 @@ struct UnmatchedBody {
     episodes: Vec<EpisodeNumberBody>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EpisodeNumberBody {
     season: u16,
     number: u16,
@@ -150,6 +151,15 @@ impl From<(SeasonNumber, EpisodeNumber)> for EpisodeNumberBody {
             season: season.get(),
             number: number.get(),
         }
+    }
+}
+
+impl From<EpisodeNumberBody> for (SeasonNumber, EpisodeNumber) {
+    fn from(body: EpisodeNumberBody) -> Self {
+        (
+            SeasonNumber::new(body.season),
+            EpisodeNumber::new(body.number),
+        )
     }
 }
 
@@ -216,7 +226,8 @@ struct MatchBody {
     suggested: Vec<SuggestionBody>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SuggestionBody {
     path: String,
     number: EpisodeNumberBody,
@@ -244,7 +255,8 @@ fn is_new_episodes_only(wanted: WantedEpisodes) -> bool {
     }
 }
 
-/// Names a scanned folder, never a path or an Episode, so any other field is refused.
+/// Names a scanned folder and the suggestions the page showed, which only hold files back and never
+/// choose an Episode. Any other field is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfirmForm {
@@ -254,6 +266,7 @@ struct ConfirmForm {
     #[serde(default)]
     picked: bool,
     new_episodes_only: Option<bool>,
+    suggestions: Option<Vec<SuggestionBody>>,
 }
 
 #[derive(Deserialize)]
@@ -274,6 +287,7 @@ struct PreviewFolder {
 struct ConfirmBody {
     episodes_added: usize,
     new_episodes_only: bool,
+    undecided: usize,
 }
 
 impl From<ScannedFolder> for ScannedFolderBody {
@@ -320,6 +334,17 @@ impl From<Suggestion> for SuggestionBody {
             number: suggestion.number.into(),
             on_tmdb: suggestion.on_tmdb,
             suggested: suggestion.suggested.into(),
+        }
+    }
+}
+
+impl From<SuggestionBody> for Suggestion {
+    fn from(body: SuggestionBody) -> Self {
+        Self {
+            path: body.path,
+            number: body.number.into(),
+            on_tmdb: body.on_tmdb,
+            suggested: body.suggested.into(),
         }
     }
 }
@@ -612,6 +637,7 @@ fn scan_refused(refusal: ScanRefusal, folder: Option<&str>) -> Response {
         ScanRefusal::FewerFiles => "fewer_files",
         ScanRefusal::MatchChanged => "match_changed",
         ScanRefusal::NotSubscribed => "not_subscribed",
+        ScanRefusal::SuggestionsNotShown => "reload_page",
     };
     let body = RefusalBody {
         error: refusal.to_string(),
@@ -767,7 +793,7 @@ pub fn router<
         .route("/library-scan", post(scan_library::<M, T, F>))
         .route(
             "/library-scan/shows",
-            post(confirm_scanned_folder::<M, T, F>).layer(DefaultBodyLimit::max(8 * 1024)),
+            post(confirm_scanned_folder::<M, T, F>),
         )
         .route(
             "/library-scan/preview",
@@ -1195,17 +1221,22 @@ where
         Ok(show) => show,
         Err(res) => return res,
     };
+    let suggestions: Option<Vec<Suggestion>> = form
+        .suggestions
+        .map(|shown| shown.into_iter().map(Suggestion::from).collect());
     let request = ConfirmFolder {
         folder: &form.folder,
         files_seen: form.files,
         show,
         picked: form.picked,
         new_episodes_only: form.new_episodes_only,
+        suggestions: suggestions.as_deref(),
     };
     match library_scan.confirm(&principal, &request).await {
-        Ok(saved) => Json(ConfirmBody {
-            episodes_added: saved.added,
-            new_episodes_only: is_new_episodes_only(saved.wanted),
+        Ok(confirmed) => Json(ConfirmBody {
+            episodes_added: confirmed.saved.added,
+            new_episodes_only: is_new_episodes_only(confirmed.saved.wanted),
+            undecided: confirmed.undecided,
         })
         .into_response(),
         Err(e) => user_error(&e),
@@ -4245,7 +4276,6 @@ mod tests {
         let listed = [
             r#"{"path":"Beta - S01E01.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0}"#,
             "{\"path\":\"Beta - S01E02\u{fffd}.mkv\",\"reason\":\"bad_name\",\"episodes\":[],\"more\":0}",
-            r#"{"path":"Beta - S01E03 - Four.mkv","reason":"other_title","episodes":[{"season":1,"number":3}],"more":0}"#,
             r#"{"path":"Beta - S01E09.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":9}],"more":0}"#,
             r#"{"path":"extras/Beta - S00E01.mkv","reason":"special","episodes":[],"more":0}"#,
             r#"{"path":"trailer.mkv","reason":"no_number","episodes":[],"more":0}"#,
@@ -4305,6 +4335,7 @@ mod tests {
             (ScanRefusal::FewerFiles, "fewer_files"),
             (ScanRefusal::MatchChanged, "match_changed"),
             (ScanRefusal::NotSubscribed, "not_subscribed"),
+            (ScanRefusal::SuggestionsNotShown, "reload_page"),
         ] {
             *fx.folders.refusal.lock().expect("lock") = Some(refusal);
             let r = scan(&fx).await;
@@ -4363,7 +4394,8 @@ mod tests {
 
             let r = confirm(&fx, &body).await;
 
-            let answer = format!(r#"{{"episodes_added":2,"new_episodes_only":{choice}}}"#);
+            let answer =
+                format!(r#"{{"episodes_added":2,"new_episodes_only":{choice},"undecided":0}}"#);
             assert_eq!(r.body, answer);
             assert_eq!(r.status, StatusCode::OK);
             assert_eq!(in_library(&fx, 1), [(1, 1), (1, 2)], "{choice}");
@@ -4393,7 +4425,7 @@ mod tests {
             let r = confirm(&fx, &body).await;
 
             assert_eq!(
-                r.body, r#"{"episodes_added":1,"new_episodes_only":false}"#,
+                r.body, r#"{"episodes_added":1,"new_episodes_only":false,"undecided":0}"#,
                 "{choice}"
             );
             assert_eq!(in_library(&fx, 4), [(1, 1), (1, 3)], "{choice}");
@@ -4403,7 +4435,7 @@ mod tests {
             let r = confirm(&fx, &body).await;
 
             assert_eq!(
-                r.body, r#"{"episodes_added":0,"new_episodes_only":false}"#,
+                r.body, r#"{"episodes_added":0,"new_episodes_only":false,"undecided":0}"#,
                 "{choice}"
             );
             let (rows_again, wanted_again, _) = stored(&fx);
@@ -4421,7 +4453,10 @@ mod tests {
             let r = confirm(&fx, &CONFIRM.replace(r#""tmdb_id":1"#, &other)).await;
 
             if picked.ends_with("true") {
-                assert_eq!(r.body, r#"{"episodes_added":2,"new_episodes_only":true}"#);
+                assert_eq!(
+                    r.body,
+                    r#"{"episodes_added":2,"new_episodes_only":true,"undecided":0}"#
+                );
                 assert_eq!(r.status, StatusCode::OK);
                 assert_eq!(in_library(&fx, 4), [(1, 1), (1, 2)]);
                 assert_eq!(in_library(&fx, 1), []);
@@ -4496,7 +4531,8 @@ mod tests {
         let fx = fixture().await;
         office_folder(&fx);
         let extra = |field: &str| CONFIRM.replace('}', &format!(",{field}}}"));
-        let padded = |len: usize| format!("{CONFIRM:<len$}");
+        let padded = |len: usize| CONFIRM.to_owned() + &" ".repeat(len - CONFIRM.len());
+        let suggestion = r#""suggestions":[{"path":"a","number":{"season":1,"number":1},"on_tmdb":true,"suggested":{"season":1,"number":2}}]"#;
         for (body, status) in [
             (extra(r#""path":"/tv""#), StatusCode::UNPROCESSABLE_ENTITY),
             (extra(r#""episodes":[]"#), StatusCode::UNPROCESSABLE_ENTITY),
@@ -4506,16 +4542,65 @@ mod tests {
             ),
             (extra(r#""picked":"yes""#), StatusCode::UNPROCESSABLE_ENTITY),
             ("not json".to_owned(), StatusCode::BAD_REQUEST),
-            (padded(8 * 1024 + 1), StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                extra(&suggestion.replace(r#""on_tmdb""#, r#""episode":1,"on_tmdb""#)),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                extra(&suggestion.replace(r#""season":1"#, r#""episode":1,"season":1"#)),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (padded(2 * 1024 * 1024 + 1), StatusCode::PAYLOAD_TOO_LARGE),
         ] {
             let r = confirm(&fx, &body).await;
             assert_eq!(r.status, status, "{}", body.trim_end());
         }
         assert_eq!(stored(&fx).2, 0);
 
-        let r = confirm(&fx, &padded(8 * 1024)).await;
+        let r = confirm(&fx, &padded(100 * 1024)).await;
 
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn a_save_leaves_out_the_files_with_a_suggestion() {
+        for sent in [true, false] {
+            let fx = fixture().await;
+            *fx.folders.folders.lock().expect("lock") = vec![folder(
+                "beta",
+                Some(4),
+                &["Beta - S01E01.mkv", "Beta - S01E03 - Four.mkv"],
+            )];
+            let scanned = scan(&fx).await;
+            let scanned: serde_json::Value = serde_json::from_str(&scanned.body).expect("json");
+            let suggested = &scanned["folders"][0]["match"]["suggested"];
+            let field = if sent {
+                format!(r#","suggestions":{suggested}"#)
+            } else {
+                String::new()
+            };
+            let body = format!(
+                r#"{{"folder":"beta","files":2,"tmdb_id":4,"new_episodes_only":false{field}}}"#
+            );
+
+            let r = confirm(&fx, &body).await;
+
+            if sent {
+                assert_eq!(
+                    r.body,
+                    r#"{"episodes_added":1,"new_episodes_only":false,"undecided":1}"#
+                );
+                assert_eq!(r.status, StatusCode::OK);
+                assert_eq!(in_library(&fx, 4), [(1, 1)]);
+            } else {
+                assert_eq!(
+                    r.body,
+                    r#"{"error":"the request does not say which suggested Episodes were shown; reload the page","reason":"reload_page"}"#
+                );
+                assert_eq!(r.status, StatusCode::CONFLICT);
+                assert_eq!(stored(&fx).2, 0);
+            }
+        }
     }
 
     const PREVIEW: &str = r#"{"tmdb_id":4,"folders":[{"folder":"beta","files":1}]}"#;

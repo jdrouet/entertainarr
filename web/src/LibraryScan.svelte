@@ -156,18 +156,25 @@
   const toAddText = (n: number) =>
     `${n === 0 ? 'No Episode' : episodeCount(n)} will be added to the Library.`
 
+  // Empty for no file, so that it can end any line.
+  const heldBackText = (n: number, verb = 'will not be') =>
+    n === 0 ? '' : ` ${fileCount(n)} with a suggested Episode ${verb} saved.`
+
   function addedText(n: number) {
     if (n === 0) return 'No Episodes added to the Library.'
     return `${episodeCount(n)} added to the Library.`
   }
 
-  const isSaved = (v: unknown): v is { episodes_added: number; new_episodes_only: boolean } =>
+  type Saved = { episodes_added: number; new_episodes_only: boolean; undecided: number }
+  const isSaved = (v: unknown): v is Saved =>
     typeof v === 'object' &&
     v !== null &&
     'episodes_added' in v &&
     typeof v.episodes_added === 'number' &&
     'new_episodes_only' in v &&
-    typeof v.new_episodes_only === 'boolean'
+    typeof v.new_episodes_only === 'boolean' &&
+    'undecided' in v &&
+    typeof v.undecided === 'number'
 
   // Unreadable characters are replaced, so two `bad_name` files can share a path; each has one line.
   function listedFiles(listed: ListedFile[]) {
@@ -330,7 +337,8 @@
     const none = kept !== null && shown.every((f) => f.match.episodes_to_add === 0)
     const toAdd = none ? 'No Episode to add.' : toAddText(add)
     const shared = joined > 1 ? ` ${String(joined)} folders are matched to this Show.` : ''
-    status = `${opened.folder} is matched to ${showName}. ${fileCount(opened.files)}. ${toAdd}${shared}`
+    const held = heldBackText(opened.match.suggested.length)
+    status = `${opened.folder} is matched to ${showName}. ${fileCount(opened.files)}. ${toAdd}${held}${shared}`
   }
 
   const reasonOf = (body: unknown) =>
@@ -358,7 +366,8 @@
       if (isScan(body)) {
         scanned = body.folders
         const { matched, toCheck, nothingToAdd } = sections(body.folders)
-        status = `Scan finished: ${String(folderCount(matched))} to save, ${String(toCheck.length)} to check, ${String(folderCount(nothingToAdd))} with nothing to add.`
+        const held = body.folders.reduce((n, f) => n + (f.match?.suggested.length ?? 0), 0)
+        status = `Scan finished: ${String(folderCount(matched))} to save, ${String(toCheck.length)} to check, ${String(folderCount(nothingToAdd))} with nothing to add.${heldBackText(held)}`
         await tick()
         reviewHeading?.focus()
       } else if (res.status !== 401) {
@@ -386,6 +395,7 @@
         new_episodes_only:
           match.new_episodes_only === null ? newOnly(match.show.tmdb_id) : undefined,
         picked,
+        suggestions: match.suggested,
       })
       const body: unknown = res.status === 200 || res.status === 409 ? await res.json() : null
       return { code: res.status, body }
@@ -451,8 +461,10 @@
         break
       }
       if (code === 200 && isSaved(body)) {
+        const { undecided } = body
+        const held = heldBackText(undecided, undecided === 1 ? 'was not' : 'were not')
         saved.push(
-          `${rowName(row)}: ${addedText(body.episodes_added)} Episodes wanted: ${choice(body.new_episodes_only)}.`,
+          `${rowName(row)}: ${addedText(body.episodes_added)} Episodes wanted: ${choice(body.new_episodes_only)}.${held}`,
         )
         if (!body.new_episodes_only) everything.add(row.match.show.tmdb_id)
       } else refused(row, refusal(code, body))
@@ -563,12 +575,13 @@
     {#if withPoster}{@render poster(row.match.show)}{/if}
     {rowName(row)}
   </label>
-  <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}</p>
+  {@const held = heldBackText(row.match.suggested.length)}
+  <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}{held}</p>
 {/snippet}
 
 {#snippet unchanged(row: Matched)}
   {rowName(row)}
-  <p>{fileCount(row.files)}. No Episode to add.</p>
+  <p>{fileCount(row.files)}. No Episode to add.{heldBackText(row.match.suggested.length)}</p>
   {@render changeShow(row)}
   {@render listedDetails(row)}
 {/snippet}
@@ -632,8 +645,8 @@
     {#if review.matched.some((g) => g.folders.some((f) => f.match.suggested.length > 0))}
       <p>
         Some files have the title of another Episode than the one they are numbered as. This page
-        lists the suggested Episode of each, but a suggestion does not change what is saved: check
-        these files before you save.
+        lists the suggested Episodes but cannot save these files yet. With Everything, an aired
+        Episode found only in such a file is Wanted and may be downloaded.
       </p>
     {/if}
     <fieldset disabled={busy}>
