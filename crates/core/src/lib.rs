@@ -199,9 +199,15 @@ pub enum Error {
     /// The User has no access token with this id.
     #[error("unknown access token")]
     UnknownAccessToken,
-    /// A Library scan or a confirmation was refused.
+    /// A Library scan, a preview or a confirmation was refused.
     #[error("{0}")]
     ScanRefused(ScanRefusal),
+    /// A preview was refused because of one Show folder.
+    #[error("{refusal}")]
+    FolderRefused {
+        folder: String,
+        refusal: ScanRefusal,
+    },
 }
 
 /// Persistence port for sessions, keyed by the SHA-256 of the token.
