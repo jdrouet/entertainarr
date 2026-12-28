@@ -226,7 +226,6 @@ struct ListedFileBody {
 #[derive(Serialize)]
 struct ToCheckBody {
     reason: &'static str,
-    show: Option<ShowBody>,
 }
 
 fn is_new_episodes_only(wanted: WantedEpisodes) -> bool {
@@ -270,13 +269,12 @@ impl From<ScannedFolder> for ScannedFolderBody {
                 (Some(matched), None)
             }
             FolderOutcome::ToCheck(reason) => {
-                let (reason, show) = match reason {
-                    ToCheck::NoMatch => ("no_match", None),
-                    ToCheck::Unreadable => ("unreadable", None),
-                    ToCheck::BadName => ("bad_name", None),
-                    ToCheck::TwoFolders(show) => ("two_folders", Some(ShowBody::from(&show))),
+                let reason = match reason {
+                    ToCheck::NoMatch => "no_match",
+                    ToCheck::Unreadable => "unreadable",
+                    ToCheck::BadName => "bad_name",
                 };
-                (None, Some(ToCheckBody { reason, show }))
+                (None, Some(ToCheckBody { reason }))
             }
         };
         Self {
@@ -4164,20 +4162,21 @@ mod tests {
                 r#"{{"folder":"{name}","files":{files},"match":{{"show":{show},"new_episodes_only":{choice},"episodes_to_add":{add},"listed":[{listed}]}},"to_check":null}}"#
             )
         };
-        let to_check = |name: &str, files: &str, reason: &str, show: &str| {
+        let to_check = |name: &str, files: &str, reason: &str| {
             format!(
-                r#"{{"folder":"{name}","files":{files},"match":null,"to_check":{{"reason":"{reason}","show":{show}}}}}"#
+                r#"{{"folder":"{name}","files":{files},"match":null,"to_check":{{"reason":"{reason}"}}}}"#
             )
         };
+        let zulu_unknown = r#"{"path":"S01E01.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":1}],"more":0}"#;
         let folders = [
             matched("The Office (2005)", 2, OFFICE, "true", 2, ""),
             matched("alpha", 0, ALPHA, "null", 0, ""),
-            to_check("bad\u{fffd}", "0", "bad_name", "null"),
+            to_check("bad\u{fffd}", "0", "bad_name"),
             matched("beta", 7, beta_show, "false", 1, &listed),
-            to_check("locked", "null", "unreadable", "null"),
-            to_check("unknown", "1", "no_match", "null"),
-            to_check("zulu_a", "0", "two_folders", ZULU),
-            to_check("zulu_b", "1", "two_folders", ZULU),
+            to_check("locked", "null", "unreadable"),
+            to_check("unknown", "1", "no_match"),
+            matched("zulu_a", 0, ZULU, "null", 0, ""),
+            matched("zulu_b", 1, ZULU, "null", 0, zulu_unknown),
         ]
         .join(",");
         assert_eq!(r.body, format!(r#"{{"folders":[{folders}]}}"#));

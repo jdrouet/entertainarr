@@ -20,7 +20,7 @@
     folder: string
     files: number | null
     match: null
-    to_check: { reason: string; show: Show | null }
+    to_check: { reason: string }
   }
   type Folder = Matched | ToCheck
   // The folders of one Show. `kept` is its choice, null when it is not subscribed to.
@@ -67,8 +67,6 @@
     v !== null &&
     'reason' in v &&
     typeof v.reason === 'string' &&
-    'show' in v &&
-    (isShow(v.show) || (v.show === null && v.reason !== 'two_folders')) &&
     (v.reason === 'unreadable' ? files === null : typeof files === 'number')
 
   function isFolder(v: unknown): v is Folder {
@@ -161,12 +159,6 @@
     if (reason !== 'not_on_tmdb') return lookUp(listedReasons, reason) ?? reason
     if (more > 0) return `${codes} and ${String(more)} more are not on TMDB.`
     return `${codes} ${episodes.length === 1 ? 'is' : 'are'} not on TMDB.`
-  }
-
-  function checkText({ reason, show }: ToCheck['to_check']) {
-    if (reason === 'two_folders' && show)
-      return `Matches ${label(show)}, and so does another folder.`
-    return lookUp(checkReasons, reason) ?? reason
   }
 
   function sections(folders: Folder[]) {
@@ -423,7 +415,8 @@
     <ul>
       {#each review.toCheck as row (row)}
         {@const { folder, files, to_check } = row}
-        <li>{folder}: {files === null ? '' : `${fileCount(files)}. `}{checkText(to_check)}</li>
+        {@const why = lookUp(checkReasons, to_check.reason) ?? to_check.reason}
+        <li>{folder}: {files === null ? '' : `${fileCount(files)}. `}{why}</li>
       {/each}
     </ul>
   {/if}
@@ -455,6 +448,9 @@
                 {folders.length} folders are matched to this Show. An Episode in more than one selected
                 folder is added once.
               </p>
+              {#if group.kept === null}
+                <p>With Everything, Episodes found only in a folder you do not save are Wanted.</p>
+              {/if}
               {@render wanted(group, label(show))}
               <ul>
                 {#each folders as row (row.folder)}

@@ -98,7 +98,9 @@ The Admin opens **Library scan** on the home page to bring in the Shows already 
 
 The scan reads each folder in `library.tv` as one Show and saves nothing. It then lists what it found. No file is moved, renamed, changed or deleted, by the scan or by a save.
 
-A folder is matched when the TVDB id in its `tvshow.nfo` finds a Show on TMDB. Otherwise it is matched when exactly one TMDB Show has the folder's title, ignoring case and punctuation, and its year, as in `Show Name (2020)` or `show_name_2020`. Any other folder is listed under **To check** and is not saved. The same holds for two folders of one Show that has no Subscription yet.
+A folder is matched when the TVDB id in its `tvshow.nfo` finds a Show on TMDB. Otherwise it is matched when exactly one TMDB Show has the folder's title, ignoring case and punctuation, and its year, as in `Show Name (2020)` or `show_name_2020`. Any other folder is listed under **To check** and is not saved.
+
+Several folders of one Show are grouped, with one choice of Episodes wanted. Each folder is saved by itself, and an Episode in more than one saved folder is added once. With **Everything**, once one folder of the Show is saved, an aired Episode found only in a folder you do not save is Wanted and may be downloaded.
 
 The scan counts only files that end in `.mkv`, `.mp4`, `.avi`, `.m4v`, `.mov`, `.ts` or `.wmv`. Any other file is neither listed nor added. The scan also skips links, folders inside a Show folder whose name starts with a dot, and files whose name starts with `._`.
 
