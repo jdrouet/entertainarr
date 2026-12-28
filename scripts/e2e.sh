@@ -1247,6 +1247,13 @@ after=$(scan_state) || fail "scan: state after the second confirms"
 [ "$after" = "$before" ] || fail "a second confirm changed something: $(diff <(echo "$before") <(echo "$after") || true)"
 tree_after=$(scan_tree) || fail "scan: tree after the confirms"
 [ "$tree_after" = "$tree_before" ] || fail "a confirm changed the TV Library folder: $(diff <(echo "$tree_before") <(echo "$tree_after") || true)"
+# A saved folder keeps its Show without its nfo.
+mv "$dir/scan-tv/by_nfo/tvshow.nfo" "$dir/tvshow.nfo"
+rescanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$listed]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
+s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan without the nfo request"
+expect_status 200 "$s" "scan without the nfo"
+[ "$(cat "$dir/b")" = "$rescanned" ] || fail "scan without the nfo: unexpected body: $(cat "$dir/b")"
+mv "$dir/tvshow.nfo" "$dir/scan-tv/by_nfo/tvshow.nfo"
 stop
 paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}={p}" for i, s, n, p in sqlite3.connect(sys.argv[1]).execute("SELECT show_id, season, number, library_path FROM episodes WHERE library_path IS NOT NULL ORDER BY show_id, season, number")))' "$dir/scan.sqlite") || fail "scan: library_path query"
 range="$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"

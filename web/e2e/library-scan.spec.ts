@@ -172,7 +172,7 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   for (const text of [
     'Each folder in the TV Library folder is read as one Show. Links are not listed. No file is moved, renamed or changed.',
     'Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest.',
-    'With New Episodes only, Episodes that aired before today and have no file are Left out. With Everything, they are Wanted and searched for.',
+    'With New Episodes only, Episodes that aired before today and are not added to the Library are Left out. With Everything, they are Wanted and searched for.',
     'These folders are not saved. The next scan lists them again.',
   ])
     await expect(page.getByRole('paragraph').filter({ hasText: text })).toHaveText(text)

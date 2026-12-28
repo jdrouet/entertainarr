@@ -428,8 +428,8 @@
       you leave, the Shows already saved stay, and you can scan again for the rest.
     </p>
     <p>
-      With New Episodes only, Episodes that aired before today and have no file are Left out. With
-      Everything, they are Wanted and searched for.
+      With New Episodes only, Episodes that aired before today and are not added to the Library are
+      Left out. With Everything, they are Wanted and searched for.
     </p>
     <fieldset disabled={busy}>
       <legend><h3>Matched</h3></legend>

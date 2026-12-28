@@ -149,6 +149,18 @@ impl LibraryScanStore for FakeStore {
             .collect();
         Ok(Some(StoredShow { wanted, library }))
     }
+    async fn shows_with_files_under(&self, prefix: &str) -> Result<Vec<TmdbId>, Error> {
+        if self.fail {
+            return Err(Error::Store);
+        }
+        let paths = self.paths.lock().expect("lock");
+        let ids: BTreeSet<_> = paths
+            .iter()
+            .filter(|(_, path)| path.starts_with(prefix))
+            .map(|((id, ..), _)| *id)
+            .collect();
+        Ok(ids.into_iter().filter_map(TmdbId::new).collect())
+    }
     async fn save_scanned_show(
         &self,
         show: &Show,
@@ -244,6 +256,10 @@ impl ShowStore for FakeStore {
             return Err(Error::Store);
         }
         self.wanted_from.lock().expect("lock").remove(&id.get());
+        self.paths
+            .lock()
+            .expect("lock")
+            .retain(|(show, ..), _| *show != id.get());
         Ok(self.rows.lock().expect("lock").remove(&id.get()).is_some())
     }
     async fn wanted_episodes(&self, id: TmdbId) -> Result<Option<WantedEpisodes>, Error> {
