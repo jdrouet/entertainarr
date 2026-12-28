@@ -27,9 +27,20 @@
   let searches = 0
   let pending = $state(false)
 
+  // The last year of a folder name starts what is not the title, unless nothing is left before it.
+  function title(folder: string) {
+    const text = folder.replace(/\s/.test(folder) ? /_+/g : /[_.]+/g, ' ')
+    const trim = (s: string) => s.trimStart().replace(/[\s\-([{]+$/, '')
+    // Greedy, so this is the text before the last year.
+    const before = /^.*(?<![\p{L}\p{N}])(?=(?:19|20)\d\d(?![\p{L}\p{N}]))/su.exec(text)?.[0] ?? ''
+    return trim(before) || trim(text)
+  }
+
   // Reads `onclose` once: a late close of a replaced dialog must not close the new one.
   onMount(() => {
+    query = title(folder)
     dialog.showModal()
+    if (query) void search()
     return on(dialog, 'close', onclose)
   })
 
@@ -39,8 +50,7 @@
     return shared ? `${label(s)}, TMDB ${String(s.tmdb_id)}` : label(s)
   }
 
-  async function search(event: SubmitEvent) {
-    event.preventDefault()
+  async function search() {
     if (pending) return
     const n = ++searches
     const sent = query
@@ -90,7 +100,13 @@
 <dialog bind:this={dialog} aria-labelledby="show-picker-title">
   <h2 id="show-picker-title">Choose a Show for {folder}</h2>
   <p>{files}.</p>
-  <form role="search" onsubmit={search}>
+  <form
+    role="search"
+    onsubmit={(e) => {
+      e.preventDefault()
+      void search()
+    }}
+  >
     <label>
       Show name
       <!-- Not a search field: Chromium's first Escape would clear it instead of closing. -->
