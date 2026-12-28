@@ -1197,6 +1197,12 @@ confirm() {
   expect_status "$6" "$s" "confirm $2"
   [ "$(cat "$dir/b")" = "$7" ] || fail "confirm $2: unexpected body: $(cat "$dir/b")"
 }
+# preview <cookie> <files> <status> <body>
+preview() {
+  s=$(req POST /api/library-scan/preview -H "cookie: $1" -H "$json" -d "{\"tmdb_id\":7,\"folders\":[{\"folder\":\"unknown_2020\",\"files\":$2}]}") || fail "preview request"
+  expect_status "$3" "$s" "preview"
+  [ "$(cat "$dir/b")" = "$4" ] || fail "preview: unexpected body: $(cat "$dir/b")"
+}
 tree_before=$(scan_tree) || fail "scan: tree before"
 before=$(scan_state) || fail "scan: state before"
 s=$(req POST /api/library-scan -H "cookie: $dave_cookie" -H "$json") || fail "dave scan request"
@@ -1221,8 +1227,11 @@ mv "$dir/scan-tv.moved" "$dir/scan-tv"
 confirm "$dave_cookie" by_nfo 1 8 true 403 '{"error":"only the Admin may do this"}'
 confirm "$cookie" stub_show_2020 5 7 true 409 '{"error":"the Show folder has fewer files than at the scan","reason":"fewer_files"}'
 confirm "$cookie" ../library 1 7 true 409 '{"error":"the Show folder is missing","reason":"folder_missing"}'
+preview "$dave_cookie" 1 403 '{"error":"only the Admin may do this"}'
+preview "$cookie" 1 200 "{\"folders\":[{\"folder\":\"unknown_2020\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[]},\"to_check\":null}]}"
+preview "$cookie" 2 409 '{"error":"the Show folder has fewer files than at the scan","reason":"fewer_files","folder":"unknown_2020"}'
 after=$(scan_state) || fail "scan: state after"
-[ "$after" = "$before" ] || fail "the scan or a refused confirm changed something: $(diff <(echo "$before") <(echo "$after") || true)"
+[ "$after" = "$before" ] || fail "the scan, a preview or a refused confirm changed something: $(diff <(echo "$before") <(echo "$after") || true)"
 
 adds=$(curl -sf --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the confirms"
 queries=$(prowlarr_queries) || fail "indexer log before the confirms"
