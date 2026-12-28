@@ -7,14 +7,16 @@
   let {
     folder,
     files,
+    current,
     poster,
     preview,
     onclose,
   }: {
     folder: string
     files: string
+    current: { show: Show; new_episodes_only: boolean | null } | null
     poster: Snippet<[Show]>
-    preview: (show: Show) => Promise<(() => void) | string | null>
+    preview: (show: Show) => Promise<((name: string) => void) | string | null>
     onclose: () => void
   } = $props()
 
@@ -44,9 +46,10 @@
     return on(dialog, 'close', onclose)
   })
 
-  // Two results can share a label; their TMDB ids tell them apart.
+  // Two Shows can share a label; their TMDB ids tell them apart.
   function name(s: Show) {
-    const shared = results.filter((r) => label(r) === label(s)).length > 1
+    const offered = current ? [...results, current.show] : results
+    const shared = offered.some((o) => o.tmdb_id !== s.tmdb_id && label(o) === label(s))
     return shared ? `${label(s)}, TMDB ${String(s.tmdb_id)}` : label(s)
   }
 
@@ -78,7 +81,8 @@
     if (pending) return
     pending = true
     error = ''
-    status = `Reading the files for ${label(show)}.`
+    const chosen = name(show)
+    status = `Reading the files for ${chosen}.`
     // Each opening has its own element, so a late answer finds this one closed.
     const shown = dialog
     void showMessages()
@@ -92,14 +96,19 @@
     } else {
       // Closed first: the focus goes back while the button that opened it still exists.
       shown.close()
-      answer()
+      answer(chosen)
     }
   }
 </script>
 
 <dialog bind:this={dialog} aria-labelledby="show-picker-title">
   <h2 id="show-picker-title">Choose a Show for {folder}</h2>
-  <p>{files}.</p>
+  <p>{files}.{current ? ` Now matched to ${name(current.show)}.` : ''}</p>
+  {#if current && current.new_episodes_only !== null}
+    <p>
+      {name(current.show)} stays subscribed, and its Episodes already in the Library stay there.
+    </p>
+  {/if}
   <form
     role="search"
     onsubmit={(e) => {
@@ -133,14 +142,18 @@
         <li>
           {@render poster(s)}
           {name(s)}
-          <button
-            type="button"
-            aria-label="Choose {name(s)}"
-            aria-disabled={pending ? 'true' : undefined}
-            onclick={() => choose(s)}
-          >
-            Choose
-          </button>
+          {#if s.tmdb_id === current?.show.tmdb_id}
+            Current Show
+          {:else}
+            <button
+              type="button"
+              aria-label="Choose {name(s)}"
+              aria-disabled={pending ? 'true' : undefined}
+              onclick={() => choose(s)}
+            >
+              Choose
+            </button>
+          {/if}
         </li>
       {/each}
     </ul>
