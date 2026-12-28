@@ -42,7 +42,15 @@ fieldset  legend > h3 "Matched"
           summary  2 files not fully used in fallout_2024
           ul  li  S01/Fallout 2024 - S01E01 - The End.mp4: extra file for S01E01.
               li  trailer.mp4: no season and Episode number.
-    li  [poster] Severance (2022)                              <- a Show with two or more folders: a group
+    li  [poster] Paper Moons (2020)                            <- a Show with two or more folders: a group
+        p  2 folders are matched to this Show. An Episode in more than one selected folder is added once.
+        p  With Everything, Episodes found only in a folder you do not save are Wanted.
+        label Episodes wanted [select: New Episodes only | Everything]
+        ul  li  label [x] Paper Moons (2020) from Paper Moons (2020)
+                p  3 files. 3 Episodes will be added to the Library.
+            li  label [x] Paper Moons (2020) from paper_moons_2020
+                p  1 file. 1 Episode will be added to the Library.
+    li  [poster] Severance (2022)                              <- a group already subscribed to
         p  2 folders are matched to this Show. An Episode in more than one selected folder is added once.
         p  Already subscribed. It keeps its choice: Everything.
         ul  li  label [x] Severance (2022) from Severance (2022)
@@ -94,8 +102,9 @@ A closed native `<details>` per folder, only when it has listed files. Folders u
 
 ## Two folders for one Show
 
-- **Not subscribed to:** neither folder is matched. Both are in To check with `Matches Fallout (2024), and so does another folder.` Nothing is saved for either until #305.
-- **Already subscribed to:** the folders form a group, and each is saved by itself, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. The review counts an Episode to add that is in both folders once, in the folder whose file the scan chose, and lists the other file as `extra`. A save reads one folder at a time, so the first folder saved gets the Episode and its file is recorded, even a file the review listed as `extra`. The Episode is in the Library either way, and the report gives the real counts, which can be split differently between the folders. Clearing a checkbox does not recount the review.
+The folders of one Show form one group, subscribed to or not, and each is saved by itself, because saving only adds files. This case is usual: an Import files new Episodes in `Fallout (2024)` beside an existing `fallout_2024`. A Show not subscribed to has one choice, sent with each folder, and the first folder saved sets it. The review counts an Episode to add that is in both folders once, in the folder whose file the scan chose, and lists the other file as `extra`. A save reads one folder at a time, so the first folder saved gets the Episode and its file is recorded, even a sample or a file the review listed as `extra`. Later scans keep the recorded file as the one used and list the other as extra. The Episode is in the Library either way, and the report gives the real counts, which can be split differently between the folders. Clearing a checkbox does not recount the review.
+
+With Everything, an aired Episode is Wanted when it is not in the Library. So once one folder is saved, an aired Episode found only in a folder that is not saved, or not saved yet, is Wanted and may be downloaded, unless it is in the Library already. The page says so before the save, in a group not subscribed to. After the save, the report says it only for a folder that was selected and not saved (see "Save states"). With New Episodes only, such an Episode is Left out if it aired before the day the Show was subscribed to. A new scan lists it as an addition again, and saving that folder then adds it.
 
 ## Scan states
 
@@ -113,7 +122,7 @@ A closed native `<details>` per folder, only when it has listed files. Folders u
 
 An alert clears the status, and focus stays on the scan button. One unreadable folder or malformed `tvshow.nfo` does not fail the scan.
 
-To check reasons, after `<folder>: <n> files. `: `no_match` → `No certain match on TMDB.`; `two_folders` → the text above; `bad_name` → `Its name cannot be read.` For `unreadable` the count is unknown, so the row is `<folder>: This folder cannot be read.` An unknown reason shows the raw code.
+To check reasons, after `<folder>: <n> files. `: `no_match` → `No certain match on TMDB.`; `bad_name` → `Its name cannot be read.` For `unreadable` the count is unknown, so the row is `<folder>: This folder cannot be read.` An unknown reason shows the raw code.
 
 ## Save states
 
@@ -166,7 +175,7 @@ Fields only. The architect names and shapes them.
 
 - **Scan, per folder:** folder name; file count (null when unreadable); outcome (matched or to check).
   - Matched: TMDB id, title, first-air year, poster URL; current choice (null when not subscribed to); number of Episodes that would be added; listed files, each with path relative to the folder, reason, Episodes (season, number; at most 20 that are not on TMDB) and how many more there are.
-  - To check: reason; for `two_folders`, the Show's title and year.
+  - To check: reason.
 - **Scan refused:** reason.
 - **Save sends:** folder name, file count shown, TMDB id shown, and the choice, which is absent for a Show shown as already subscribed to.
 - **Save answers:** number of Episodes added and the Show's choice after the save; or a refusal reason.
@@ -191,7 +200,7 @@ Fields only. The architect names and shapes them.
 2. After a scan, every folder that is not a link is in exactly one of Matched, Nothing to add and To check, with its file count unless it cannot be read. No save request is sent.
 3. Every folder under Matched is checked and shows the title, year and folder; the poster is shown once per Show. A Show not subscribed to has one select, which reads `New Episodes only`. A subscribed Show shows its kept choice and no select.
 4. Each listed-file reason shows its text. A response with 5,000 listed files in one folder renders one closed `<details>`, and Save selected Shows is still reachable by keyboard.
-5. Two folders for one Show follow the section above: subscribed to, they form one group in one section; not subscribed to, both are under To check.
+5. Two folders for one Show follow the section above: they form one group in one section; not subscribed to, the group has one choice and says what Everything does to a folder not saved.
 6. Save sends one request at a time, in page order, only for checked folders, with the folder, the file count, the TMDB id and the choice shown for its Show. During the run the rows are disabled, and both buttons are `aria-disabled` and ignore clicks.
 7. One refused row among several leaves the others saved. The report lists it under Not saved with its reason, followed by the sentence of "Save states" when a folder of the same Show was saved with Everything, and focus is on the Report h2.
 8. A 401 during a run sends no further request and opens the sign-in page. A 403 sends no further request and lists the unsent rows as not saved.

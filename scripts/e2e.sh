@@ -1158,9 +1158,10 @@ config=
 
 # The Library scan runs on its own database and TV Library folder, and writes nothing. Confirming a
 # folder saves its Show and leaves the files alone.
-mkdir -p "$dir/scan-tv/stub_show_2020/S01" "$dir/scan-tv/by_nfo/S01" "$dir/scan-tv/unknown_2020"
+mkdir -p "$dir/scan-tv/stub_show_2020/S01" "$dir/scan-tv/by_nfo/S01" "$dir/scan-tv/unknown_2020" "$dir/scan-tv/Stub Show (2020)"
 for f in "S01E01 - Pilot.mkv" "S01E01 - Pilot.mp4" "S01E09.mkv"; do echo video >"$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - $f"; done
 echo video >"$dir/scan-tv/stub_show_2020/S01/trailer.mkv"
+echo video >"$dir/scan-tv/Stub Show (2020)/Stub Show - S01E02.mkv"
 echo '<tvshow><uniqueid type="tvdb">90001</uniqueid></tvshow>' >"$dir/scan-tv/by_nfo/tvshow.nfo"
 echo video >"$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"
 echo video >"$dir/scan-tv/unknown_2020/Unknown - S01E01.mkv"
@@ -1203,7 +1204,7 @@ expect_status 403 "$s" "dave scan"
 [ "$(cat "$dir/b")" = '{"error":"only the Admin may do this"}' ] || fail "dave scan: unexpected body: $(cat "$dir/b")"
 other='{"tmdb_id":8,"title":"Stub Other","first_air_year":2019,"poster_url":null}'
 listed='{"path":"S01/Stub Show 2020 - S01E01 - Pilot.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0},{"path":"S01/Stub Show 2020 - S01E09.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":9}],"more":0},{"path":"S01/trailer.mkv","reason":"no_number","episodes":[],"more":0}'
-scanned="{\"folders\":[{\"folder\":\"by_nfo\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":null,\"episodes_to_add\":2,\"listed\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$listed]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\",\"show\":null}}]}"
+scanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":null,\"episodes_to_add\":2,\"listed\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$listed]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan request"
 expect_status 200 "$s" "scan"
 [ "$(cat "$dir/b")" = "$scanned" ] || fail "scan: unexpected body: $(cat "$dir/b")"
@@ -1227,8 +1228,10 @@ adds=$(curl -sf --max-time 5 "http://$dstub/stub/adds") || fail "adds request be
 queries=$(prowlarr_queries) || fail "indexer log before the confirms"
 confirm "$cookie" by_nfo 1 8 true 200 '{"episodes_added":2,"new_episodes_only":true}'
 confirm "$cookie" stub_show_2020 4 7 false 200 '{"episodes_added":1,"new_episodes_only":false}'
+# A later folder of the Show keeps the first choice.
+confirm "$cookie" "Stub Show (2020)" 1 7 true 200 '{"episodes_added":1,"new_episodes_only":false}'
 episodes_8='[{"season":1,"number":1,"title":"First","air_date":"2019-03-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Second","air_date":"2019-03-08","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Third","air_date":"2019-03-15","status":"left_out","download":null,"watched":false,"next":false}]'
-episodes_7='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"not_aired","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":null,"watched":false,"next":false}]'
+episodes_7='[{"season":1,"number":1,"title":"Pilot","air_date":"2020-05-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":2,"title":"Future","air_date":"2099-01-01","status":"library","download":null,"watched":false,"next":false},{"season":1,"number":3,"title":"Undated","air_date":null,"status":"not_aired","download":null,"watched":false,"next":false},{"season":2,"number":1,"title":"Return","air_date":"2021-05-01","status":"wanted","download":null,"watched":false,"next":false}]'
 for id in 8 7; do
   want=episodes_$id
   s=$(req GET "/api/subscriptions/$id/episodes" -H "cookie: $cookie") || fail "confirmed Show $id: episodes request"
@@ -1247,7 +1250,7 @@ tree_after=$(scan_tree) || fail "scan: tree after the confirms"
 stop
 paths=$(python3 -I -c 'import sqlite3,sys; print("|".join(f"{i}:{s}x{n}={p}" for i, s, n, p in sqlite3.connect(sys.argv[1]).execute("SELECT show_id, season, number, library_path FROM episodes WHERE library_path IS NOT NULL ORDER BY show_id, season, number")))' "$dir/scan.sqlite") || fail "scan: library_path query"
 range="$dir/scan-tv/by_nfo/S01/Stub Other - S01E01-E02.mkv"
-[ "$paths" = "7:1x1=$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - S01E01 - Pilot.mkv|8:1x1=$range|8:1x2=$range" ] || fail "scan: unexpected library_path rows: $paths"
+[ "$paths" = "7:1x1=$dir/scan-tv/stub_show_2020/S01/Stub Show 2020 - S01E01 - Pilot.mkv|7:1x2=$dir/scan-tv/Stub Show (2020)/Stub Show - S01E02.mkv|8:1x1=$range|8:1x2=$range" ] || fail "scan: unexpected library_path rows: $paths"
 # An overdue search runs once at start. It takes the Shows by title, so Stub Other is done before Stub
 # Show's S02E01 settles.
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute("UPDATE schedule SET last_run=last_run-61 WHERE job=?",(sys.argv[2],)).rowcount; c.commit(); sys.exit(n!=1)' "$dir/scan.sqlite" search || fail "the scan start did not record the search schedule"

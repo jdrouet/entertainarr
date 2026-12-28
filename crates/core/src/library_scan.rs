@@ -423,8 +423,6 @@ pub enum ToCheck {
     Unreadable,
     /// The folder name is not UTF-8.
     BadName,
-    /// This and another folder match the same Show, which is not subscribed to.
-    TwoFolders(ShowSummary),
 }
 
 /// What a scan found for one Show folder.
@@ -633,31 +631,23 @@ where
         folders: Vec<(&str, ShowFolder)>,
     ) -> Result<Vec<ScannedFolder>, Error> {
         let stored = self.store.stored_show(show.summary.id).await?;
-        let outcomes: Vec<_> = if stored.is_none() && folders.len() > 1 {
-            let reason = ToCheck::TwoFolders(show.summary.clone());
-            vec![FolderOutcome::ToCheck(reason); folders.len()]
-        } else {
-            let library = stored.as_ref().map_or(&[][..], |s| &s.library);
-            let group: Vec<_> = folders
-                .iter()
-                .map(|(name, folder)| (*name, folder))
-                .collect();
-            choose_files(&self.library, &group, &show, library)
-                .into_iter()
-                .map(|chosen| FolderOutcome::Matched {
+        let library = stored.as_ref().map_or(&[][..], |s| &s.library);
+        let group: Vec<_> = folders
+            .iter()
+            .map(|(name, folder)| (*name, folder))
+            .collect();
+        let chosen = choose_files(&self.library, &group, &show, library);
+        let rows = folders.iter().zip(chosen);
+        Ok(rows
+            .map(|((name, folder), chosen)| ScannedFolder {
+                name: (*name).to_owned(),
+                files: Some(video_count(folder)),
+                outcome: FolderOutcome::Matched {
                     show: show.summary.clone(),
                     wanted: stored.as_ref().map(|s| s.wanted),
                     to_add: chosen.add.len(),
                     listed: chosen.listed,
-                })
-                .collect()
-        };
-        let rows = folders.iter().zip(outcomes);
-        Ok(rows
-            .map(|((name, folder), outcome)| ScannedFolder {
-                name: (*name).to_owned(),
-                files: Some(video_count(folder)),
-                outcome,
+                },
             })
             .collect())
     }
@@ -1317,50 +1307,133 @@ mod tests {
         }
     }
 
+    fn matched_row(
+        show: ShowSummary,
+        wanted: Option<WantedEpisodes>,
+        name: &str,
+        files: usize,
+        to_add: usize,
+        listed: Vec<ListedFile>,
+    ) -> ScannedFolder {
+        ScannedFolder {
+            name: name.to_owned(),
+            files: Some(files),
+            outcome: FolderOutcome::Matched {
+                show,
+                wanted,
+                to_add,
+                listed,
+            },
+        }
+    }
+
+    /// A row of Fallout as scanned with no Subscription.
+    fn fallout_row(
+        name: &str,
+        files: usize,
+        to_add: usize,
+        listed: Vec<ListedFile>,
+    ) -> ScannedFolder {
+        let fallout = summary(8, "Fallout", "2024-04-10");
+        matched_row(fallout, None, name, files, to_add, listed)
+    }
+
+    fn pilot_is_extra() -> Vec<ListedFile> {
+        vec![entry("S01E01.mkv", FileIssue::Extra, &[(1, 1)])]
+    }
+
     #[test]
-    fn two_folders_for_an_unsubscribed_show_are_to_check() {
-        let two = || Err(ToCheck::TwoFolders(summary(8, "Fallout", "2024-04-10")));
+    fn folders_of_an_unsubscribed_show_are_matched() {
         let first = ("Fallout (2024)", holding(0, &["S01E01.mkv"]));
         let second = ("fallout_2024", holding(0, &["S01E01.mkv", "S01E02.mkv"]));
-        let third = ("Fallout_2024", holding(0, &[]));
+        let third = ("Fallout_2024", holding(0, &["S01E03.mkv"]));
+        let scanned = |folders| scan(&metadata(), &FakeStore::default(), &folders, &admin());
+        let one = fallout_row("Fallout (2024)", 1, 1, vec![]);
+        let two = fallout_row("fallout_2024", 2, 1, pilot_is_extra());
+        let three = fallout_row("Fallout_2024", 1, 1, vec![]);
 
-        let got = seen(&metadata(), &folders([first.clone(), second.clone()]));
-        let mut expected = row("Fallout (2024)", 1, two());
-        expected.extend(row("fallout_2024", 2, two()));
-        assert_eq!(got, expected);
+        let got = scanned(folders([first.clone(), second.clone()]));
+        assert_eq!(got, Ok(vec![one.clone(), two.clone()]));
 
-        let got = seen(&metadata(), &folders([first.clone(), second, third]));
-        expected.insert(1, (String::from("Fallout_2024"), Some(0), two()));
-        assert_eq!(got, expected);
+        let got = scanned(folders([first.clone(), second, third]));
+        assert_eq!(got, Ok(vec![one.clone(), three, two]));
 
-        let got = seen(&metadata(), &folders([first]));
-        assert_eq!(got, row("Fallout (2024)", 1, Ok(8)));
+        let got = scanned(folders([first]));
+        assert_eq!(got, Ok(vec![one]));
     }
 
     #[test]
     fn folders_are_grouped_by_show_however_matched() {
-        let two = || Err(ToCheck::TwoFolders(summary(8, "Fallout", "2024-04-10")));
         let folders = folders([
-            ("Vault", holding(80, &[])),
-            ("fallout_2024", holding(0, &[])),
+            ("Vault", holding(80, &["S01E01.mkv"])),
+            ("fallout_2024", holding(0, &["S01E01.mkv"])),
         ]);
-        let mut expected = row("Vault", 0, two());
-        expected.extend(row("fallout_2024", 0, two()));
-        assert_eq!(seen(&metadata(), &folders), expected);
+        let expected = vec![
+            fallout_row("Vault", 1, 1, vec![]),
+            fallout_row("fallout_2024", 1, 0, pilot_is_extra()),
+        ];
+        let got = scan(&metadata(), &FakeStore::default(), &folders, &admin());
+        assert_eq!(got, Ok(expected));
     }
 
     #[test]
     fn a_folder_of_another_show_stays_out_of_the_group() {
-        let two = || Err(ToCheck::TwoFolders(summary(8, "Fallout", "2024-04-10")));
         let folders = folders([
-            ("Fallout (2024)", holding(0, &[])),
-            ("The Wire (2002)", holding(0, &[])),
-            ("fallout_2024", holding(0, &[])),
+            ("Fallout (2024)", holding(0, &["S01E01.mkv"])),
+            ("The Wire (2002)", holding(0, &["S01E01.mkv"])),
+            ("fallout_2024", holding(0, &["S01E01.mkv"])),
         ]);
-        let mut expected = row("Fallout (2024)", 0, two());
-        expected.extend(row("The Wire (2002)", 0, Ok(7)));
-        expected.extend(row("fallout_2024", 0, two()));
-        assert_eq!(seen(&metadata(), &folders), expected);
+        let wire = summary(7, "The Wire", "2002-06-02");
+        let expected = vec![
+            fallout_row("Fallout (2024)", 1, 1, vec![]),
+            matched_row(wire, None, "The Wire (2002)", 1, 1, vec![]),
+            fallout_row("fallout_2024", 1, 0, pilot_is_extra()),
+        ];
+        let got = scan(&metadata(), &FakeStore::default(), &folders, &admin());
+        assert_eq!(got, Ok(expected));
+    }
+
+    #[test]
+    fn saving_the_folders_of_a_show_in_either_order_adds_the_previewed_episodes() {
+        let (full, sample) = ("fallout_2024", "Fallout (2024)");
+        let folders = folders([
+            (sample, holding(0, &["Sample/S01E01.mkv", "S01E02.mkv"])),
+            (full, holding(0, &["S01E01.mkv", "S01E03.mkv"])),
+        ]);
+        let extra = entry("Sample/S01E01.mkv", FileIssue::Extra, &[(1, 1)]);
+        let expected = vec![
+            fallout_row(sample, 2, 1, vec![extra]),
+            fallout_row(full, 2, 2, vec![]),
+        ];
+        let got = scan(&metadata(), &FakeStore::default(), &folders, &admin());
+        assert_eq!(got, Ok(expected));
+
+        let save = |store: &FakeStore, name| {
+            let request = request(name, 2, 8, Some(false));
+            confirm(&metadata(), store, &folders, &request).map(|saved| saved.added)
+        };
+        let path = |file: &str| format!("/data/tv/{file}");
+        let sample_pilot = (1, 1, path("Fallout (2024)/Sample/S01E01.mkv"));
+        let full_pilot = (1, 1, path("fallout_2024/S01E01.mkv"));
+        let second = (1, 2, path("Fallout (2024)/S01E02.mkv"));
+        let third = (1, 3, path("fallout_2024/S01E03.mkv"));
+        for (order, pilot) in [
+            ([sample, full], &sample_pilot),
+            ([full, sample], &full_pilot),
+        ] {
+            let store = FakeStore::default();
+            assert_eq!(order.map(|name| save(&store, name)), [Ok(2), Ok(1)]);
+            let all = [pilot.clone(), second.clone(), third.clone()];
+            assert_eq!(paths(&store), all, "{order:?}");
+        }
+        for (name, own) in [
+            (sample, [sample_pilot, second]),
+            (full, [full_pilot, third]),
+        ] {
+            let store = FakeStore::default();
+            assert_eq!(save(&store, name), Ok(2), "{name}");
+            assert_eq!(paths(&store), own, "{name}");
+        }
     }
 
     fn airing() -> WantedEpisodes {
@@ -1376,16 +1449,8 @@ mod tests {
 
     /// A row of The Wire as scanned with `subscribed_airing`.
     fn wire_row(name: &str, files: usize, to_add: usize, listed: Vec<ListedFile>) -> ScannedFolder {
-        ScannedFolder {
-            name: name.to_owned(),
-            files: Some(files),
-            outcome: FolderOutcome::Matched {
-                show: summary(7, "The Wire", "2002-06-02"),
-                wanted: Some(airing()),
-                to_add,
-                listed,
-            },
-        }
+        let wire = summary(7, "The Wire", "2002-06-02");
+        matched_row(wire, Some(airing()), name, files, to_add, listed)
     }
 
     #[test]

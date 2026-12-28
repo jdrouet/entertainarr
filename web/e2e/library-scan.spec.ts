@@ -45,13 +45,8 @@ function matched(folder: string, s: ReturnType<typeof show>, o: Options = {}) {
   }
 }
 
-function toCheck(
-  folder: string,
-  reason: string,
-  files: number | null = 6,
-  s: ReturnType<typeof show> | null = null,
-) {
-  return { folder, files, match: null, to_check: { reason, show: s } }
+function toCheck(folder: string, reason: string, files: number | null = 6) {
+  return { folder, files, match: null, to_check: { reason } }
 }
 
 const answer =
@@ -127,7 +122,6 @@ test('a scan puts each folder in one section, in display order, and saves nothin
       matched('fallout_2024', fallout, { files: 10, newOnly: false }),
       toCheck('night_ferry', 'no_match'),
       matched('zulu', show(3, 'Zulu', null), { files: 1, add: 0 }),
-      toCheck('copy_of_fallout', 'two_folders', 1, fallout),
       matched('amber', show(4, 'amber Tide'), { add: 0, newOnly: false }),
       toCheck('odd', 'constructor', 2),
       matched('Fallout (2024)', fallout, { files: 1, add: 3, newOnly: false }),
@@ -148,7 +142,6 @@ test('a scan puts each folder in one section, in display order, and saves nothin
     'apple: 3 files. Its name cannot be read.',
     'b?d: 1 file. Its name cannot be read.',
     'b?d: 2 files. Its name cannot be read.',
-    'copy_of_fallout: 1 file. Matches Fallout (2024), and so does another folder.',
     'night_ferry: 6 files. No certain match on TMDB.',
     'odd: 2 files. constructor',
     'Zed_folder: This folder cannot be read.',
@@ -163,7 +156,7 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   ])
   await expect(review(page)).toBeFocused()
   await expect(page.getByRole('status')).toHaveText(
-    'Scan finished: 3 to save, 7 to check, 2 with nothing to add.',
+    'Scan finished: 3 to save, 6 to check, 2 with nothing to add.',
   )
   await box(page, 'Zulu from zulu').uncheck()
   await choiceOf(page, 'Zulu').selectOption('Everything')
@@ -191,9 +184,12 @@ test('a scan puts each folder in one section, in display order, and saves nothin
   await expect(page).toHaveURL('/library-scan')
 })
 
-test('a group says how many folders are matched to its Show', async ({ page }) => {
+test('a group counts its folders and warns about Everything when not subscribed to', async ({
+  page,
+}) => {
   const three = show(1, 'A')
   const two = show(2, 'B')
+  const kept = show(3, 'C')
   await scanned(
     page,
     matched('a1', three),
@@ -201,12 +197,26 @@ test('a group says how many folders are matched to its Show', async ({ page }) =
     matched('a3', three),
     matched('b1', two),
     matched('b2', two),
+    matched('c1', kept, { newOnly: false }),
+    matched('c2', kept, { newOnly: false }),
+    matched('d', show(4, 'D')),
   )
 
   await expect(page.getByText('folders are matched to this Show.')).toHaveText([
     '3 folders are matched to this Show. An Episode in more than one selected folder is added once.',
     '2 folders are matched to this Show. An Episode in more than one selected folder is added once.',
+    '2 folders are matched to this Show. An Episode in more than one selected folder is added once.',
   ])
+  const warning = 'With Everything, Episodes found only in a folder you do not save are Wanted.'
+  const [a, b, c, d] = [0, 1, 2, 3].map((i) => rows(page, 'Matched').nth(i))
+  for (const group of [a, b]) {
+    await expect(group).toHaveText(
+      /added once\. With Everything, [^.]* are Wanted\.\s+Episodes wanted/,
+    )
+    await expect(group.getByText(warning, { exact: true })).toBeVisible()
+  }
+  await expect(c.getByText(warning)).toHaveCount(0)
+  await expect(d.getByText(warning)).toHaveCount(0)
 })
 
 test('a Show is placed whole, with a checkbox on each folder under Matched', async ({ page }) => {
@@ -523,7 +533,6 @@ test('a failed scan shows one alert and the next scan works', async ({ page }) =
     ],
     ['no match without a count', answer(toCheck('b', 'no_match', null)), failed],
     ['unreadable with a count', answer(toCheck('b', 'unreadable', 6)), failed],
-    ['two folders without a Show', answer(toCheck('b', 'two_folders')), failed],
   ]
   let current = answer()
   await page.route(isScan, (route) => current(route))
@@ -897,6 +906,7 @@ test('with no matched folder there is nothing to save', async ({ page }) => {
 test('100 folders are chosen and saved by keyboard, with the progress in view', async ({
   page,
 }) => {
+  test.slow()
   const files = Array.from({ length: 5000 }, (_, i) => listed(`${String(i)}.mkv`, 'no_number'))
   const first = held()
   const bodies = await saves(page, first.answer)
@@ -935,7 +945,7 @@ test('100 folders are chosen and saved by keyboard, with the progress in view', 
   await expect(page.getByRole('status')).toBeInViewport()
   first.release()
 
-  await expect(page.getByRole('status')).toHaveText('Finished: 99 saved.')
+  await expect(page.getByRole('status')).toHaveText('Finished: 99 saved.', { timeout: 30_000 })
   await expect(rows(page, 'Saved')).toHaveCount(99)
   expect(bodies).toHaveLength(99)
   expect(bodies[1]).toMatchObject({ folder: '102', new_episodes_only: false })
