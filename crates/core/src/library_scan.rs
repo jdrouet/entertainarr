@@ -138,7 +138,8 @@ fn digits(text: &str) -> Option<(&str, &str)> {
     (end > 0).then(|| text.split_at(end))
 }
 
-/// Why a Library scan, or the confirmation of one Show folder, was refused. No text names a path.
+/// Why a Library scan, a preview or the confirmation of one Show folder was refused. No text names
+/// a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ScanRefusal {
     #[error("the TV Library folder is missing")]
@@ -538,6 +539,41 @@ where
         Ok(rows)
     }
 
+    /// The rows a scan would give for the named folders if they were all of one Show, in the order
+    /// of the request. Each folder comes with the number of videos the page showed. Writes nothing.
+    ///
+    /// # Errors
+    /// `Forbidden` for a User, before anything is read. [`Error::FolderRefused`] if a folder is
+    /// missing or unreadable or holds fewer videos than shown, [`Error::ScanRefused`] if the TV
+    /// Library folder is missing or unreadable. `UnknownShow` if TMDB lacks the Show, or a metadata
+    /// or store error.
+    pub async fn preview(
+        &self,
+        by: &Principal,
+        show: TmdbId,
+        folders: &[(&str, usize)],
+    ) -> Result<Vec<ScannedFolder>, Error> {
+        by.authorize_admin()?;
+        let mut read = Vec::with_capacity(folders.len());
+        for &(name, files_seen) in folders {
+            let folder = self.read_seen(name, files_seen).await;
+            let folder = folder.map_err(|error| match error {
+                Error::ScanRefused(
+                    refusal @ (ScanRefusal::FolderMissing
+                    | ScanRefusal::FolderUnreadable
+                    | ScanRefusal::FewerFiles),
+                ) => Error::FolderRefused {
+                    folder: name.to_owned(),
+                    refusal,
+                },
+                error => error,
+            })?;
+            read.push((name, folder));
+        }
+        let show = self.metadata.show(show).await?;
+        self.matched(show.ok_or(Error::UnknownShow)?, read).await
+    }
+
     /// Saves the Show of one scanned folder, from the files it holds now.
     ///
     /// # Errors
@@ -553,11 +589,6 @@ where
     ) -> Result<SavedShow, Error> {
         by.authorize_admin()?;
         let name = request.folder;
-        // The folder port joins the name to its root as it is, so nothing else may get through.
-        let part = Path::new(name).components().next();
-        if part != Some(Component::Normal(OsStr::new(name))) {
-            return Err(Error::ScanRefused(ScanRefusal::FolderMissing));
-        }
         let wanted = match request.new_episodes_only {
             Some(true) => {
                 let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
@@ -566,10 +597,7 @@ where
             Some(false) => Some(WantedEpisodes::Everything),
             None => None,
         };
-        let folder = self.folders.read(OsStr::new(name)).await?;
-        if video_count(&folder) < request.files_seen {
-            return Err(Error::ScanRefused(ScanRefusal::FewerFiles));
-        }
+        let folder = self.read_seen(name, request.files_seen).await?;
         let show = if request.picked {
             let show = self.metadata.show(request.show).await?;
             show.map(without_specials).ok_or(Error::UnknownShow)?
@@ -588,6 +616,20 @@ where
             .save_scanned_show(&show, &add, wanted)
             .await?
             .ok_or(Error::ScanRefused(ScanRefusal::NotSubscribed))
+    }
+
+    /// The named folder, if it holds at least the videos the page showed.
+    async fn read_seen(&self, name: &str, files_seen: usize) -> Result<ShowFolder, Error> {
+        // The folder port joins the name to its root as it is, so nothing else may get through.
+        let part = Path::new(name).components().next();
+        if part != Some(Component::Normal(OsStr::new(name))) {
+            return Err(Error::ScanRefused(ScanRefusal::FolderMissing));
+        }
+        let folder = self.folders.read(OsStr::new(name)).await?;
+        if video_count(&folder) < files_seen {
+            return Err(Error::ScanRefused(ScanRefusal::FewerFiles));
+        }
+        Ok(folder)
     }
 
     /// The folder with its Show, or its row when it has none.
@@ -1093,6 +1135,19 @@ mod tests {
     ) -> Result<SavedShow, String> {
         let scan = library_scan(metadata, store, folders);
         block_on(scan.confirm(&admin(), request)).map_err(|error| error.to_string())
+    }
+
+    /// Previews as the Admin.
+    fn preview(
+        metadata: &FakeMetadata,
+        store: &FakeStore,
+        folders: &FakeFolders,
+        show: u32,
+        seen: &[(&str, usize)],
+    ) -> Result<Vec<ScannedFolder>, String> {
+        let scan = library_scan(metadata, store, folders);
+        let show = TmdbId::new(show).expect("id");
+        block_on(scan.preview(&admin(), show, seen)).map_err(|error| format!("{error:?}"))
     }
 
     fn request(
@@ -1957,5 +2012,114 @@ mod tests {
                 "{picked} {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_preview_gives_the_rows_of_a_scan_and_writes_nothing() {
+        let wire = folders([
+            ("The Wire (2002)", holding(0, &["S01E03.mkv"])),
+            ("the_wire_2002", holding(0, &["S01E02.mkv", "S01E03.mkv"])),
+        ]);
+        let extra = vec![entry("S01E03.mkv", FileIssue::Extra, &[(1, 3)])];
+        let wire_rows = vec![
+            wire_row("The Wire (2002)", 1, 1, vec![]),
+            wire_row("the_wire_2002", 2, 0, extra),
+        ];
+        let fallout = folders([
+            ("Fallout (2024)", holding(0, &["S01E01.mkv"])),
+            ("fallout_2024", holding(0, &["S01E01.mkv"])),
+        ]);
+        let fallout_rows = vec![
+            fallout_row("Fallout (2024)", 1, 1, vec![]),
+            fallout_row("fallout_2024", 1, 0, pilot_is_extra()),
+        ];
+        let wire_seen = [("The Wire (2002)", 1), ("the_wire_2002", 2)];
+        let fallout_seen = [("Fallout (2024)", 1), ("fallout_2024", 1)];
+        for (folders, store, show, seen, expected) in [
+            (wire, subscribed_airing(), 7, wire_seen, wire_rows),
+            (fallout, FakeStore::default(), 8, fallout_seen, fallout_rows),
+        ] {
+            let before = state(&store);
+            let got = preview(&metadata(), &store, &folders, show, &seen);
+            assert_eq!(got, Ok(expected.clone()), "{show}");
+            assert_eq!(log(&store), [""; 0], "{show}");
+            assert_eq!(state(&store), before, "{show}");
+            let got = scan(&metadata(), &store, &folders, &admin());
+            assert_eq!(got, Ok(expected), "{show}");
+        }
+    }
+
+    #[test]
+    fn a_preview_takes_a_folder_that_the_scan_matches_to_nothing_or_to_another_show() {
+        for name in ["Nothing_1999", "fallout_2024", ".hack_sign_2002"] {
+            for files_seen in [1, 2] {
+                let folders = folders([(name, holding(0, &["S01E01.mkv", "S01E02.mkv"]))]);
+                let metadata = metadata();
+                let store = FakeStore::default();
+                let got = preview(&metadata, &store, &folders, 7, &[(name, files_seen)]);
+                let got = got.map(outcomes);
+                assert_eq!(got, Ok(row(name, 2, Ok(7))), "{name} {files_seen}");
+                assert_eq!(asked(&metadata), [], "{name}");
+                assert_eq!(*metadata.finds.lock().expect("lock"), [], "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_previewed_is_named() {
+        for (bad, files_seen, refusal, reads) in [
+            ("gone", 0, ScanRefusal::FolderMissing, 2),
+            ("locked", 0, ScanRefusal::FolderUnreadable, 2),
+            ("short", 3, ScanRefusal::FewerFiles, 2),
+            ("../x", 0, ScanRefusal::FolderMissing, 1),
+        ] {
+            let folders = folders([
+                ("good", holding(0, &[])),
+                ("locked", Err(ScanRefusal::FolderUnreadable)),
+                ("short", holding(0, &["S01E01.mkv", "S01E02.mkv"])),
+                ("../x", holding(0, &[])),
+            ]);
+            let metadata = metadata();
+            let seen = [("good", 0), (bad, files_seen)];
+            let got = preview(&metadata, &FakeStore::default(), &folders, 7, &seen);
+            let folder = bad.to_owned();
+            let error = Error::FolderRefused { folder, refusal };
+            assert_eq!(got, Err(format!("{error:?}")), "{bad}");
+            assert_eq!(folders.calls.load(Ordering::SeqCst), reads, "{bad}");
+            assert_eq!(*metadata.calls.lock().expect("lock"), [], "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_preview_passes_other_errors_on() {
+        type Setup = fn(&mut FakeMetadata, &mut FakeStore);
+        let fine: Setup = |_, _| {};
+        let read = |refusal| (Err(refusal), fine, 7, Error::ScanRefused(refusal));
+        let rows: [(Answer, Setup, u32, Error); 5] = [
+            read(ScanRefusal::LibraryMissing),
+            read(ScanRefusal::LibraryUnreadable),
+            (holding(0, &[]), |m, _| m.fail = true, 7, Error::Metadata),
+            (holding(0, &[]), |_, s| s.fail = true, 7, Error::Store),
+            (holding(0, &[]), fine, 999, Error::UnknownShow),
+        ];
+        for (answer, setup, show, error) in rows {
+            let (mut metadata, mut store) = (metadata(), FakeStore::default());
+            setup(&mut metadata, &mut store);
+            let folders = folders([("a", holding(0, &[])), ("b", answer)]);
+            let got = preview(&metadata, &store, &folders, show, &[("a", 0), ("b", 0)]);
+            assert_eq!(got, Err(format!("{error:?}")));
+        }
+    }
+
+    #[test]
+    fn user_cannot_preview() {
+        let folders = folders([("the_wire_2002", holding(0, &[]))]);
+        let metadata = metadata();
+        let scan = library_scan(&metadata, &FakeStore::default(), &folders);
+        let show = TmdbId::new(7).expect("id");
+        let got = block_on(scan.preview(&alice(), show, &[("the_wire_2002", 0)]));
+        assert!(matches!(got, Err(Error::Forbidden)), "{got:?}");
+        assert_eq!(folders.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*metadata.calls.lock().expect("lock"), []);
     }
 }
