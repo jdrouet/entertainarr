@@ -98,7 +98,7 @@ The Admin opens **Library scan** on the home page to bring in the Shows already 
 
 The scan reads each folder in `library.tv` as one Show and saves nothing. It then lists what it found. No file is moved, renamed, changed or deleted, by the scan or by a save.
 
-A folder is matched when the TVDB id in its `tvshow.nfo` finds a Show on TMDB. Otherwise it is matched when exactly one TMDB Show has the folder's title, ignoring case and punctuation, and its year, as in `Show Name (2020)` or `show_name_2020`. Any other folder is listed under **To check** and is not saved.
+A folder keeps the Show it was saved for: when the Library has recorded Episode files in it, all of one subscribed Show, it is matched to that Show, whatever its name or `tvshow.nfo`. Otherwise a folder is matched when the TVDB id in its `tvshow.nfo` finds a Show on TMDB, or else when exactly one TMDB Show has the folder's title, ignoring case and punctuation, and its year, as in `Show Name (2020)` or `show_name_2020`. Any other folder is listed under **To check** and is not saved. The record stays when a file is gone, so to match a saved folder afresh, unsubscribe from its Show first.
 
 Several folders of one Show are grouped, with one choice of Episodes wanted. Each folder is saved by itself, and an Episode in more than one saved folder is added once. With **Everything**, once one folder of the Show is saved, an aired Episode found only in a folder you do not save is Wanted and may be downloaded.
 
@@ -106,7 +106,7 @@ The scan counts only files that end in `.mkv`, `.mp4`, `.avi`, `.m4v`, `.mov`, `
 
 Files are matched by the season and Episode numbers in their name only, such as `S01E01`, `S01E05-E12` or `S01E01E02`. A title in the file name is not compared with TMDB, so check Shows whose files are numbered differently from TMDB. Specials and files with no such number are listed and not added. A file is also listed when TMDB does not have one of its Episodes, or when another file is used for it. The other Episodes of that file are still added.
 
-Every matched Show that a save would change starts selected. For a Show with no Subscription, choose **New Episodes only**, the default, which leaves out the Episodes that aired before today and have no file, or **Everything**, which makes them Wanted. With **Everything**, an aired Episode is also Wanted when its only file was not added, unless it is a special. A Show already subscribed to keeps its choice. Wanted Episodes wait for the usual periodic search.
+Every matched Show that a save would change starts selected. For a Show with no Subscription, choose **New Episodes only**, the default, which leaves out the Episodes that aired before today and are not added to the Library, or **Everything**, which makes them Wanted. With **Everything**, an aired Episode is also Wanted when its only file was not added, unless it is a special. A Show already subscribed to keeps its choice. Wanted Episodes wait for the usual periodic search.
 
 **Save selected Shows** saves one folder after the other, then reports what was saved and what was not. Keep the page open until the report. Saving again is safe: it adds only new files, and keeps each Show's choice and the paths already recorded. An Episode stays in the Library when its file is gone. A folder is not saved when it has fewer files than at the scan, as when a disk drops.
 

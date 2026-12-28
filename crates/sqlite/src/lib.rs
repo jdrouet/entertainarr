@@ -587,6 +587,18 @@ impl LibraryScanStore for Sqlite {
         Ok(Some(StoredShow { wanted, library }))
     }
 
+    async fn shows_with_files_under(&self, prefix: &str) -> Result<Vec<TmdbId>, CoreError> {
+        // Not `LIKE`: it reads `%` and `_` as wildcards and ignores ASCII case.
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT show_id FROM episodes WHERE substr(library_path, 1, length(?1)) = ?1",
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_err)?;
+        ids.into_iter().map(tmdb_id).collect()
+    }
+
     async fn save_scanned_show(
         &self,
         show: &Show,
@@ -1708,6 +1720,7 @@ impl SentDownloadStore for Sqlite {
 mod tests {
     use std::sync::Arc;
 
+    use entertainarr_core::{PathMapping, library_file};
     use sqlx::{Connection, SqliteConnection};
 
     use super::*;
@@ -7108,5 +7121,97 @@ mod tests {
         claim(&store, 1, 1, 3, 'c').await;
         assert!(set_wanted(&store, 1, WantedEpisodes::Everything).await);
         claim(&store, 1, 1, 1, 'a').await;
+    }
+
+    async fn put(store: &Sqlite, show_id: u32, files: &[(u16, &str)]) {
+        let episodes = files.iter().map(|&(n, _)| episode(1, n, "", None));
+        let files: Vec<_> = files
+            .iter()
+            .map(|&(n, path)| (s1(), EpisodeNumber::new(n), path.to_owned()))
+            .collect();
+        let saved = store
+            .save_scanned_show(
+                &show(show_id, "", episodes.collect()),
+                &files,
+                Some(WantedEpisodes::Everything),
+            )
+            .await
+            .expect("save");
+        assert!(saved.is_some());
+    }
+
+    async fn shows_under(store: &Sqlite, prefix: &str) -> Vec<u32> {
+        let ids = store.shows_with_files_under(prefix).await.expect("shows");
+        let mut ids: Vec<_> = ids.into_iter().map(TmdbId::get).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[tokio::test]
+    async fn a_recorded_path_is_compared_as_plain_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let paths = [
+            "/tv/100% x/a",
+            "/tv/100 and x/a",
+            "/tv/a_b/a",
+            "/tv/aXb/a",
+            "/tv/A_B/a",
+            "/tv/Pokémon/a",
+        ];
+        for (id, path) in (1..).zip(paths) {
+            put(&store, id, &[(1, path)]).await;
+        }
+        for (prefix, expected) in [("/tv/100% x/", 1), ("/tv/a_b/", 3), ("/tv/Pokémon/", 6)] {
+            assert_eq!(shows_under(&store, prefix).await, [expected], "{prefix}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_show_with_a_recorded_path_is_listed_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        put(&store, 1, &[(1, "/tv/a/1"), (2, "/tv/a/2")]).await;
+        assert_eq!(shows_under(&store, "/tv/a/").await, [1]);
+        put(&store, 2, &[(1, "/tv/a/3")]).await;
+        assert_eq!(shows_under(&store, "/tv/a/").await, [1, 2]);
+        raw_exec(
+            &dir.path().join("db.sqlite"),
+            "UPDATE episodes SET library_path = NULL WHERE show_id = 2",
+        )
+        .await;
+        assert_eq!(shows_under(&store, "/tv/a/").await, [1]);
+    }
+
+    #[tokio::test]
+    async fn a_migrated_path_is_found_by_its_library_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        let mapping = PathMapping::new("/sonarr", "/data/tv").expect("mapping");
+        let path = library_file(
+            "/sonarr/Show//S01E01.mkv",
+            Some(&mapping),
+            Path::new("/data/tv"),
+        )
+        .expect("path");
+        let new = show(1, "Show", vec![episode(1, 1, "a", None)]);
+        store
+            .migrate_show(&new, &[(s1(), e1(), path)])
+            .await
+            .expect("migrate");
+        assert_eq!(shows_under(&store, "/data/tv/Show/").await, [1]);
+        assert_eq!(shows_under(&store, "/sonarr/Show/").await, [0; 0]);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_removes_the_recorded_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_in(&dir).await;
+        put(&store, 1, &[(1, "/tv/a/1")]).await;
+        assert_eq!(shows_under(&store, "/tv/a/").await, [1]);
+        store.delete_show(tmdb(1)).await.expect("delete");
+        let again = show(1, "", vec![episode(1, 1, "", None)]);
+        store.insert_show(&again).await.expect("insert");
+        assert_eq!(shows_under(&store, "/tv/a/").await, [0; 0]);
     }
 }

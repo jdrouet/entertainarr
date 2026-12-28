@@ -32,7 +32,7 @@ h3  To check
 p   These folders are not saved. The next scan lists them again.
 ul  li  night_ferry: 6 files. No certain match on TMDB.
 p   Nothing is saved until you select Save selected Shows. Keep this page open while it saves: if you leave, the Shows already saved stay, and you can scan again for the rest.
-p   With New Episodes only, Episodes that aired before today and have no file are Left out. With Everything, they are Wanted and searched for.
+p   With New Episodes only, Episodes that aired before today and are not added to the Library are Left out. With Everything, they are Wanted and searched for.
 fieldset  legend > h3 "Matched"
   ul
     li  label [x] [poster] Fallout (2024) from fallout_2024
@@ -99,6 +99,18 @@ A closed native `<details>` per folder, only when it has listed files. Folders u
 - A range uses every Episode it can. `S01E05-E12` on a season of ten adds S01E05 to S01E10 and lists S01E11, S01E12 as not on TMDB.
 - With two files for one Episode, the file already recorded in the Library is used, else the first by path, where a file that looks like a sample comes last. Each other file is extra. A single file for an Episode already in the Library is never extra, even when the Library holds no path for it (an Import stores none).
 - **Long lists.** Files used without a problem are counted, never listed. The rest stay closed, so the page length depends on the number of folders, not files. An open list has no focusable item, so Tab skips it. No cap and no paging: every listed file can be read.
+
+## Which Show a folder has
+
+The scan and the save use the same rule. In this order, the folder's Show is:
+
+1. the one subscribed Show whose recorded Episode files lie in the folder, when there is exactly one;
+2. the Show of the TVDB id in `tvshow.nfo`;
+3. the Show with the title and year of the folder name, when TMDB has exactly one.
+
+Recorded files come from a save or from a sonarr Migration. An Import records no path, so a folder with only imported files is matched by nfo or name. A save that adds no Episode records nothing, so the next scan matches the folder as it did before. When recorded files of two Shows lie in one folder, or TMDB no longer has the recorded Show, the nfo and the name are used.
+
+Unsubscribing from a Show removes its records. A folder matched only by them is then to check again, and saving it from an older review is refused with `match_changed`. A record stays when its file is gone, and it wins over an nfo corrected later: to match the folder afresh, the Admin unsubscribes from the Show first. Records hold the full path. After a change of `library.tv` or a rename of the folder, they no longer count for it.
 
 ## Two folders for one Show
 

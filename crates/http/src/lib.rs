@@ -2193,6 +2193,12 @@ mod tests {
                 .collect();
             Ok(Some(StoredShow { wanted, library }))
         }
+        fn shows_with_files_under(
+            &self,
+            _: &str,
+        ) -> impl Future<Output = Result<Vec<TmdbId>, Error>> + Send {
+            std::future::ready(Ok(Vec::new()))
+        }
         async fn save_scanned_show(
             &self,
             show: &Show,
