@@ -17,17 +17,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Extension, Json, Router};
 use entertainarr_core::{
-    AccessToken, AccessTokenId, AccessTokenStore, AccessTokens, AirDate, AlbumState, ArtistStore,
-    ArtistSummary, Artists, Auth, ConfirmFolder, Download, Downloads, EpisodeNumber, EpisodeStatus,
-    EpisodeView, Error, FileIssue, FolderOutcome, Indexer, LibraryScan, LibraryScanStore,
-    LidarrMigration, LidarrMigrationReport, LidarrMigrationStore, LidarrSource, ListedFile,
-    Metadata, MigrationRequest, MovieStatus, MovieStore, MovieSummary, MovieView, MovieWatching,
-    Movies, MusicBrainzId, MusicMetadata, NotMigrated, Pause, PersonStore, PersonSummary,
-    Principal, RadarrMigration, RadarrMigrationReport, RadarrMigrationStore, RadarrSource,
-    SESSION_TTL_SECS, ScanRefusal, ScannedFolder, SeasonNumber, SessionStore, ShowFolders,
-    ShowStore, ShowSummary, ShowsByYear, SonarrMigration, SonarrMigrationReport,
-    SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions, Suggestion, TmdbId, ToCheck,
-    TorrentClient, TvdbLookup, User, UserId, UserStore, WantedEpisodes, WatchedStore, Watching,
+    AccessToken, AccessTokenId, AccessTokenStore, AccessTokens, AirDate, AlbumState, AnswerOutcome,
+    Answers, ArtistStore, ArtistSummary, Artists, Auth, ConfirmFolder, Download, Downloads,
+    EpisodeNumber, EpisodeStatus, EpisodeView, Error, FileIssue, FolderOutcome, Indexer,
+    LibraryScan, LibraryScanStore, LidarrMigration, LidarrMigrationReport, LidarrMigrationStore,
+    LidarrSource, ListedFile, Metadata, MigrationRequest, MovieStatus, MovieStore, MovieSummary,
+    MovieView, MovieWatching, Movies, MusicBrainzId, MusicMetadata, NotMigrated, Pause,
+    PersonStore, PersonSummary, Principal, RadarrMigration, RadarrMigrationReport,
+    RadarrMigrationStore, RadarrSource, SESSION_TTL_SECS, ScanRefusal, ScannedFolder, SeasonNumber,
+    SessionStore, ShowFolders, ShowStore, ShowSummary, ShowsByYear, SonarrMigration,
+    SonarrMigrationReport, SonarrMigrationStore, SonarrSource, Subscribed, Subscriptions,
+    Suggestion, TmdbId, ToCheck, TorrentClient, TvdbLookup, User, UserId, UserStore,
+    WantedEpisodes, WatchedStore, Watching,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::{ServeDir, ServeFile};
@@ -224,6 +225,19 @@ struct MatchBody {
     episodes_to_add: usize,
     listed: Vec<ListedFileBody>,
     suggested: Vec<SuggestionBody>,
+    answers: Option<AnswersBody>,
+}
+
+#[derive(Serialize)]
+struct AnswersBody {
+    accepted: AnswerOutcomeBody,
+    rejected: AnswerOutcomeBody,
+}
+
+#[derive(Serialize)]
+struct AnswerOutcomeBody {
+    episodes_to_add: usize,
+    listed: Vec<ListedFileBody>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -300,6 +314,7 @@ impl From<ScannedFolder> for ScannedFolderBody {
                 to_add,
                 listed,
                 suggested,
+                answers,
             } => {
                 let matched = MatchBody {
                     show: ShowBody::from(&show),
@@ -307,6 +322,7 @@ impl From<ScannedFolder> for ScannedFolderBody {
                     episodes_to_add: to_add,
                     listed: listed.into_iter().map(ListedFileBody::from).collect(),
                     suggested: suggested.into_iter().map(SuggestionBody::from).collect(),
+                    answers: answers.map(|answers| AnswersBody::from(*answers)),
                 };
                 (Some(matched), None)
             }
@@ -324,6 +340,28 @@ impl From<ScannedFolder> for ScannedFolderBody {
             files: folder.files,
             matched,
             to_check,
+        }
+    }
+}
+
+impl From<Answers> for AnswersBody {
+    fn from(answers: Answers) -> Self {
+        Self {
+            accepted: answers.accepted.into(),
+            rejected: answers.rejected.into(),
+        }
+    }
+}
+
+impl From<AnswerOutcome> for AnswerOutcomeBody {
+    fn from(outcome: AnswerOutcome) -> Self {
+        Self {
+            episodes_to_add: outcome.to_add,
+            listed: outcome
+                .listed
+                .into_iter()
+                .map(ListedFileBody::from)
+                .collect(),
         }
     }
 }
@@ -4275,19 +4313,30 @@ mod tests {
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let beta_show =
             r#"{"tmdb_id":4,"title":"Beta Office","first_air_year":null,"poster_url":null}"#;
-        let listed = [
+        let lines = [
             r#"{"path":"Beta - S01E01.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0}"#,
             "{\"path\":\"Beta - S01E02\u{fffd}.mkv\",\"reason\":\"bad_name\",\"episodes\":[],\"more\":0}",
             r#"{"path":"Beta - S01E09.mkv","reason":"not_on_tmdb","episodes":[{"season":1,"number":9}],"more":0}"#,
             r#"{"path":"extras/Beta - S00E01.mkv","reason":"special","episodes":[],"more":0}"#,
             r#"{"path":"trailer.mkv","reason":"no_number","episodes":[],"more":0}"#,
-        ]
-        .join(",");
+        ];
+        let listed = lines.join(",");
+        let four = r#"{"path":"Beta - S01E03 - Four.mkv","reason":"other_title","episodes":[{"season":1,"number":3}],"more":0}"#;
+        let mut rejected = lines.to_vec();
+        rejected.insert(2, four);
+        let answers = format!(
+            r#"{{"accepted":{{"episodes_to_add":2,"listed":[{listed}]}},"rejected":{{"episodes_to_add":1,"listed":[{}]}}}}"#,
+            rejected.join(",")
+        );
         let suggested = r#"{"path":"Beta - S01E03 - Four.mkv","number":{"season":1,"number":3},"on_tmdb":true,"suggested":{"season":1,"number":4}}"#;
         let matched = |name: &str, files: u8, show: &str, choice: &str, add: u8, listed: &str| {
-            let suggested = if name == "beta" { suggested } else { "" };
+            let (suggested, answers) = if name == "beta" {
+                (suggested, answers.as_str())
+            } else {
+                ("", "null")
+            };
             format!(
-                r#"{{"folder":"{name}","files":{files},"match":{{"show":{show},"new_episodes_only":{choice},"episodes_to_add":{add},"listed":[{listed}],"suggested":[{suggested}]}},"to_check":null}}"#
+                r#"{{"folder":"{name}","files":{files},"match":{{"show":{show},"new_episodes_only":{choice},"episodes_to_add":{add},"listed":[{listed}],"suggested":[{suggested}],"answers":{answers}}},"to_check":null}}"#
             )
         };
         let to_check = |name: &str, files: &str, reason: &str| {
@@ -4653,7 +4702,7 @@ mod tests {
         let show = r#"{"tmdb_id":4,"title":"Beta Office","first_air_year":null,"poster_url":null}"#;
         let row = |name: &str, add: u8, listed: &str| {
             format!(
-                r#"{{"folder":"{name}","files":1,"match":{{"show":{show},"new_episodes_only":false,"episodes_to_add":{add},"listed":[{listed}],"suggested":[]}},"to_check":null}}"#
+                r#"{{"folder":"{name}","files":1,"match":{{"show":{show},"new_episodes_only":false,"episodes_to_add":{add},"listed":[{listed}],"suggested":[],"answers":null}},"to_check":null}}"#
             )
         };
         let trailer = r#"{"path":"trailer.mkv","reason":"no_number","episodes":[],"more":0}"#;

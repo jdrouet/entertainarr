@@ -728,8 +728,25 @@ pub enum FolderOutcome {
         to_add: usize,
         listed: Vec<ListedFile>,
         suggested: Vec<Suggestion>,
+        /// `None` when no folder of the Show has a suggestion.
+        answers: Option<Box<Answers>>,
     },
     ToCheck(ToCheck),
+}
+
+/// One folder's part of what saving all these folders of its Show would do after one answer.
+/// Only the total is that of the saves: which folder gets a shared Episode depends on their order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerOutcome {
+    pub to_add: usize,
+    pub listed: Vec<ListedFile>,
+}
+
+/// The outcome of each answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answers {
+    pub accepted: AnswerOutcome,
+    pub rejected: AnswerOutcome,
 }
 
 /// One Show folder of a scan.
@@ -1023,7 +1040,30 @@ where
             .iter()
             .map(|(name, folder)| (*name, folder))
             .collect();
-        let chosen = choose_files(&self.library, &group, &show, library, &Review::default());
+        let choose = |accept| {
+            let review = Review {
+                shown: None,
+                accept,
+            };
+            choose_files(&self.library, &group, &show, library, &review)
+        };
+        let chosen = choose(None);
+        // Every folder gets them: an accepted file can make a file of another folder extra.
+        let mut answers = Vec::new();
+        if chosen.iter().any(|files| !files.suggested.is_empty()) {
+            let outcome = |files: FolderFiles| AnswerOutcome {
+                to_add: files.add.len(),
+                listed: files.listed,
+            };
+            let both = choose(Some(true)).into_iter().zip(choose(Some(false)));
+            answers.extend(both.map(|(accepted, rejected)| {
+                Box::new(Answers {
+                    accepted: outcome(accepted),
+                    rejected: outcome(rejected),
+                })
+            }));
+        }
+        let mut answers = answers.into_iter();
         let rows = folders.iter().zip(chosen);
         Ok(rows
             .map(|((name, folder), chosen)| ScannedFolder {
@@ -1035,6 +1075,7 @@ where
                     to_add: chosen.add.len(),
                     listed: chosen.listed,
                     suggested: chosen.suggested,
+                    answers: answers.next(),
                 },
             })
             .collect())
@@ -1923,6 +1964,178 @@ mod tests {
         assert_eq!(paths(&store), [(1, 2, path)]);
     }
 
+    const THREE_WIRE_FOLDERS: [(&str, &[&str]); 3] = [
+        (
+            "The Wire (2002)",
+            &["S01E01 - Two.mkv", "S01E02 - Pilot.mkv"],
+        ),
+        ("The_Wire_2002", &["S01E02.mkv"]),
+        ("the_wire_2002", &["S01E09 - Three.mkv"]),
+    ];
+
+    fn three_wire_folders() -> FakeFolders {
+        folders(THREE_WIRE_FOLDERS.map(|(name, files)| (name, holding(0, files))))
+    }
+
+    #[test]
+    fn each_answer_gives_its_own_counts_and_lists() {
+        let (metadata, wire) = titled_wire();
+        let row = |name: &str, files, to_add, suggested, accepted, rejected| {
+            let answer = |(to_add, listed)| AnswerOutcome { to_add, listed };
+            ScannedFolder {
+                name: name.to_owned(),
+                files: Some(files),
+                outcome: FolderOutcome::Matched {
+                    show: wire.summary.clone(),
+                    wanted: None,
+                    to_add,
+                    listed: vec![],
+                    suggested,
+                    answers: Some(Box::new(Answers {
+                        accepted: answer(accepted),
+                        rejected: answer(rejected),
+                    })),
+                },
+            }
+        };
+        let (two, pilot) = ("S01E01 - Two.mkv", "S01E02 - Pilot.mkv");
+        let first = row(
+            "The Wire (2002)",
+            2,
+            0,
+            vec![
+                suggestion(two, (1, 1), true, (1, 2)),
+                suggestion(pilot, (1, 2), true, (1, 1)),
+            ],
+            (2, vec![]),
+            (
+                1,
+                vec![
+                    entry(two, FileIssue::OtherTitle, &[(1, 1)]),
+                    entry(pilot, FileIssue::Extra, &[(1, 2)]),
+                    entry(pilot, FileIssue::OtherTitle, &[(1, 2)]),
+                ],
+            ),
+        );
+        let second = row(
+            "The_Wire_2002",
+            1,
+            1,
+            vec![],
+            (0, vec![entry("S01E02.mkv", FileIssue::Extra, &[(1, 2)])]),
+            (1, vec![]),
+        );
+        let third = row(
+            "the_wire_2002",
+            1,
+            0,
+            vec![suggestion("S01E09 - Three.mkv", (1, 9), false, (1, 3))],
+            (1, vec![]),
+            (
+                0,
+                vec![entry("S01E09 - Three.mkv", FileIssue::NotOnTmdb, &[(1, 9)])],
+            ),
+        );
+        let mut all = three_wire_folders();
+        let fallout = ("fallout_2024".into(), holding(0, &["S01E01.mkv"]));
+        all.rows.push(fallout);
+        let store = FakeStore::default();
+
+        let got = scan(&metadata, &store, &all, &admin());
+
+        let fallout = fallout_row("fallout_2024", 1, 1, vec![]);
+        let rows = vec![first.clone(), second.clone(), fallout, third.clone()];
+        assert_eq!(got, Ok(rows));
+        let seen = THREE_WIRE_FOLDERS.map(|(name, files)| (name, files.len()));
+        let got = preview(&metadata, &store, &three_wire_folders(), 7, &seen);
+        assert_eq!(got, Ok(vec![first, second, third]));
+    }
+
+    #[test]
+    fn a_save_does_what_its_answer_showed() {
+        let (metadata, _) = titled_wire();
+        let folders = three_wire_folders();
+        let scanned = scan(&metadata, &FakeStore::default(), &folders, &admin()).expect("scan");
+        let path = |file: &str| format!("/data/tv/{file}");
+        let two = path("The Wire (2002)/S01E01 - Two.mkv");
+        let pilot = path("The Wire (2002)/S01E02 - Pilot.mkv");
+        let numbered = path("The_Wire_2002/S01E02.mkv");
+        let three = path("the_wire_2002/S01E09 - Three.mkv");
+        for (accept, backward, expected) in [
+            (
+                true,
+                false,
+                vec![(1, 1, &pilot), (1, 2, &two), (1, 3, &three)],
+            ),
+            (
+                true,
+                true,
+                vec![(1, 1, &pilot), (1, 2, &numbered), (1, 3, &three)],
+            ),
+            (false, false, vec![(1, 1, &two), (1, 2, &pilot)]),
+            (false, true, vec![(1, 1, &two), (1, 2, &numbered)]),
+        ] {
+            let store = FakeStore::default();
+            let mut rows: Vec<_> = scanned.iter().collect();
+            if backward {
+                rows.reverse();
+            }
+            // The folder that gets a shared Episode depends on the order, so only sums compare.
+            let (mut added, mut shown_to_add) = (0, 0);
+            for row in rows {
+                let FolderOutcome::Matched {
+                    suggested,
+                    answers: Some(answers),
+                    ..
+                } = &row.outcome
+                else {
+                    unreachable!("every folder of the Show has answers");
+                };
+                let answer = if accept {
+                    &answers.accepted
+                } else {
+                    &answers.rejected
+                };
+                shown_to_add += answer.to_add;
+                let asked = ConfirmFolder {
+                    suggestions: Some(suggested),
+                    accept_suggestions: Some(accept),
+                    ..request(&row.name, row.files.expect("files"), 7, Some(false))
+                };
+                let scan = library_scan(&metadata, &store, &folders);
+                let got = block_on(scan.confirm(&admin(), &asked)).expect("confirm");
+                assert_eq!(got.undecided, 0, "{accept} {backward} {}", row.name);
+                added += got.saved.added;
+            }
+            assert_eq!(added, shown_to_add, "{accept} {backward}");
+            assert_eq!(added, if accept { 3 } else { 2 }, "{accept} {backward}");
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(season, number, path)| (season, number, path.clone()))
+                .collect();
+            assert_eq!(paths(&store), expected, "{accept} {backward}");
+            if accept && !backward {
+                let got = scan(&metadata, &store, &folders, &admin()).expect("scan");
+                let mut listed = Vec::new();
+                for row in got {
+                    let FolderOutcome::Matched {
+                        listed: lines,
+                        suggested,
+                        answers,
+                        ..
+                    } = row.outcome
+                    else {
+                        unreachable!("every folder has a Show");
+                    };
+                    assert_eq!((suggested, answers), (vec![], None), "{}", row.name);
+                    listed.extend(lines);
+                }
+                let extra = entry("S01E02.mkv", FileIssue::Extra, &[(1, 2)]);
+                assert_eq!(listed, [extra]);
+            }
+        }
+    }
+
     #[test]
     fn an_accepted_file_can_be_the_extra_one() {
         const TWO: &str = "S01E01 - Two.mkv";
@@ -2373,6 +2586,7 @@ mod tests {
                 to_add: expected,
                 listed,
                 suggested: vec![],
+                answers: None,
             };
             assert_eq!(got.expect("scan")[0].outcome, outcome, "{files:?}");
         }
@@ -2393,6 +2607,7 @@ mod tests {
                 to_add: 1,
                 listed: vec![entry(files[0], FileIssue::Extra, &[(1, 1)])],
                 suggested: vec![],
+                answers: None,
             };
             assert_eq!(got.expect("scan")[0].outcome, outcome);
         }
@@ -2415,6 +2630,7 @@ mod tests {
                 to_add,
                 listed,
                 suggested: vec![],
+                answers: None,
             },
         }
     }

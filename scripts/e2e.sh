@@ -1211,11 +1211,22 @@ s=$(req POST /api/library-scan -H "cookie: $dave_cookie" -H "$json") || fail "da
 expect_status 403 "$s" "dave scan"
 [ "$(cat "$dir/b")" = '{"error":"only the Admin may do this"}' ] || fail "dave scan: unexpected body: $(cat "$dir/b")"
 other='{"tmdb_id":8,"title":"Stub Other","first_air_year":2019,"poster_url":null}'
-listed='{"path":"S01/Stub Show 2020 - S01E01 - Pilot.mp4","reason":"extra","episodes":[{"season":1,"number":1}],"more":0},{"path":"S01/trailer.mkv","reason":"no_number","episodes":[],"more":0}'
+# line <path> <reason> <season> <number>
+line() { printf '{"path":"%s","reason":"%s","episodes":[{"season":%s,"number":%s}],"more":0}' "$@"; }
+# answers <accepted: to add> <listed> <rejected: to add> <listed>
+answers() { printf '{"accepted":{"episodes_to_add":%s,"listed":[%s]},"rejected":{"episodes_to_add":%s,"listed":[%s]}}' "$@"; }
+pilot_extra=$(line "S01/Stub Show 2020 - S01E01 - Pilot.mp4" extra 1 1)
+trailer='{"path":"S01/trailer.mkv","reason":"no_number","episodes":[],"more":0}'
+listed="$pilot_extra,$trailer"
 titled='{"path":"Stub Show - S01E02 - Past.mkv","reason":"other_title","episodes":[{"season":1,"number":2}],"more":0}'
 future='{"path":"S01/Stub Show 2020 - S01E09 - Future.mkv","number":{"season":1,"number":9},"on_tmdb":false,"suggested":{"season":1,"number":2}}'
 second='{"path":"S01/Stub Other - S01E03 - Second.mkv","number":{"season":1,"number":3},"on_tmdb":true,"suggested":{"season":1,"number":2}}'
-scanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$titled],\"suggested\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":2,\"match\":{\"show\":$other,\"new_episodes_only\":null,\"episodes_to_add\":2,\"listed\":[],\"suggested\":[$second]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$listed],\"suggested\":[$future]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
+past_extra=$(line "Stub Show - S01E02 - Past.mkv" extra 1 2)
+second_extra=$(line "S01/Stub Other - S01E03 - Second.mkv" extra 1 2)
+second_other=$(line "S01/Stub Other - S01E03 - Second.mkv" other_title 1 3)
+future_extra=$(line "S01/Stub Show 2020 - S01E09 - Future.mkv" extra 1 2)
+future_missing=$(line "S01/Stub Show 2020 - S01E09 - Future.mkv" not_on_tmdb 1 9)
+scanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$titled],\"suggested\":[],\"answers\":$(answers 0 "$past_extra,$titled" 1 "$titled")},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":2,\"match\":{\"show\":$other,\"new_episodes_only\":null,\"episodes_to_add\":2,\"listed\":[],\"suggested\":[$second],\"answers\":$(answers 2 "$second_extra" 3 "$second_other")},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[$listed],\"suggested\":[$future],\"answers\":$(answers 2 "$listed" 1 "$pilot_extra,$future_missing,$trailer")},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan request"
 expect_status 200 "$s" "scan"
 [ "$(cat "$dir/b")" = "$scanned" ] || fail "scan: unexpected body: $(cat "$dir/b")"
@@ -1233,7 +1244,7 @@ confirm "$dave_cookie" by_nfo 1 8 true 403 '{"error":"only the Admin may do this
 confirm "$cookie" stub_show_2020 5 7 true 409 '{"error":"the Show folder has fewer files than at the scan","reason":"fewer_files"}'
 confirm "$cookie" ../library 1 7 true 409 '{"error":"the Show folder is missing","reason":"folder_missing"}'
 preview "$dave_cookie" 1 403 '{"error":"only the Admin may do this"}'
-preview "$cookie" 1 200 "{\"folders\":[{\"folder\":\"unknown_2020\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[],\"suggested\":[]},\"to_check\":null}]}"
+preview "$cookie" 1 200 "{\"folders\":[{\"folder\":\"unknown_2020\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":null,\"episodes_to_add\":1,\"listed\":[],\"suggested\":[],\"answers\":null},\"to_check\":null}]}"
 preview "$cookie" 2 409 '{"error":"the Show folder has fewer files than at the scan","reason":"fewer_files","folder":"unknown_2020"}'
 confirm "$cookie" by_nfo 2 8 true 409 '{"error":"the request does not say which suggested Episodes were shown; reload the page","reason":"reload_page"}' "" ""
 after=$(scan_state) || fail "scan: state after"
@@ -1264,7 +1275,8 @@ tree_after=$(scan_tree) || fail "scan: tree after the confirms"
 [ "$tree_after" = "$tree_before" ] || fail "a confirm changed the TV Library folder: $(diff <(echo "$tree_before") <(echo "$tree_after") || true)"
 # A saved folder keeps its Show without its nfo.
 mv "$dir/scan-tv/by_nfo/tvshow.nfo" "$dir/tvshow.nfo"
-rescanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$titled],\"suggested\":[]},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":2,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[$second]},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$listed],\"suggested\":[$future]},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
+by_nfo_answers=$(answers 0 "$second_extra" 1 "$second_other")
+rescanned="{\"folders\":[{\"folder\":\"Stub Show (2020)\",\"files\":1,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$titled],\"suggested\":[],\"answers\":$(answers 0 "$titled" 0 "$titled")},\"to_check\":null},{\"folder\":\"by_nfo\",\"files\":2,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[$second],\"answers\":$by_nfo_answers},\"to_check\":null},{\"folder\":\"stub_show_2020\",\"files\":4,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[$listed],\"suggested\":[$future],\"answers\":$(answers 0 "$pilot_extra,$future_extra,$trailer" 0 "$pilot_extra,$future_missing,$trailer")},\"to_check\":null},{\"folder\":\"unknown_2020\",\"files\":1,\"match\":null,\"to_check\":{\"reason\":\"no_match\"}}]}"
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan without the nfo request"
 expect_status 200 "$s" "scan without the nfo"
 [ "$(cat "$dir/b")" = "$rescanned" ] || fail "scan without the nfo: unexpected body: $(cat "$dir/b")"
@@ -1306,9 +1318,13 @@ confirm "$cookie" stub-show-2020 1 8 false 200 '{"episodes_added":1,"new_episode
 # Accepted, a number that TMDB does not have is saved as the suggested Episode.
 echo video >"$dir/scan-tv/unknown_2020/Unknown - S01E09 - Return.mkv"
 exact='{"path":"Unknown - S01E09 - Return.mkv","number":{"season":1,"number":9},"on_tmdb":false,"suggested":{"season":2,"number":1}}'
+returned=$(line "Unknown - S01E09 - Return.mkv" not_on_tmdb 1 9)
+preview "$cookie" 2 200 "{\"folders\":[{\"folder\":\"unknown_2020\",\"files\":2,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[$exact],\"answers\":$(answers 1 "" 0 "$returned")},\"to_check\":null}]}"
 confirm "$cookie" unknown_2020 2 7 true 200 '{"episodes_added":1,"new_episodes_only":false,"undecided":0}' "" ",\"suggestions\":[$exact],\"accept_suggestions\":true"
-overridden=${rescanned/'{"folder":"stub_show_2020"'/"{\"folder\":\"stub-show-2020\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[{\"path\":\"S01E03 - Second.mkv\",\"reason\":\"other_title\",\"episodes\":[{\"season\":1,\"number\":3}],\"more\":0}],\"suggested\":[]},\"to_check\":null},{\"folder\":\"stub_show_2020\""}
-overridden=${overridden/'"files":1,"match":null,"to_check":{"reason":"no_match"}'/"\"files\":2,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[]},\"to_check\":null"}
+second_picked=$(line "S01E03 - Second.mkv" other_title 1 3)
+overridden=${rescanned/'{"folder":"stub_show_2020"'/"{\"folder\":\"stub-show-2020\",\"files\":1,\"match\":{\"show\":$other,\"new_episodes_only\":true,\"episodes_to_add\":0,\"listed\":[$second_picked],\"suggested\":[],\"answers\":$(answers 0 "$second_picked" 0 "$second_picked")},\"to_check\":null},{\"folder\":\"stub_show_2020\""}
+overridden=${overridden/'"files":1,"match":null,"to_check":{"reason":"no_match"}'/"\"files\":2,\"match\":{\"show\":$show,\"new_episodes_only\":false,\"episodes_to_add\":0,\"listed\":[],\"suggested\":[],\"answers\":$(answers 0 "" 0 "")},\"to_check\":null"}
+overridden=${overridden/"$by_nfo_answers"/"$(answers 0 "$second_extra" 0 "$(line "S01/Stub Other - S01E03 - Second.mkv" extra 1 3),$second_other")"}
 s=$(req POST /api/library-scan -H "cookie: $cookie" -H "$json") || fail "scan after the picked saves request"
 expect_status 200 "$s" "scan after the picked saves"
 [ "$(cat "$dir/b")" = "$overridden" ] || fail "scan after the picked saves: unexpected body: $(cat "$dir/b")"
