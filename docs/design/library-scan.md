@@ -88,7 +88,7 @@ p   Wanted Episodes wait for the usual periodic search.
 h3  Not saved
 ul  li  The Wire (2002) from The Wire (2002): <reason>                  | or p "None."
 h3  Saved
-ul  li  Fallout (2024) from fallout_2024: 7 Episodes added to the Library. Episodes wanted: New Episodes only. 1 file with a suggested Episode was not saved.
+ul  li  Fallout (2024) from fallout_2024: 7 Episodes added to the Library. Episodes wanted: New Episodes only. 1 file with a suggested Episode was not saved. Scan again to review.
 
 -- dialog, from Choose a Show; the page behind is inert --
 dialog aria-labelledby=h2
@@ -115,7 +115,7 @@ dialog aria-labelledby=h2
 ```
 
 - **Rows.** The folders matched to one Show share a row: the group. A Show with one folder has no group. Matched and Nothing to add are sorted by `label()` with `localeCompare`, then by TMDB id; the folders of a group and To check are sorted by folder name with `localeCompare`. The file count covers every video file in the folder, season folders included. Inside a Show's folder, folders whose name starts with `.` and files whose name starts with `._` are skipped. A Show's folder may itself start with `.`. `label()` omits a null year.
-- **Matched** holds the Shows that saving would change: a Show not subscribed to, even with no usable file, or a subscribed Show with Episodes to add in any of its folders while not answered. A Show is placed whole, so a group is never split over two sections. Every folder under Matched has a checkbox and is preselected, even with no Episode to add: otherwise, with one Episode in both folders, clearing the first would leave no way to save the second. **Nothing to add** holds subscribed Shows with no Episode to add in any folder, so they have no checkbox and send no request. A group there says only `2 folders are matched to this Show.`
+- **Matched** holds the Shows that a save can change: a Show not subscribed to, even with no usable file, or a subscribed Show with an Episode to add in any of its folders with no answer, with Accept or with Reject. The answer given does not move a Show. A Show is placed whole, so a group is never split over two sections. Every folder under Matched has a checkbox and is preselected, even with no Episode to add: otherwise, with one Episode in both folders, clearing the first would leave no way to save the second. **Nothing to add** holds subscribed Shows with no Episode to add in any folder, whatever the answer, so they have no checkbox and send no request. A group there says only `2 folders are matched to this Show.`
 - **Choice.** One native `<select>` per Show, `New Episodes only` by default. It is one tab stop and shows the current value, and the choice is sent with each folder of the Show. A subscribed Show has no select of Episodes wanted. A Show under Matched with a suggestion in any folder, subscribed to or not, has a second select, **Suggested Episodes**, after the first or after the kept choice. Its options are `Not answered` (default), `Accept` and `Reject`, and the one answer is sent with each folder of the Show.
 - **To check** comes first because its folders cannot be saved without a decision. Each row has **Choose a Show**, except `bad_name` and `unreadable`: the server cannot save those folders.
 - **Change Show.** Each folder under Matched and Nothing to add has **Change Show**, also in a group.
@@ -158,7 +158,7 @@ An alert leaves the status empty. A Show ends with `, TMDB <id>` when another Sh
 |---|---|
 | Preview pending | Dialog status `Reading the files for Harbour Lights (2019).`, no alert, the results stay. Search and every Choose are `aria-disabled` and ignore activation, and submitting the form does nothing. Focus stays on the chosen button, and the status is scrolled into view, because a long list can hide it. |
 | Done | The dialog closes and the folder is in its section, selected if under Matched. From To check, focus moves to the next **Choose a Show** button there, else the previous one, else the Review h2. From Change Show, every other box and choice of Episodes wanted stays (answers follow "Suggested Episodes"), and focus moves to the folder's **Change Show** in its new place. The page's alert is removed, and the page's status is `night_ferry is matched to Harbour Lights (2019). 6 files. 6 Episodes will be added to the Library.` When the chosen folder has files with a suggestion, their sentence comes next, such as `1 file with a suggested Episode will not be saved.` When the Show has other folders, the folder joins them as one group and the status goes on with `2 folders are matched to this Show.` When an answer is cleared and a suggestion is left, `The answer for <Show> is cleared, because its files were read again.` comes last, first for the chosen Show, then for the Show left behind. |
-| Done, under Nothing to add | The same, with `6 files. No Episode to add.` and, after it, the sentence on the files not saved. A group is there only when the Show is subscribed to and no folder of it adds an Episode. |
+| Done, under Nothing to add | The same, with `6 files. No Episode to add.` and, after it, the sentence on the files not saved. A group is there only when the Show is subscribed to and no folder of it adds an Episode, whatever the answer. |
 | 401 | Sign-in page. |
 | 404 | Dialog alert `TMDB no longer knows this Show. Choose another.` |
 | 404 for the Show left behind | Dialog alert `TMDB no longer knows <Show left behind>. Nothing changed. Scan again.` |
@@ -172,7 +172,7 @@ A refusal behaves like the last row: empty status, nothing moves, and the result
 
 **The Show's other folders.** Their counts, listed files and suggestions are read again, because an Episode in two folders is counted once. The Show's answer is cleared. Their checkboxes and the Show's choice of Episodes wanted stay as they were: a folder is selected unless the Admin cleared it, also in a group that comes from Nothing to add.
 
-**The Show left behind.** When it keeps folders on the page, they are read again without the changed folder, after the chosen Show, because a file listed as extra may now be one to add. Both answers apply or neither. Its answer is cleared, also when it keeps no folder. The boxes and the choice of Episodes wanted stay. Its section follows its new counts, and a single folder left is no longer a group.
+**The Show left behind.** When it keeps folders on the page, they are read again without the changed folder, after the chosen Show, because a file listed as extra may now be one to add. Both answers apply or neither. Its answer is cleared, also when it keeps no folder. The boxes and the choice of Episodes wanted stay. Its section follows its new counts, with and without an answer, and a single folder left is no longer a group.
 
 **Closing.** Cancel and Escape close the dialog, and focus returns to the **Choose a Show** or **Change Show** button that opened it. Each opening starts with the title of its folder.
 
@@ -214,7 +214,7 @@ A Show under Matched with a suggestion has one answer for all its folders:
 
 An answer sends no request. The counts and the two other lists of every folder of the Show follow it at once; the section does not change, so no row moves. The status is `Suggested Episodes accepted for <Show> from <folder>. The counts are updated.` (a group: `for <Show>`), with `rejected` or `not answered` in place of `accepted`. A scan clears every answer. A choice of Show clears the answers of the Shows read again, and the status adds `The answer for <Show> is cleared, because its files were read again.` when a suggestion is left. In a group whose folders share an Episode, only the total of the group is what the saves add.
 
-The folder's counts while its Show is not answered, the status after a scan or a choice of Show, and each Saved line of the report say how many files are not saved. A subscribed Show whose only news is a suggestion is under Nothing to add, with its list and no select. An answer is kept only through the files it records. The next scan suggests the others again: an extra file, a rejected file whose number TMDB does not have, or a file for an Episode already in the Library. When a folder under Matched has a suggestion, the paragraph of "Layout" says so before the fieldset. A suggestion only under Nothing to add shows its list without the paragraph.
+The folder's counts while its Show is not answered, the status after a scan or a choice of Show, and each Saved line of the report say how many files are not saved. A subscribed Show whose only news is a suggestion is under Matched when an answer can add an Episode; until it is answered, its counts say `No Episode will be added to the Library.` When neither answer adds an Episode, it is under Nothing to add, with its list and no select. An answer is kept only through the files it records. The next scan suggests the others again: an extra file, a rejected file whose number TMDB does not have, or a file for an Episode already in the Library. When a folder under Matched has a suggestion, the paragraph of "Layout" says so before the fieldset. A suggestion only under Nothing to add shows its list without the paragraph.
 
 The save looks for suggestions again. An answer applies only to a file for which the server finds the same suggestion again. While the Show is not answered, every file with a suggestion is left out and counted. With or without an answer, so is a file whose suggestion is new, different or gone. A file is not left out when it has been recorded for the Show since, and a file that is no longer in the folder is not counted. A page loaded before this rule sends no suggestions: when the folder has one, its save is refused before anything is written, and that page shows the code `reload_page`.
 
@@ -265,7 +265,7 @@ To check reasons, after `<folder>: <n> files. `: `no_match` → `No certain matc
 | All saved | Report, status `Finished: 2 saved.`, focus on the Report h2. |
 | Some or none saved | The same, with status `Finished: 1 saved, 1 not saved.` |
 
-A failed folder does not stop the run, except on 401 and 403. The report shows the count and the choice the server returns, not those of the review: a Show subscribed to since the scan keeps its own choice. A Saved line also gives the number of files left out that the server returns, as `1 file with a suggested Episode was not saved.` or `2 files with a suggested Episode were not saved.`, and nothing for 0. The number can be above 0 for an answered Show.
+A failed folder does not stop the run, except on 401 and 403. The report shows the count and the choice the server returns, not those of the review: a Show subscribed to since the scan keeps its own choice. A Saved line also gives the number of files left out that the server returns, as `1 file with a suggested Episode was not saved. Scan again to review.` or `2 files with a suggested Episode were not saved. Scan again to review.`, and nothing for 0. The last sentence does not promise an answer, because the Show can then be under Nothing to add. The number can be above 0 for an answered Show.
 
 | Not saved because | Text after `<Show> from <folder>: ` |
 |---|---|
@@ -357,7 +357,7 @@ Fields only. The architect names and shapes them.
 15. In a group, 4px separate a folder's counts from its Change Show.
 16. Each suggestion shows its path, number and suggested Episode, says when TMDB does not have the number, and is listed per folder, also under Nothing to add. The paragraph shows only when a folder under Matched has one.
 17. While a Show is not answered, the counts of each folder with a suggestion say how many files are not saved, and no other list names such a file. The status after a scan or a choice of Show and the report say it too, singular for 1.
-18. Each Show under Matched with a suggestion has one select of Suggested Episodes, which reads `Not answered` after a scan. An answer sends no request, updates the counts and lists of all the Show's folders, keeps the focus, sets the status and never moves the row.
+18. Each Show under Matched with a suggestion has one select of Suggested Episodes, which reads `Not answered` after a scan. An answer sends no request, updates the counts and lists of all the Show's folders, keeps the focus, sets the status and never moves the row. A subscribed Show is under Matched when an Episode would be added with no answer, with Accept or with Reject.
 19. A choice of Show clears the answers of the Shows read again, and the status says so when a suggestion is left.
 
 ## Affected surfaces (hints)
