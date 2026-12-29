@@ -225,7 +225,10 @@ impl ShowName {
             }
         });
         let connectors = ["and", "to", "through", "thru", "ep", "episode"];
-        let next = rest.find(|t| !connectors.contains(&t.as_str()));
+        // Only the ASCII part of a token can number an Episode, as in `第1181話`.
+        let next = rest
+            .map(|t| t.trim_matches(|c: char| !c.is_ascii()))
+            .find(|t| !t.is_empty() && !connectors.contains(t));
         !self.words.is_empty() && found && next.is_none_or(|t| !numbers_an_episode(t))
     }
 }
@@ -802,6 +805,7 @@ mod tests {
             "One Piece 1180 1080p WEB x264 AAC 5.1",
             "One Piece 1180 v2 1080p",
             "One Piece 1180 S23 1080p",
+            "One Piece 1180 ワンピース 1080p",
         ] {
             assert!(one_piece_1180(title), "{title}");
         }
@@ -832,6 +836,8 @@ mod tests {
             "One Piece 1180-1181END 1080p",
             "One Piece 1180-Ep.1181",
             "One Piece 1180 - Episode 1181",
+            "One Piece 1180 и 1181 1080p",
+            "One Piece 1180 〜 第1181話 1080p",
         ] {
             assert!(!one_piece_1180(title), "{title}");
         }
