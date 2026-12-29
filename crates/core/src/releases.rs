@@ -82,15 +82,30 @@ fn matches_episode(title: &str, season: SeasonNumber, number: EpisodeNumber) -> 
     tokens(title).any(|t| season_episode(t) == Some((season.get(), number.get())))
 }
 
+/// `s` as a number, if it is only digits and fits.
+fn digits(s: &str) -> Option<u16> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
 fn season_episode(token: &str) -> Option<(u16, u16)> {
     let rest = token.strip_prefix(['s', 'S'])?;
     let (season, episode) = rest.split_once(['e', 'E'])?;
-    let digits = |s: &str| {
-        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse().ok())
-            .flatten()
-    };
     Some((digits(season)?, digits(episode)?))
+}
+
+/// True for a normalised token such as `1181`, `1181v2`, `e1181`, `ep1181` or `s01e1181`.
+fn numbers_an_episode(token: &str) -> bool {
+    let token = match token.rsplit_once('v') {
+        Some((number, version)) if digits(version).is_some() => number,
+        _ => token,
+    };
+    let bare = token
+        .strip_prefix("ep")
+        .or_else(|| token.strip_prefix('e'))
+        .unwrap_or(token);
+    season_episode(token).is_some() || digits(bare).is_some()
 }
 
 /// Lowercase alphanumeric tokens of `title`. Apostrophes vanish, `&` reads as `and`.
@@ -158,6 +173,34 @@ impl ShowName {
             && tokens[n..episode]
                 .iter()
                 .all(|t| self.qualifiers.contains(t))
+    }
+
+    /// Like [`Self::matches`] for one Episode of a Show whose numbers run on. The title may start
+    /// with one `[group]`; it is also tried whole, as a Show's own title can start with a bracket.
+    fn matches_number(&self, title: &str, season: SeasonNumber, number: EpisodeNumber) -> bool {
+        let after_group = title
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|t| t.split_once(']'))
+            .map(|(_, rest)| rest);
+        self.leads_to_number(title, season, number)
+            || after_group.is_some_and(|rest| self.leads_to_number(rest, season, number))
+    }
+
+    /// The name, then only qualifiers, then `number`, bare or under season 1 or its own.
+    /// Another number right after it is refused: it may be a range of Episodes.
+    fn leads_to_number(&self, title: &str, season: SeasonNumber, number: EpisodeNumber) -> bool {
+        let tokens = normalise(title);
+        let Some(rest) = tokens.strip_prefix(self.name.as_slice()) else {
+            return false;
+        };
+        let mut rest = rest.iter().skip_while(|t| self.qualifiers.contains(t));
+        let found = rest.next().is_some_and(|t| match season_episode(t) {
+            Some((s, n)) => (s == 1 || s == season.get()) && n == number.get(),
+            None => digits(t) == Some(number.get()),
+        });
+        let next = rest.find(|t| !["and", "to", "through", "thru"].contains(&t.as_str()));
+        !self.name.is_empty() && found && next.is_none_or(|t| !numbers_an_episode(t))
     }
 }
 
@@ -300,6 +343,8 @@ pub struct EpisodeQuery<'a> {
     pub title: &'a str,
     pub season: SeasonNumber,
     pub number: EpisodeNumber,
+    /// Search by title and number alone, for a Show whose numbers run on.
+    pub by_number: bool,
 }
 
 /// The Movie to look for; the indexer adapter builds its own query strings from it.
@@ -350,6 +395,17 @@ impl ReleaseRules {
         self.rank_matching(releases, |title| {
             show.matches(title) && matches_episode(title, season, number)
         })
+    }
+
+    /// Like [`Self::rank`], for a Show whose numbers run on across seasons.
+    pub(crate) fn rank_by_number<'a>(
+        &self,
+        show: &ShowName,
+        season: SeasonNumber,
+        number: EpisodeNumber,
+        releases: &'a [Release],
+    ) -> Vec<&'a Release> {
+        self.rank_matching(releases, |title| show.matches_number(title, season, number))
     }
 
     /// Like [`Self::rank`], for a Movie: the title carries the name, then the year.
@@ -692,6 +748,94 @@ mod tests {
         let us = name("The Office", Some("2005-03-24"), Some("us"));
         let rs = [release("The.Office.UK.S01E02.1080p", 1, 9)];
         assert_eq!(pick_for(&us, &ReleaseRules::default(), &rs), None);
+    }
+
+    fn one_piece_1180(title: &str) -> bool {
+        name("One Piece", Some("1999-10-20"), Some("JP")).matches_number(
+            title,
+            SeasonNumber::new(23),
+            EpisodeNumber::new(1180),
+        )
+    }
+
+    #[test]
+    fn numbers_that_run_on_accept_the_number_bare_or_under_season_one_or_its_own() {
+        for title in [
+            "One Piece 1180 1080p",
+            "One Piece - 1180 [1080p]",
+            "One Piece 1180 (1920x1080)",
+            "One Piece 1180 - 1080p",
+            "One Piece - 1180 - 10bit 1080p",
+            "One Piece S01E1180 1080p",
+            "One Piece S23E1180 1080p",
+            "One Piece 1999 1180",
+            "One Piece JP S01E1180",
+            "[Group] One Piece 1180 1080p",
+            "One Piece S01E1180 1080p WEB-DL AAC2.0 H.264",
+            "[Group] One Piece - 1180 (1080p) [ABCD1234].mkv",
+            "One Piece 1180 1080p WEB x264 AAC 5.1",
+        ] {
+            assert!(one_piece_1180(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn release_of_several_episodes_is_refused() {
+        for title in [
+            "One Piece 1156-1180",
+            "One Piece 1180-1181",
+            "One Piece 1180 ~ 1190",
+            "One Piece S01E1180-E1181",
+            "One Piece S01E1180-1181",
+            "One Piece S01E1180-S01E1181",
+            "One Piece S01E1180E1181",
+            "One Piece 1180 & 1181",
+            "One Piece 1180+1181",
+            "One Piece 1180 to 1190",
+            "One Piece 1180 through 1190 1080p",
+            "One Piece 1180 thru 1190 1080p",
+            "One Piece 1180-1181v2",
+            "One Piece 1180-EP1181",
+            "One Piece 1180–1181",
+            "One Piece 1180～1190",
+            "One Piece 1180.5",
+            "[Group] One Piece 1180-1181",
+        ] {
+            assert!(!one_piece_1180(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn release_of_another_number_season_or_title_is_refused() {
+        for title in [
+            "One Piece Movie 01 - S01E1180",
+            "One Piece 1179",
+            "One Piece S01E1179",
+            "One Piece S22E1180",
+            "Two Piece 1180",
+            "[A][B] One Piece 1180",
+        ] {
+            assert!(!one_piece_1180(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_show_titles_never_match_a_bare_number() {
+        for (show, title, wanted, expected) in [
+            ("Stub 24", "Stub 24 1180", 1180, true),
+            ("Stub", "Stub 24 1180", 24, false),
+            ("One Piece", "One Piece 1999 1080p", 1999, false),
+            ("One Piece", "One Piece S01E1999", 1999, true),
+            ("ワンピース", "1180 1080p", 1180, false),
+            ("[Oshi no Ko]", "[Oshi no Ko] 1180", 1180, true),
+        ] {
+            let matched = name(show, Some("1999-10-20"), None).matches_number(
+                title,
+                SeasonNumber::new(1),
+                EpisodeNumber::new(wanted),
+            );
+            assert_eq!(matched, expected, "{show}: {title} for {wanted}");
+        }
     }
 
     #[test]

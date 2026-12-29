@@ -13,6 +13,24 @@ use crate::shows::{
 };
 
 type Key = (SeasonNumber, EpisodeNumber);
+/// An Episode to search, its air date, and whether to search it by number alone.
+type Todo = (Key, Option<AirDate>, bool);
+
+/// Whether each season, Specials aside, starts right after the highest number of the one before.
+/// False with fewer than two seasons.
+fn numbers_run_on(episodes: impl Iterator<Item = Key>) -> bool {
+    let mut seasons = BTreeMap::new();
+    for (season, number) in episodes.filter(|(season, _)| season.get() != 0) {
+        let (first, last) = seasons.entry(season).or_insert((number, number));
+        *first = number.min(*first);
+        *last = number.max(*last);
+    }
+    let seasons: Vec<_> = seasons.into_values().collect();
+    seasons.len() > 1
+        && seasons
+            .windows(2)
+            .all(|w| w[1].0.get().checked_sub(1) == Some(w[0].1.get()))
+}
 
 /// Finds and sends Releases for a Show's Wanted Episodes.
 #[derive(Debug)]
@@ -133,7 +151,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
     async fn mark(
         self: &Arc<Self>,
         id: TmdbId,
-    ) -> Result<Option<(Running<S, I, C>, ShowSummary, Vec<(Key, Option<AirDate>)>)>, Error> {
+    ) -> Result<Option<(Running<S, I, C>, ShowSummary, Vec<Todo>)>, Error> {
         let episodes = self
             .store
             .show_episodes(id)
@@ -146,6 +164,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             .ok_or(Error::UnknownShow)?;
         let today = AirDate::from_unix_secs((self.now)()).ok_or(Error::Clock)?;
         let searches = self.store.searches(id).await?;
+        let run_on = numbers_run_on(episodes.iter().map(|(e, _)| (e.season, e.number)));
         let todo: Vec<_> = episodes
             .into_iter()
             .filter(|(e, in_library)| {
@@ -155,7 +174,10 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
                             && matches!(last.outcome, SearchOutcome::Sent(_))
                     })
             })
-            .map(|(e, _)| ((e.season, e.number), e.air_date))
+            .map(|(e, _)| {
+                let by_number = run_on && e.season.get() != 0;
+                ((e.season, e.number), e.air_date, by_number)
+            })
             .collect();
         let summary = self
             .store
@@ -175,7 +197,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             if searching.contains_key(&id) {
                 return Ok(None);
             }
-            searching.insert(id, todo.iter().map(|(key, _)| *key).collect());
+            searching.insert(id, todo.iter().map(|(key, ..)| *key).collect());
         }
         let running = Running {
             downloads: Arc::clone(self),
@@ -284,17 +306,17 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
     async fn run<P: Pause>(
         &self,
         summary: &ShowSummary,
-        todo: &[(Key, Option<AirDate>)],
+        todo: &[Todo],
         pause: &P,
     ) -> Result<(), Error> {
         let name = ShowName::new(summary);
         let mut healthy = true;
-        for &((season, number), air_date) in todo {
+        for &((season, number), air_date, by_number) in todo {
             let wanted = self.store.wanted_episodes(summary.id).await?;
             let left_out = wanted.is_some_and(|wanted| wanted.leaves_out(air_date));
             if !left_out {
                 healthy = if healthy {
-                    let healthy = self.send(summary, &name, season, number).await?;
+                    let healthy = self.send(summary, &name, season, number, by_number).await?;
                     pause.pause().await;
                     healthy
                 } else {
@@ -321,6 +343,7 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
         name: &ShowName,
         season: SeasonNumber,
         number: EpisodeNumber,
+        by_number: bool,
     ) -> Result<bool, Error> {
         let id = summary.id;
         let query = EpisodeQuery {
@@ -328,11 +351,16 @@ impl<S: ShowStore, I: Indexer, C: TorrentClient> Downloads<S, I, C> {
             title: &summary.title,
             season,
             number,
+            by_number,
         };
         let Ok(releases) = self.indexer.search(&query).await else {
             return self.fail(id, season, number).await.map(|()| false);
         };
-        let ranked = self.rules.rank(name, season, number, &releases);
+        let ranked = if by_number {
+            self.rules.rank_by_number(name, season, number, &releases)
+        } else {
+            self.rules.rank(name, season, number, &releases)
+        };
         let key = EpisodeKey {
             show: id,
             season,
@@ -1604,5 +1632,111 @@ mod tests {
         assert!(matches!(search, Err(Error::Store)), "search: {search:?}");
         let rows = block_on(rig.downloads.episodes(show_id())).map(|rows| rows.len());
         assert!(matches!(rows, Err(Error::Store)), "episodes: {rows:?}");
+    }
+
+    #[test]
+    fn numbers_run_on_only_when_each_season_continues_the_one_before() {
+        let cases: [(&[(u16, u16)], bool); 13] = [
+            (&[(1, 1), (1, 2), (2, 3), (2, 4)], true),
+            (&[], false),
+            (&[(1, 1), (1, 2)], false),
+            (&[(1, 1), (1, 2), (2, 1)], false),
+            (&[(1, 1), (1, 2), (2, 4)], false),
+            (&[(1, 1), (1, 2), (2, 2)], false),
+            (&[(1, 1), (2, 2), (3, 1)], false),
+            (&[(0, 1), (0, 2), (1, 1), (1, 2), (2, 3)], true),
+            (&[(0, 1), (1, 2)], false),
+            (&[(1, 1), (1, 3), (2, 4)], true),
+            (&[(2, 4), (2, 3), (1, 2), (1, 1)], true),
+            (&[(1, 1), (3, 2)], true),
+            (&[(1, 65535), (2, 0)], false),
+        ];
+        for (episodes, expected) in cases {
+            let keys = episodes.iter().map(|&(season, number)| key(season, number));
+            assert_eq!(numbers_run_on(keys), expected, "{episodes:?}");
+        }
+    }
+
+    /// An aired Episode of `season`.
+    fn episode_in(season: u16, number: u16, in_library: bool) -> (Episode, bool) {
+        let (mut episode, _) = episode(number, Some("2024-06-01"));
+        episode.season = SeasonNumber::new(season);
+        (episode, in_library)
+    }
+
+    fn offer_in(rig: &Rig, season: u16, number: u16, releases: Vec<Release>) {
+        let mut results = rig.indexer.results.lock().expect("lock");
+        results.insert((season, number), releases);
+    }
+
+    fn by_number(rig: &Rig) -> Vec<bool> {
+        rig.indexer.by_number.lock().expect("lock").clone()
+    }
+
+    #[test]
+    fn show_whose_numbers_run_on_is_searched_by_number_however_the_search_starts() {
+        for scheduled in [false, true] {
+            let episodes = vec![
+                episode_in(0, 1, false),
+                episode_in(1, 1, true),
+                episode_in(1, 2, true),
+                episode_in(2, 3, false),
+            ];
+            let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+            offer_in(
+                &rig,
+                0,
+                1,
+                vec![
+                    release("Breaking Bad 01 1080p", "5", 99),
+                    release("Breaking.Bad.S00E01.1080p", "1", 1),
+                ],
+            );
+            offer_in(
+                &rig,
+                2,
+                3,
+                vec![
+                    release("Breaking Bad 03 2160p", "9", 99),
+                    release("Breaking Bad 03-04 1080p", "8", 50),
+                    release("[Group] Breaking Bad 03 1080p", "3", 1),
+                ],
+            );
+            if scheduled {
+                search_wanted(&rig).expect("pass");
+            } else {
+                run(&rig.downloads);
+            }
+            assert_eq!(queried(&rig), [(0, 1), (2, 3)], "scheduled: {scheduled}");
+            assert_eq!(by_number(&rig), [false, true], "scheduled: {scheduled}");
+            assert_eq!(added(&rig), [hash(1), hash(3)], "scheduled: {scheduled}");
+        }
+    }
+
+    #[test]
+    fn restarting_or_single_season_show_keeps_its_search_and_rules() {
+        let restarting = vec![
+            episode_in(1, 1, true),
+            episode_in(1, 2, true),
+            episode_in(2, 1, false),
+        ];
+        let single = vec![episode_in(1, 1, true), episode_in(1, 2, false)];
+        for (episodes, season, number) in [(restarting, 2, 1), (single, 1, 2)] {
+            let rig = rig_with(FakeStore::default(), FakeIndexer::default(), episodes);
+            let tag = format!("S{season:02}E{number:02}");
+            offer_in(
+                &rig,
+                season,
+                number,
+                vec![
+                    release(&format!("Breaking Bad {number:02} 1080p"), "5", 99),
+                    release(&format!("[Group] Breaking Bad {tag} 1080p"), "6", 98),
+                    release(&format!("Breaking.Bad.{tag}.1080p"), "1", 1),
+                ],
+            );
+            run(&rig.downloads);
+            assert_eq!(by_number(&rig), [false], "{tag}");
+            assert_eq!(added(&rig), [hash(1)], "{tag}");
+        }
     }
 }

@@ -602,6 +602,7 @@ impl AlbumStore for FakeAlbumStore {
 pub(crate) struct FakeIndexer {
     pub(crate) results: Results,
     pub(crate) queries: Queries,
+    pub(crate) by_number: Arc<Mutex<Vec<bool>>>,
     pub(crate) movie_results: Arc<Mutex<Vec<Release>>>,
     pub(crate) movie_queries: MovieQueries,
     pub(crate) album_results: Arc<Mutex<Vec<Release>>>,
@@ -619,6 +620,7 @@ impl Indexer for FakeIndexer {
             query.season,
             query.number,
         ));
+        self.by_number.lock().expect("lock").push(query.by_number);
         if self.fail_search {
             return Err(Error::Indexer);
         }
