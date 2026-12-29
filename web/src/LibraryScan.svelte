@@ -7,15 +7,16 @@
   type Episode = { season: number; number: number }
   type ListedFile = { path: string; reason: string; episodes: Episode[]; more: number }
   type Suggestion = { path: string; number: Episode; on_tmdb: boolean; suggested: Episode }
+  // What saving a folder would add and list.
+  type Outcome = { episodes_to_add: number; listed: ListedFile[] }
   type Matched = {
     folder: string
     files: number
-    match: {
+    match: Outcome & {
       show: Show
       new_episodes_only: boolean | null
-      episodes_to_add: number
-      listed: ListedFile[]
       suggested: Suggestion[]
+      answers: { accepted: Outcome; rejected: Outcome } | null
     }
     to_check: null
     // The Admin chose the Show; the server then skips its own comparison when saving.
@@ -67,6 +68,23 @@
     'suggested' in v &&
     isEpisode(v.suggested)
 
+  const isOutcome = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'episodes_to_add' in v &&
+    typeof v.episodes_to_add === 'number' &&
+    'listed' in v &&
+    Array.isArray(v.listed) &&
+    v.listed.every(isListedFile)
+
+  const isAnswers = (v: unknown) =>
+    typeof v === 'object' &&
+    v !== null &&
+    'accepted' in v &&
+    isOutcome(v.accepted) &&
+    'rejected' in v &&
+    isOutcome(v.rejected)
+
   const isMatch = (v: unknown) =>
     typeof v === 'object' &&
     v !== null &&
@@ -74,14 +92,12 @@
     isShow(v.show) &&
     'new_episodes_only' in v &&
     (v.new_episodes_only === null || typeof v.new_episodes_only === 'boolean') &&
-    'episodes_to_add' in v &&
-    typeof v.episodes_to_add === 'number' &&
-    'listed' in v &&
-    Array.isArray(v.listed) &&
-    v.listed.every(isListedFile) &&
+    isOutcome(v) &&
     'suggested' in v &&
     Array.isArray(v.suggested) &&
-    v.suggested.every(isSuggestion)
+    v.suggested.every(isSuggestion) &&
+    'answers' in v &&
+    (v.answers === null ? v.suggested.length === 0 : isAnswers(v.answers))
 
   const isToCheck = (v: unknown, files: unknown) =>
     typeof v === 'object' &&
@@ -233,6 +249,8 @@
   // By TMDB id; no entry means New Episodes only.
   const choices = new SvelteMap<number, boolean>()
   const newOnly = (tmdbId: number) => choices.get(tmdbId) ?? true
+  // By TMDB id, true for Accept; no entry means not answered.
+  const answers = new SvelteMap<number, boolean>()
   let reviewHeading = $state<HTMLHeadingElement>()
   let report = $state<{ title: string; lines: string[] }[] | null>(null)
   let reportHeading = $state<HTMLHeadingElement>()
@@ -242,6 +260,27 @@
   type Opening = { row: Folder; files: number; button: HTMLButtonElement }
   // A new object for each opening, so that the same row gets a new dialog.
   let opening = $state.raw<Opening | null>(null)
+
+  function outcome({ match }: Matched): Outcome {
+    const accept = answers.get(match.show.tmdb_id)
+    if (accept === undefined || !match.answers) return match
+    return accept ? match.answers.accepted : match.answers.rejected
+  }
+
+  function setAnswer(tmdbId: number, name: string, accept: boolean | null) {
+    if (accept === null) answers.delete(tmdbId)
+    else answers.set(tmdbId, accept)
+    error = ''
+    const what = accept === null ? 'not answered' : accept ? 'accepted' : 'rejected'
+    status = `Suggested Episodes ${what} for ${name}. The counts are updated.`
+  }
+
+  // Forgets the answer of a Show whose files were read again; says so if a suggestion is left.
+  function dropAnswer({ tmdb_id }: Show, name: string, rows: Matched[]) {
+    return answers.delete(tmdb_id) && rows.some((f) => f.match.suggested.length > 0)
+      ? ` The answer for ${name} is cleared, because its files were read again.`
+      : ''
+  }
 
   // Safari does not focus a clicked button, and the dialog gives the focus back to what had it.
   function openPicker(row: Folder, files: number, button: HTMLButtonElement) {
@@ -314,6 +353,12 @@
     ]
     const i = buttons.indexOf(button)
     const next = buttons[i + 1] ?? buttons[i - 1]
+    const [opened] = read
+    const shown = read.slice(0, joined)
+    const old = asked[0].match?.show
+    const dropped =
+      dropAnswer(opened.match.show, showName, shown) +
+      (old ? dropAnswer(old, label(old), read.slice(joined)) : '')
     scanned =
       scanned?.map((f) => {
         const i = asked.indexOf(f)
@@ -321,7 +366,6 @@
         // Only the folder the dialog was opened from becomes picked; the others stay as they were.
         return { ...read[i], picked: i === 0 || (f.match !== null && f.picked) }
       }) ?? null
-    const [opened] = read
     cleared.delete(opened.folder)
     await tick()
     // A changed folder keeps the focus on its own button, in its new place.
@@ -333,12 +377,11 @@
           )
     ;(target ?? reviewHeading)?.focus()
     const { new_episodes_only: kept, episodes_to_add: add } = opened.match
-    const shown = read.slice(0, joined)
     const none = kept !== null && shown.every((f) => f.match.episodes_to_add === 0)
     const toAdd = none ? 'No Episode to add.' : toAddText(add)
     const shared = joined > 1 ? ` ${String(joined)} folders are matched to this Show.` : ''
     const held = heldBackText(opened.match.suggested.length)
-    status = `${opened.folder} is matched to ${showName}. ${fileCount(opened.files)}. ${toAdd}${held}${shared}`
+    status = `${opened.folder} is matched to ${showName}. ${fileCount(opened.files)}. ${toAdd}${held}${shared}${dropped}`
   }
 
   const reasonOf = (body: unknown) =>
@@ -357,6 +400,7 @@
     scanned = null
     cleared.clear()
     choices.clear()
+    answers.clear()
     report = null
     error = ''
     status = 'Scanning the TV Library folder. This can take a minute or more.'
@@ -396,6 +440,7 @@
           match.new_episodes_only === null ? newOnly(match.show.tmdb_id) : undefined,
         picked,
         suggestions: match.suggested,
+        accept_suggestions: answers.get(match.show.tmdb_id),
       })
       const body: unknown = res.status === 200 || res.status === 409 ? await res.json() : null
       return { code: res.status, body }
@@ -502,7 +547,10 @@
   {/if}
 {/snippet}
 
-{#snippet listedDetails({ folder, match: { listed, suggested } }: Matched)}
+{#snippet listedDetails(row: Matched)}
+  {@const { folder, match } = row}
+  {@const { suggested } = match}
+  {@const { listed } = outcome(row)}
   {@const unused = listed.filter((f) => f.reason !== 'other_title')}
   {@const titled = listed.filter((f) => f.reason === 'other_title')}
   {@render fileList(
@@ -549,6 +597,27 @@
   {/if}
 {/snippet}
 
+{#snippet suggestedAnswer({ show, folders }: Group, name: string)}
+  {#if folders.some((f) => f.match.suggested.length > 0)}
+    <label>
+      Suggested Episodes
+      <select
+        aria-label="Suggested Episodes for {name}"
+        bind:value={
+          () => answers.get(show.tmdb_id) ?? null,
+          (v) => {
+            setAnswer(show.tmdb_id, name, v)
+          }
+        }
+      >
+        <option value={null}>Not answered</option>
+        <option value={true}>Accept</option>
+        <option value={false}>Reject</option>
+      </select>
+    </label>
+  {/if}
+{/snippet}
+
 {#snippet changeShow(row: Matched)}
   <button
     type="button"
@@ -575,8 +644,8 @@
     {#if withPoster}{@render poster(row.match.show)}{/if}
     {rowName(row)}
   </label>
-  {@const held = heldBackText(row.match.suggested.length)}
-  <p>{fileCount(row.files)}. {toAddText(row.match.episodes_to_add)}{held}</p>
+  {@const held = heldBackText(answers.has(row.match.show.tmdb_id) ? 0 : row.match.suggested.length)}
+  <p>{fileCount(row.files)}. {toAddText(outcome(row).episodes_to_add)}{held}</p>
 {/snippet}
 
 {#snippet unchanged(row: Matched)}
@@ -644,9 +713,11 @@
     </p>
     {#if review.matched.some((g) => g.folders.some((f) => f.match.suggested.length > 0))}
       <p>
-        Some files have the title of another Episode than the one they are numbered as. This page
-        lists the suggested Episodes but cannot save these files yet. With Everything, an aired
-        Episode found only in such a file is Wanted and may be downloaded.
+        Some files have the title of another Episode than the one they are numbered as. For each
+        Show under Matched, Accept uses the suggested Episodes, and Reject uses the numbers in the
+        file names. With no answer, these files are not saved. After Reject, a file whose number is
+        not on TMDB is not saved either. With Everything, an aired Episode found only in a file that
+        is not saved is Wanted and may be downloaded.
       </p>
     {/if}
     <fieldset disabled={busy}>
@@ -658,6 +729,7 @@
             {#if folders.length === 1}
               {@render selectable(folders[0], true)}
               {@render wanted(group, rowName(folders[0]))}
+              {@render suggestedAnswer(group, rowName(folders[0]))}
               {@render changeShow(folders[0])}
               {@render listedDetails(folders[0])}
             {:else}
@@ -671,6 +743,7 @@
                 <p>With Everything, Episodes found only in a folder you do not save are Wanted.</p>
               {/if}
               {@render wanted(group, label(show))}
+              {@render suggestedAnswer(group, label(show))}
               <ul>
                 {#each folders as row (row.folder)}
                   <li>
@@ -782,6 +855,9 @@
   }
   select {
     max-width: 100%;
+  }
+  label + label {
+    margin-top: 8px;
   }
   label + button {
     margin-top: 8px;
