@@ -584,6 +584,55 @@ test('a suggestion under Nothing to add is listed without the paragraph', async 
   await expect(rows(page, 'Nothing to add').getByRole('combobox')).toHaveCount(0)
 })
 
+test('a Show whose only news is a suggestion is under Matched while an answer can add an Episode', async ({
+  page,
+}) => {
+  const adds = (accepted: number, rejected: number) => ({
+    accepted: { episodes_to_add: accepted, listed: [] },
+    rejected: { episodes_to_add: rejected, listed: [] },
+  })
+  const only = (folder: string, s: ReturnType<typeof show>, o: Options) =>
+    matched(folder, s, { add: 0, newOnly: true, ...o })
+  const suggesting = (folder: string) => [suggestion(`${folder}.mkv`, 1, 2)]
+  const d = show(4, 'D')
+  await scanned(
+    page,
+    only('a', show(1, 'A'), { suggested: suggesting('a'), answers: adds(1, 0) }),
+    only('b', show(2, 'B'), { suggested: suggesting('b'), answers: adds(0, 1) }),
+    only('c', show(3, 'C'), { suggested: suggesting('c'), answers: adds(0, 0) }),
+    only('d1', d, { suggested: suggesting('d1'), answers: adds(0, 0) }),
+    only('d2', d, { answers: adds(1, 0) }),
+  )
+  const three = [/A \(2001\) from a/, /B \(2001\) from b/, /D \(2001\)/]
+  await expect(rows(page, 'Matched')).toHaveText(three)
+  await expect(rows(page, 'Nothing to add')).toHaveText([/C \(2001\) from c/])
+  await expect(rows(page, 'Nothing to add').locator('summary')).toHaveText(
+    '1 file with a suggested Episode in c',
+  )
+  await expect(rows(page, 'Nothing to add').getByRole('combobox')).toHaveCount(0)
+  await expect(page.getByRole('status')).toHaveText(
+    'Scan finished: 4 to save, 0 to check, 1 with nothing to add. 4 files with a suggested Episode will not be saved.',
+  )
+  const counts = rows(page, 'Matched')
+    .nth(0)
+    .getByText(/^\d+ files?\. /)
+  const unanswered =
+    '2 files. No Episode will be added to the Library. 1 file with a suggested Episode will not be saved.'
+  const select = answerOf(page, 'A (2001) from a')
+  await expect(counts).toHaveText(unanswered)
+  await expect(select.locator('option:checked')).toHaveText('Not answered')
+
+  for (const [option, says] of [
+    ['Accept', '2 files. 1 Episode will be added to the Library.'],
+    ['Reject', '2 files. No Episode will be added to the Library.'],
+    ['Not answered', unanswered],
+  ]) {
+    await select.selectOption(option)
+    await expect(counts).toHaveText(says)
+    await expect(rows(page, 'Matched')).toHaveText(three)
+  }
+})
+
 test('an answer changes the counts and lists of every folder of its Show, and sends nothing', async ({
   page,
 }) => {
@@ -736,7 +785,7 @@ test('the save sends the answer of each Show with its suggestions', async ({ pag
     false,
   ])
   await expect(rows(page, 'Saved').first()).toHaveText(
-    'A (2001) from a: 1 Episode added to the Library. Episodes wanted: New Episodes only. 1 file with a suggested Episode was not saved.',
+    'A (2001) from a: 1 Episode added to the Library. Episodes wanted: New Episodes only. 1 file with a suggested Episode was not saved. Scan again to review.',
   )
 })
 
@@ -1121,8 +1170,8 @@ test('the report says what the server answered, and a new scan removes it', asyn
   await saveButton(page).click()
 
   await expect(rows(page, 'Saved')).toHaveText([
-    'A (2001) from a: No Episodes added to the Library. Episodes wanted: Everything. 1 file with a suggested Episode was not saved.',
-    'C (2001) from c: 1 Episode added to the Library. Episodes wanted: New Episodes only. 2 files with a suggested Episode were not saved.',
+    'A (2001) from a: No Episodes added to the Library. Episodes wanted: Everything. 1 file with a suggested Episode was not saved. Scan again to review.',
+    'C (2001) from c: 1 Episode added to the Library. Episodes wanted: New Episodes only. 2 files with a suggested Episode were not saved. Scan again to review.',
     'D (2001) from d: 2 Episodes added to the Library. Episodes wanted: New Episodes only.',
   ])
   await expect(rows(page, 'Not saved')).toHaveText([
@@ -2079,13 +2128,41 @@ test('a Show that gets a chosen folder is placed and announced as a whole', asyn
       section: 'Nothing to add',
       says: 'No Episode to add.',
     },
+    {
+      opened: 'v',
+      s: show(14, 'S'),
+      adds: 0,
+      other: 0,
+      suggested: true,
+      rejected: 1,
+      section: 'Matched',
+      says: 'No Episode will be added to the Library. 1 file with a suggested Episode will not be saved.',
+    },
+    {
+      opened: 'u',
+      s: show(15, 'T'),
+      adds: 0,
+      other: 0,
+      suggested: true,
+      section: 'Nothing to add',
+      says: 'No Episode to add. 1 file with a suggested Episode will not be saved.',
+    },
   ]
-  const kept = (folder: string, s: ReturnType<typeof show>, add: number) =>
-    matched(folder, s, { add, newOnly: true })
-  const read = await previews(
-    page,
-    ...cases.map((c) => answer(kept(c.opened, c.s, c.adds), kept(`${c.s.title}1`, c.s, c.other))),
-  )
+  const kept = (folder: string, s: ReturnType<typeof show>, add: number, o: Options = {}) =>
+    matched(folder, s, { add, newOnly: true, ...o })
+  // What a preview reads. With a suggestion, only the other folder's answers can add.
+  const opened = (c: (typeof cases)[number]) =>
+    kept(c.opened, c.s, c.adds, c.suggested ? { suggested: [suggestion('s.mkv', 1, 2)] } : {})
+  const other = (c: (typeof cases)[number]) =>
+    kept(`${c.s.title}1`, c.s, c.other, {
+      answers: c.suggested
+        ? {
+            accepted: { episodes_to_add: 0, listed: [] },
+            rejected: { episodes_to_add: c.rejected ?? 0, listed: [] },
+          }
+        : undefined,
+    })
+  const read = await previews(page, ...cases.map((c) => answer(opened(c), other(c))))
   await searches(page, ...cases.map((c) => found(c.s)))
   await scanned(
     page,
@@ -2749,9 +2826,8 @@ test('the page reads the answer of the real server', async ({ page }) => {
   await button(page).click()
 
   const row = page.getByRole('listitem').filter({ hasText: 'Stub Other (2019) from by_nfo' })
-  await expect(row).toContainText('2 files.')
-  await expect(row.locator('summary')).toHaveText('1 file not fully used in by_nfo')
-  await row.locator('summary').click()
+  await expect(row).toContainText('3 files.')
+  await row.getByText('1 file not fully used in by_nfo', { exact: true }).click()
   await expect(row.getByText('trailer.mkv: no season and Episode number.')).toBeVisible()
   await expect(rows(page, 'To check')).toHaveText([
     'unknown_2020: 1 file. No certain match on TMDB. Choose a Show',

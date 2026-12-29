@@ -362,13 +362,16 @@ test('two Users keep their own Watched marks and share New Episodes only', async
     await newOnly(page).uncheck()
     await expect(pilot(page)).toContainText('· Wanted')
   } finally {
-    await page.request.delete('/api/subscriptions/7')
+    const removed = await page.request.delete('/api/subscriptions/7', {
+      headers: { 'content-type': 'application/json' },
+    })
+    expect.soft(removed.status()).toBe(204)
     await other.close()
   }
 })
 
 // Here, not with the other scan tests: a real Subscription must not overlap the journey above.
-test('saving a scanned folder adds its files to the Library', async ({ page }, testInfo) => {
+test('each answer to a suggested Episode saves what the page said', async ({ page }, testInfo) => {
   test.skip(
     testInfo.project.name !== 'desktop',
     'Subscriptions are household-wide and the stub has one such Show',
@@ -377,26 +380,59 @@ test('saving a scanned folder adds its files to the Library', async ({ page }, t
   await page.goto('/library-scan')
   const scan = page.getByRole('button', { name: 'Scan the TV Library folder' })
   const listed = (section: string) => page.locator(`h3:text-is("${section}") + ul > li`)
+  const name = 'Stub Other (2019) from by_nfo'
+  const box = page.getByRole('checkbox', { name })
+  const answer = page.getByRole('combobox', { name: `Suggested Episodes for ${name}` })
+  const counts = page
+    .getByRole('listitem')
+    .filter({ hasText: name })
+    .getByText(/^\d+ files?\. /)
+  const unsubscribe = () =>
+    page.request.delete('/api/subscriptions/8', {
+      headers: { 'content-type': 'application/json' },
+    })
+  async function save(shown: string, saved: string, statuses: string[]) {
+    await expect(counts).toHaveText(shown)
+    await page.getByRole('button', { name: 'Save selected Shows' }).click()
+    await expect(listed('Saved')).toHaveText([`${name}: ${saved}`])
+    const episodes = await page.request.get('/api/subscriptions/8/episodes')
+    expect(await episodes.json()).toMatchObject(statuses.map((status) => ({ status })))
+  }
+  const unanswered = ' 1 file with a suggested Episode will not be saved.'
   try {
     await scan.click()
-    await expect(
-      page.getByRole('checkbox', { name: 'Stub Other (2019) from by_nfo' }),
-    ).toBeChecked()
-    await page.getByRole('button', { name: 'Save selected Shows' }).click()
-    await expect(listed('Saved')).toHaveText([
-      'Stub Other (2019) from by_nfo: 2 Episodes added to the Library. Episodes wanted: New Episodes only.',
-    ])
+    await expect(box).toBeChecked()
+    await expect(answer.locator('option:checked')).toHaveText('Not answered')
+    await save(
+      `3 files. 1 Episode will be added to the Library.${unanswered}`,
+      '1 Episode added to the Library. Episodes wanted: New Episodes only. 1 file with a suggested Episode was not saved. Scan again to review.',
+      ['library', 'left_out', 'left_out'],
+    )
 
-    const episodes = await page.request.get('/api/subscriptions/8/episodes')
-    expect(await episodes.json()).toMatchObject([
-      { status: 'library' },
-      { status: 'library' },
-      { status: 'left_out' },
-    ])
     await scan.click()
-    await expect(listed('Nothing to add')).toContainText(['Stub Other (2019) from by_nfo'])
+    await expect(box).toBeChecked()
+    await expect(counts).toHaveText(
+      `3 files. No Episode will be added to the Library.${unanswered}`,
+    )
+    await answer.selectOption('Accept')
+    await save(
+      '3 files. 1 Episode will be added to the Library.',
+      '1 Episode added to the Library. Episodes wanted: New Episodes only.',
+      ['library', 'left_out', 'library'],
+    )
+    await scan.click()
+    await expect(listed('Nothing to add')).toContainText([name])
+
+    expect((await unsubscribe()).status()).toBe(204)
+    await scan.click()
+    await answer.selectOption('Reject')
+    await save(
+      '3 files. 2 Episodes will be added to the Library.',
+      '2 Episodes added to the Library. Episodes wanted: New Episodes only.',
+      ['library', 'library', 'left_out'],
+    )
   } finally {
-    await page.request.delete('/api/subscriptions/8')
+    expect.soft((await unsubscribe()).status()).toBe(204)
   }
 })
 

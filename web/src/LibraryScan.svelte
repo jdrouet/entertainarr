@@ -213,6 +213,12 @@
     return `${codes} ${episodes.length === 1 ? 'is' : 'are'} not on TMDB.`
   }
 
+  // Saving adds an Episode with no answer or with one of the two; the answer given does not count.
+  const canAdd = ({ match }: Matched) =>
+    [match, match.answers?.accepted, match.answers?.rejected].some(
+      (o) => (o?.episodes_to_add ?? 0) > 0,
+    )
+
   function sections(folders: Folder[]) {
     const matched = folders
       .filter((f): f is Matched => f.match !== null)
@@ -226,8 +232,7 @@
     const groups = Object.values(byId).toSorted(
       (a, b) => label(a.show).localeCompare(label(b.show)) || a.show.tmdb_id - b.show.tmdb_id,
     )
-    const hasSomethingToSave = (g: Group) =>
-      g.kept === null || g.folders.some((f) => f.match.episodes_to_add > 0)
+    const hasSomethingToSave = (g: Group) => g.kept === null || g.folders.some(canAdd)
     return {
       matched: groups.filter(hasSomethingToSave),
       nothingToAdd: groups.filter((g) => !hasSomethingToSave(g)),
@@ -377,7 +382,7 @@
           )
     ;(target ?? reviewHeading)?.focus()
     const { new_episodes_only: kept, episodes_to_add: add } = opened.match
-    const none = kept !== null && shown.every((f) => f.match.episodes_to_add === 0)
+    const none = kept !== null && !shown.some(canAdd)
     const toAdd = none ? 'No Episode to add.' : toAddText(add)
     const shared = joined > 1 ? ` ${String(joined)} folders are matched to this Show.` : ''
     const held = heldBackText(opened.match.suggested.length)
@@ -507,7 +512,8 @@
       }
       if (code === 200 && isSaved(body)) {
         const { undecided } = body
-        const held = heldBackText(undecided, undecided === 1 ? 'was not' : 'were not')
+        const verb = undecided === 1 ? 'was not' : 'were not'
+        const held = undecided === 0 ? '' : `${heldBackText(undecided, verb)} Scan again to review.`
         saved.push(
           `${rowName(row)}: ${addedText(body.episodes_added)} Episodes wanted: ${choice(body.new_episodes_only)}.${held}`,
         )
