@@ -95,6 +95,9 @@ fn season_episode(token: &str) -> Option<(u16, u16)> {
     Some((digits(season)?, digits(episode)?))
 }
 
+/// Words that can stand before an Episode number, longest first so a prefix strips whole.
+const EPISODE_WORDS: [&str; 5] = ["episodes", "episode", "eps", "ep", "e"];
+
 /// True for a normalised token that starts like `1181`, `e1181`, `ep1181` or `s01e1181`, alone or
 /// followed by a version, another Episode or `end`; false for `1080p`, `10bit` or `1920x1080`.
 fn numbers_an_episode(token: &str) -> bool {
@@ -102,9 +105,9 @@ fn numbers_an_episode(token: &str) -> bool {
     let episode = token
         .strip_prefix('s')
         .map_or(token, |t| t.trim_start_matches(digit));
-    let number = episode
-        .strip_prefix("ep")
-        .or_else(|| episode.strip_prefix('e'))
+    let number = EPISODE_WORDS
+        .iter()
+        .find_map(|word| episode.strip_prefix(word))
         .unwrap_or(episode);
     let rest = number.trim_start_matches(digit);
     rest.len() < number.len() && (rest.is_empty() || rest.starts_with(['v', 'e']))
@@ -224,11 +227,11 @@ impl ShowName {
                         .is_none_or(|q| q >= number.get())
             }
         });
-        let connectors = ["and", "to", "through", "thru", "ep", "episode"];
+        let connectors = ["and", "to", "through", "thru"];
         // Only the ASCII part of a token can number an Episode, as in `第1181話`.
         let next = rest
             .map(|t| t.trim_matches(|c: char| !c.is_ascii()))
-            .find(|t| !t.is_empty() && !connectors.contains(t));
+            .find(|t| !t.is_empty() && !connectors.contains(t) && !EPISODE_WORDS.contains(t));
         !self.words.is_empty() && found && next.is_none_or(|t| !numbers_an_episode(t))
     }
 }
@@ -806,6 +809,7 @@ mod tests {
             "One Piece 1180 v2 1080p",
             "One Piece 1180 S23 1080p",
             "One Piece 1180 ワンピース 1080p",
+            "One Piece 1180 Episode Title 1080p",
         ] {
             assert!(one_piece_1180(title), "{title}");
         }
@@ -838,6 +842,10 @@ mod tests {
             "One Piece 1180 - Episode 1181",
             "One Piece 1180 и 1181 1080p",
             "One Piece 1180 〜 第1181話 1080p",
+            "One Piece 1180-Episode1181 1080p",
+            "One Piece 1180-Eps1181 1080p",
+            "One Piece 1180 Episodes 1181 1080p",
+            "One Piece 1180 - E 1181 1080p",
         ] {
             assert!(!one_piece_1180(title), "{title}");
         }
