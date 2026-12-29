@@ -27,6 +27,10 @@ _Avoid_: series, tv show, program
 **Episode**:
 One aired or announced instalment of a Show, identified by season and number.
 
+**Numbers run on**:
+Said of a Show with at least two seasons, not counting Specials, where every season after the first starts at the number right after the highest one of the season before.
+_Avoid_: absolute numbering
+
 **Movie**:
 A feature film, identified by its TMDB id.
 _Avoid_: film

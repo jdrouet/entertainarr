@@ -190,7 +190,11 @@ impl Indexer for Prowlarr {
             .query(&by_id, "tvsearch", TV_CATEGORY)
             .await
             .unwrap_or_default();
-        let by_title = format!("{} S{season:02}E{number:02}", query.title);
+        let by_title = if query.by_number {
+            format!("{} {number:02}", query.title)
+        } else {
+            format!("{} S{season:02}E{number:02}", query.title)
+        };
         found.extend(self.query(&by_title, "search", TV_CATEGORY).await?);
         Ok(found)
     }
@@ -452,12 +456,44 @@ mod tests {
             title: "Breaking Bad",
             season: SeasonNumber::new(1),
             number: EpisodeNumber::new(2),
+            by_number: false,
         };
         within(prowlarr.search(&query)).await
     }
 
     fn titles(releases: &[Release]) -> Vec<&str> {
         releases.iter().map(|r| r.title.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn show_whose_numbers_run_on_is_searched_by_title_and_number() {
+        for (season, number, id, text) in [
+            (
+                23,
+                1180,
+                "{TmdbId:7}{Season:23}{Episode:1180}",
+                "Breaking Bad 1180",
+            ),
+            (1, 5, "{TmdbId:7}{Season:1}{Episode:5}", "Breaking Bad 05"),
+        ] {
+            let stub = stub(vec![(200, BY_ID), (200, BY_TITLE)]).await;
+            let query = EpisodeQuery {
+                show: TmdbId::new(7).expect("id"),
+                title: "Breaking Bad",
+                season: SeasonNumber::new(season),
+                number: EpisodeNumber::new(number),
+                by_number: true,
+            };
+            within(stub.prowlarr().search(&query))
+                .await
+                .expect("search");
+            let heads = stub.finish().await;
+            let sent: Vec<_> = heads
+                .iter()
+                .map(|head| param(&url(head), "query"))
+                .collect();
+            assert_eq!(sent, [id, text], "{text}");
+        }
     }
 
     #[tokio::test]

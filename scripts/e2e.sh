@@ -1507,4 +1507,25 @@ grep -rqaF -e "$lidarr_key" -e "$wrong_lidarr_key" "$dir" || status=$?
 [ "$status" = 1 ] || fail "a file under the e2e directory holds a lidarr key (grep exit $status)"
 config=
 
+# Stub Endless's numbers run on: its third Episode is found by number, past a range with more seeders.
+sed "s|^database = .*|database = \"$dir/endless.sqlite\"|" "$dir/config.toml" >"$dir/endless.toml"
+config="$dir/endless.toml"
+start
+s=$(req POST /api/sign-in -H "$json" -d '{"username":"admin","password":"correct horse"}') || fail "endless sign-in request"
+expect_status 204 "$s" "endless sign-in"
+cookie=$(grep -i '^set-cookie:' "$dir/h" | sed -n 's/.*\(entertainarr_session=[0-9a-f]\{64\}\).*/\1/p')
+[ -n "$cookie" ] || fail "no session cookie for the endless run"
+adds=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "adds request before the endless subscription"
+s=$(req POST /api/subscriptions -H "cookie: $cookie" -H "$json" -d '{"tmdb_id":16}') || fail "endless subscribe request"
+expect_status 201 "$s" "endless subscribe"
+seen=$adds
+for _ in $(seq 100); do
+  seen=$(curl -s --max-time 5 "http://$dstub/stub/adds") || fail "endless: adds request"
+  [ "$seen" = "$adds" ] || break
+  sleep 0.1
+done
+[ "$seen" = "${adds%]}, \"magnet:?xt=urn:btih:$(printf '3%.0s' $(seq 40))\"]" ] || fail "the endless search did not send exactly the grouped Release: $seen"
+stop
+config=
+
 echo "e2e: ok"

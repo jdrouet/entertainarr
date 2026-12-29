@@ -61,6 +61,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ]
         elif "Stub Credit 2021" in text:
             found = [{"title": "Stub.Credit.2021.1080p.WEB", "size": GIB, "seeders": 5, "magnetUrl": magnet("d")}]
+        elif text == "Stub Endless 03":
+            found = [
+                {"title": "Stub Endless 03-04 1080p", "size": GIB, "seeders": 9, "magnetUrl": magnet("4")},
+                {"title": "[Stub] Stub Endless 03 1080p", "size": GIB, "seeders": 5, "magnetUrl": magnet("3")},
+            ]
         elif "S01E01" in text:
             title = "Stub.Show.S01E01.{}.WEB"
             found = [

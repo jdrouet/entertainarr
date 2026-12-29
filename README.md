@@ -86,7 +86,7 @@ Each key can be overridden by an environment variable, which takes precedence ov
 
 The `[prowlarr]` and `[torrent]` sections are both required, and the app refuses to start without them. The torrent username and password are optional, but set both or neither. The Prowlarr and torrent base URLs must be exact, because the app follows no redirects. Both URLs must be `http` or `https`.
 
-The optional `[releases]` section sets the Release rules: resolutions like `720p`, the maximum size in MiB, and the Album audio formats, `flac` or `mp3-320`. Within a format the most seeders wins. A bad value stops the boot.
+The optional `[releases]` section sets the Release rules: resolutions like `720p`, the maximum size in MiB, and the Album audio formats, `flac` or `mp3-320`. Within a format the most seeders wins. A bad value stops the boot. A Release must name the Show, then the season and Episode number, as in `S02E05`. When a Show's numbers run on from one season to the next on TMDB, the app searches by title and number, as in `One Piece 1180`. For such a Show it also accepts a Release with the number alone or under season 1, with or without one leading group in square brackets, and refuses one where another number follows, as in `1180-1181`. Specials keep the season and Episode number.
 
 The optional `[schedule]` section sets how often the app searches Wanted Episodes, Movies and Albums, and the pause between two searches, in seconds. A bad value stops the boot.
 
