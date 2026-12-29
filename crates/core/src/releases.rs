@@ -95,30 +95,38 @@ fn season_episode(token: &str) -> Option<(u16, u16)> {
     Some((digits(season)?, digits(episode)?))
 }
 
-/// True for a normalised token such as `1181`, `1181v2`, `e1181`, `ep1181` or `s01e1181`.
+/// True for a normalised token that starts like `1181`, `e1181`, `ep1181` or `s01e1181`, alone or
+/// followed by a version, another Episode or `end`; false for `1080p`, `10bit` or `1920x1080`.
 fn numbers_an_episode(token: &str) -> bool {
-    let token = match token.rsplit_once('v') {
-        Some((number, version)) if digits(version).is_some() => number,
-        _ => token,
-    };
-    let bare = token
+    let digit = |c: char| c.is_ascii_digit();
+    let episode = token
+        .strip_prefix('s')
+        .map_or(token, |t| t.trim_start_matches(digit));
+    let number = episode
         .strip_prefix("ep")
-        .or_else(|| token.strip_prefix('e'))
-        .unwrap_or(token);
-    season_episode(token).is_some() || digits(bare).is_some()
+        .or_else(|| episode.strip_prefix('e'))
+        .unwrap_or(episode);
+    let rest = number.trim_start_matches(digit);
+    rest.len() < number.len() && (rest.is_empty() || rest.starts_with(['v', 'e']))
 }
 
-/// Lowercase alphanumeric tokens of `title`. Apostrophes vanish, `&` reads as `and`.
+/// The ASCII [`words`] of `title`.
 // ponytail: accented titles split into tokens, so they never match.
 fn normalise(title: &str) -> Vec<String> {
+    words(title, |c| c.is_ascii_alphanumeric())
+}
+
+/// Lowercase words of `title`, made of the characters `in_word` accepts. Apostrophes vanish,
+/// `&` reads as `and`.
+fn words(title: &str, in_word: fn(char) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     for c in title.chars() {
         if c == '\'' || c == '’' {
             continue;
         }
-        if c.is_ascii_alphanumeric() {
-            word.push(c.to_ascii_lowercase());
+        if in_word(c) {
+            word.extend(c.to_lowercase());
             continue;
         }
         if !word.is_empty() {
@@ -138,6 +146,8 @@ fn normalise(title: &str) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowName {
     name: Vec<String>,
+    /// Like `name`, keeping non-ASCII words.
+    words: Vec<String>,
     qualifiers: Vec<String>,
 }
 
@@ -154,11 +164,17 @@ impl ShowName {
                 qualifiers.push("uk".to_owned());
             }
         }
-        let mut name = normalise(&show.title);
-        while name.len() > 1 && name.last().is_some_and(|t| qualifiers.contains(t)) {
-            name.pop();
+        let unqualified = |mut name: Vec<String>| {
+            while name.len() > 1 && name.last().is_some_and(|t| qualifiers.contains(t)) {
+                name.pop();
+            }
+            name
+        };
+        Self {
+            name: unqualified(normalise(&show.title)),
+            words: unqualified(words(&show.title, char::is_alphanumeric)),
+            qualifiers,
         }
-        Self { name, qualifiers }
     }
 
     /// The release title starts with the name, then only qualifiers, then an `SxxEyy` token.
@@ -188,19 +204,29 @@ impl ShowName {
     }
 
     /// The name, then only qualifiers, then `number`, bare or under season 1 or its own.
-    /// Another number right after it is refused: it may be a range of Episodes.
+    /// Refused if the numbers around it may make a range of Episodes.
     fn leads_to_number(&self, title: &str, season: SeasonNumber, number: EpisodeNumber) -> bool {
-        let tokens = normalise(title);
-        let Some(rest) = tokens.strip_prefix(self.name.as_slice()) else {
+        let tokens = words(title, char::is_alphanumeric);
+        let Some(rest) = tokens.strip_prefix(self.words.as_slice()) else {
             return false;
         };
-        let mut rest = rest.iter().skip_while(|t| self.qualifiers.contains(t));
+        let skipped = rest.iter().take_while(|t| self.qualifiers.contains(t));
+        let (skipped, rest) = rest.split_at(skipped.count());
+        let mut rest = rest.iter();
         let found = rest.next().is_some_and(|t| match season_episode(t) {
             Some((s, n)) => (s == 1 || s == season.get()) && n == number.get(),
-            None => digits(t) == Some(number.get()),
+            // A smaller number right before it may start a range of Episodes.
+            None => {
+                digits(t) == Some(number.get())
+                    && skipped
+                        .last()
+                        .and_then(|q| digits(q))
+                        .is_none_or(|q| q >= number.get())
+            }
         });
-        let next = rest.find(|t| !["and", "to", "through", "thru"].contains(&t.as_str()));
-        !self.name.is_empty() && found && next.is_none_or(|t| !numbers_an_episode(t))
+        let connectors = ["and", "to", "through", "thru", "ep", "episode"];
+        let next = rest.find(|t| !connectors.contains(&t.as_str()));
+        !self.words.is_empty() && found && next.is_none_or(|t| !numbers_an_episode(t))
     }
 }
 
@@ -774,6 +800,8 @@ mod tests {
             "One Piece S01E1180 1080p WEB-DL AAC2.0 H.264",
             "[Group] One Piece - 1180 (1080p) [ABCD1234].mkv",
             "One Piece 1180 1080p WEB x264 AAC 5.1",
+            "One Piece 1180 v2 1080p",
+            "One Piece 1180 S23 1080p",
         ] {
             assert!(one_piece_1180(title), "{title}");
         }
@@ -800,6 +828,10 @@ mod tests {
             "One Piece 1180～1190",
             "One Piece 1180.5",
             "[Group] One Piece 1180-1181",
+            "One Piece S01E1180-E1181E1182 1080p",
+            "One Piece 1180-1181END 1080p",
+            "One Piece 1180-Ep.1181",
+            "One Piece 1180 - Episode 1181",
         ] {
             assert!(!one_piece_1180(title), "{title}");
         }
@@ -814,6 +846,7 @@ mod tests {
             "One Piece S22E1180",
             "Two Piece 1180",
             "[A][B] One Piece 1180",
+            "One Piece 劇場版 1180 1080p",
         ] {
             assert!(!one_piece_1180(title), "{title}");
         }
@@ -828,6 +861,11 @@ mod tests {
             ("One Piece", "One Piece S01E1999", 1999, true),
             ("ワンピース", "1180 1080p", 1180, false),
             ("[Oshi no Ko]", "[Oshi no Ko] 1180", 1180, true),
+            ("One Piece", "One Piece 1999-2000 1080p", 2000, false),
+            ("One Piece", "One Piece 1999 S01E2000", 2000, true),
+            ("ワンピース", "ワンピース 1180 1080p", 1180, true),
+            ("Pokémon", "POKÉMON 1180 1080p", 1180, true),
+            ("…", "1180 1080p", 1180, false),
         ] {
             let matched = name(show, Some("1999-10-20"), None).matches_number(
                 title,
