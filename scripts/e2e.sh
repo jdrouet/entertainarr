@@ -335,9 +335,9 @@ settled=$everything
 wait_episodes "everything"
 search_now "search after switching back"
 wait_episodes "search after switching back"
-# S02E01 alone is searched, by id and by title.
+# S02E01 alone is searched, by id and by title, at each of two enabled indexers.
 seen=$(prowlarr_queries)
-[ "$seen" = "$((queries + 2))" ] || fail "left-out Episodes: want $((queries + 2)) Prowlarr queries, got $seen"
+[ "$seen" = "$((queries + 4))" ] || fail "left-out Episodes: want $((queries + 4)) Prowlarr queries, got $seen"
 expect_adds "search after switching back"
 
 s=$(req DELETE /api/subscriptions/7 -H "cookie: $cookie" -H "$json") || fail "unsubscribe request"
@@ -838,8 +838,8 @@ for _ in $(seq 50); do
 done
 [ -n "$album_sent" ] || fail "the overdue search did not send the MP3 320 Release of Stub Album: $adds_now"
 sleep 1
-# Each search makes two indexer requests, by id and by title: six for the Episodes, two for the Movie. An Album makes one.
-[ "$(search_requests)" = "$((searches + 10))" ] || fail "the overdue search did not search exactly S01E02, S02E01, S02E02, Movie 13, Stub Album and New Album, not Undated Album"
+# At each of two enabled indexers, an Episode or Movie is searched by id and by title, an Album once.
+[ "$(search_requests)" = "$((searches + 20))" ] || fail "the overdue search did not search exactly S01E02, S02E01, S02E02, Movie 13, Stub Album and New Album, not Undated Album"
 # The 2020 Release is sent, not the 2019 one with more seeders, then the Album's MP3 320 Release, not the FLAC one with more seeders.
 [ "$(curl -s --max-time 5 "http://$xstub/stub/adds")" = "${adds%]}, \"magnet:?xt=urn:btih:$(printf 'e%.0s' $(seq 40))\", \"$mp3\"]" ] || fail "the overdue search did not send exactly the 2020 Release of Movie 13 then the MP3 320 Release of Stub Album"
 stop

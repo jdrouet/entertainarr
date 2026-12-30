@@ -3,6 +3,7 @@
 
 --downloads DIR gives every added torrent DIR as save_path, listing DIR's files; POST /stub/complete
 makes the torrents report progress 1.0, and POST /stub/forget stops listing the ones added so far.
+Prowlarr lists indexers 1 to 3 with 2 disabled; a search must name one, and only 3 answers it.
 """
 import hashlib
 import http.server
@@ -85,9 +86,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         query = parse_qs(url.query)
+        if url.path == "/api/v1/indexer":
+            if self.headers.get("X-Api-Key") != API_KEY:
+                return self.reply(401, "{}")
+            listed = [{"id": i, "enable": i != 2, "fields": [{"name": "apiKey", "value": "dummy"}]} for i in (1, 2, 3)]
+            return self.reply(200, json.dumps(listed))
         if url.path == "/api/v1/search":
             if self.headers.get("X-Api-Key") != API_KEY:
                 return self.reply(401, "{}")
+            ids = query.get("indexerIds", [])
+            if len(ids) != 1:
+                return self.reply(400, "{}")
+            if ids != ["3"]:
+                return self.reply(500, "{}")
             return self.reply(200, json.dumps(self.releases(query.get("query", [""])[0], query.get("categories", [""])[0])))
         if url.path == "/stub/release.torrent":
             if query.get("apikey") != [API_KEY]:

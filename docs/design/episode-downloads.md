@@ -15,7 +15,7 @@ Each Episode in `GET /api/subscriptions/<id>/episodes` gains a nullable `downloa
 | `searching` | none | A search is queued or running. |
 | `downloading` | `progress` (integer 0–100, or null) | A Release was sent to the torrent client. A null `progress` shows `Downloading`. |
 | `not_found` | `searched_at` (Unix seconds, integer) | The last search found no Release that matches the rules. |
-| `failed` | `searched_at` | Prowlarr or the torrent client did not respond. |
+| `failed` | `searched_at` | Indexers are enabled and none answered, Prowlarr's list of indexers could not be read, the torrent could not be fetched, or the torrent client did not respond. |
 | `import_failed` | `error` (string) | The download finished but copying it into the Library failed. The Episode stays Wanted or Left out; the next import pass retries it. |
 
 `download: null` on a Wanted Episode means it was never searched. "Search now" is `POST /api/subscriptions/<id>/search`. The response is `202` once the searches are queued, and the server marks every Wanted Episode without an active download as `searching` before it responds. The architect can rename the fields. The states and copy below must stay.
