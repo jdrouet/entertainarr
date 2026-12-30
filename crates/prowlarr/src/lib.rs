@@ -264,7 +264,7 @@ mod tests {
     use reqwest::Url;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::task::JoinHandle;
+    use tokio::task::{JoinHandle, JoinSet};
     use tokio::time::timeout;
 
     use super::*;
@@ -275,7 +275,17 @@ mod tests {
     const BY_ID: &str = r#"[{"title":"by id","size":1,"seeders":3,"protocol":"torrent","downloadUrl":"http://p/a"}]"#;
     const BY_TITLE: &str = r#"[{"title":"by title","size":2,"seeders":4,"protocol":"torrent","downloadUrl":"http://p/b"}]"#;
 
-    type Reply = (u16, &'static str);
+    #[derive(Clone, Copy)]
+    struct Reply {
+        status: u16,
+        body: &'static str,
+    }
+
+    fn now(status: u16, body: &'static str) -> Reply {
+        Reply { status, body }
+    }
+
+    type Answer = Arc<dyn Fn(&Url) -> Reply + Send + Sync>;
 
     struct Stub {
         base_url: String,
@@ -299,37 +309,60 @@ mod tests {
         String::from_utf8(buf).expect("utf8")
     }
 
-    async fn serve(listener: TcpListener, replies: Vec<Reply>, heads: Arc<Mutex<Vec<String>>>) {
-        for (status, body) in replies {
-            let (mut stream, _) = within(listener.accept()).await.expect("accept");
-            let head = read_head(&mut stream).await;
-            heads.lock().expect("lock").push(head);
-            let location = if status == 302 {
-                format!("Location: {body}\r\n")
-            } else {
-                String::new()
-            };
-            let body = if status == 302 { "" } else { body };
-            let response = format!(
-                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{location}\r\n{body}",
-                body.len()
-            );
-            within(stream.write_all(response.as_bytes()))
-                .await
-                .expect("write");
-            within(stream.shutdown()).await.expect("shutdown");
-        }
+    async fn respond(mut stream: TcpStream, answer: Answer, heads: Arc<Mutex<Vec<String>>>) {
+        let head = read_head(&mut stream).await;
+        let Reply { status, body } = answer(&url(&head));
+        heads.lock().expect("lock").push(head);
+        let (location, body) = if status == 302 {
+            (format!("Location: {body}\r\n"), "")
+        } else {
+            (String::new(), body)
+        };
+        let headers = format!(
+            "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{location}\r\n",
+            body.len()
+        );
+        // The client may have given up, so write errors are ignored.
+        let _ = stream.write_all(headers.as_bytes()).await;
+        let _ = stream.write_all(body.as_bytes()).await;
+        let _ = stream.shutdown().await;
     }
 
-    async fn stub(replies: Vec<Reply>) -> Stub {
+    async fn stub(answer: impl Fn(&Url) -> Reply + Send + Sync + 'static) -> Stub {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base_url = format!("http://{}", listener.local_addr().expect("addr"));
         let heads = Arc::new(Mutex::new(Vec::new()));
-        let task = tokio::spawn(serve(listener, replies, Arc::clone(&heads)));
+        let (answer, seen): (Answer, _) = (Arc::new(answer), Arc::clone(&heads));
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                connections.spawn(respond(stream, Arc::clone(&answer), Arc::clone(&seen)));
+            }
+        });
         Stub {
             base_url,
             heads,
             task,
+        }
+    }
+
+    /// A Prowlarr that answers the id query and the text query of a search.
+    async fn answering(by_id: (u16, &'static str), by_text: (u16, &'static str)) -> Stub {
+        stub(move |url| {
+            let (status, body) = if param(url, "type") == "search" {
+                by_text
+            } else {
+                by_id
+            };
+            now(status, body)
+        })
+        .await
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            self.task.abort();
         }
     }
 
@@ -338,9 +371,15 @@ mod tests {
             Prowlarr::new(&self.base_url, KEY).expect("client")
         }
 
-        async fn finish(self) -> Vec<String> {
-            within(self.task).await.expect("stub task");
+        fn heads(&self) -> Vec<String> {
             self.heads.lock().expect("lock").clone()
+        }
+
+        /// The search requests, in the order they arrived.
+        fn searches(&self) -> Vec<Url> {
+            let heads = self.heads();
+            let urls = heads.iter().map(|head| url(head));
+            urls.filter(|url| url.path() == "/api/v1/search").collect()
         }
     }
 
@@ -476,7 +515,7 @@ mod tests {
             ),
             (1, 5, "{TmdbId:7}{Season:1}{Episode:5}", "Breaking Bad 05"),
         ] {
-            let stub = stub(vec![(200, BY_ID), (200, BY_TITLE)]).await;
+            let stub = answering((200, BY_ID), (200, BY_TITLE)).await;
             let query = EpisodeQuery {
                 show: TmdbId::new(7).expect("id"),
                 title: "Breaking Bad",
@@ -487,34 +526,29 @@ mod tests {
             within(stub.prowlarr().search(&query))
                 .await
                 .expect("search");
-            let heads = stub.finish().await;
-            let sent: Vec<_> = heads
-                .iter()
-                .map(|head| param(&url(head), "query"))
-                .collect();
+            let searches = stub.searches();
+            let sent: Vec<_> = searches.iter().map(|url| param(url, "query")).collect();
             assert_eq!(sent, [id, text], "{text}");
         }
     }
 
     #[tokio::test]
     async fn search_asks_by_tmdb_id_then_by_title() {
-        let stub = stub(vec![(200, BY_ID), (200, BY_TITLE)]).await;
+        let stub = answering((200, BY_ID), (200, BY_TITLE)).await;
         let found = search(&stub.prowlarr()).await.expect("search");
         assert_eq!(titles(&found), ["by id", "by title"]);
-        let heads = stub.finish().await;
         let expected = [
             ("{TmdbId:7}{Season:1}{Episode:2}", "tvsearch"),
             ("Breaking Bad S01E02", "search"),
         ];
-        assert_eq!(heads.len(), 2);
-        for (head, (query, kind)) in heads.iter().zip(expected) {
-            let url = url(head);
-            assert_eq!(url.path(), "/api/v1/search");
-            assert_eq!(param(&url, "query"), query);
-            assert_eq!(param(&url, "type"), kind);
-            assert_eq!(param(&url, "categories"), "5000");
-            assert!(has_key(head), "{head}");
+        let searches = stub.searches();
+        assert_eq!(searches.len(), 2);
+        for (url, (query, kind)) in searches.iter().zip(expected) {
+            assert_eq!(param(url, "query"), query);
+            assert_eq!(param(url, "type"), kind);
+            assert_eq!(param(url, "categories"), "5000");
         }
+        assert!(stub.heads().iter().all(|head| has_key(head)));
     }
 
     async fn search_movie(prowlarr: &Prowlarr) -> Result<Vec<Release>, CoreError> {
@@ -528,34 +562,33 @@ mod tests {
 
     #[tokio::test]
     async fn movie_search_queries_by_id_then_title_in_movie_category() {
-        let stub = stub(vec![(200, BY_ID), (200, BY_TITLE)]).await;
+        let stub = answering((200, BY_ID), (200, BY_TITLE)).await;
         let found = search_movie(&stub.prowlarr()).await.expect("search");
         assert_eq!(titles(&found), ["by id", "by title"]);
-        let heads = stub.finish().await;
         let expected = [("{TmdbId:11}", "movie"), ("Stub Movie 2021", "search")];
-        assert_eq!(heads.len(), 2);
-        for (head, (query, kind)) in heads.iter().zip(expected) {
-            let url = url(head);
-            assert_eq!(param(&url, "query"), query);
-            assert_eq!(param(&url, "type"), kind);
-            assert_eq!(param(&url, "categories"), "2000");
+        let searches = stub.searches();
+        assert_eq!(searches.len(), 2);
+        for (url, (query, kind)) in searches.iter().zip(expected) {
+            assert_eq!(param(url, "query"), query);
+            assert_eq!(param(url, "type"), kind);
+            assert_eq!(param(url, "categories"), "2000");
         }
     }
 
     #[tokio::test]
     async fn movie_search_by_id_is_best_effort() {
-        let stub = stub(vec![(500, BY_ID), (200, BY_TITLE)]).await;
+        let stub = answering((500, BY_ID), (200, BY_TITLE)).await;
         let found = search_movie(&stub.prowlarr()).await.expect("search");
         assert_eq!(titles(&found), ["by title"]);
-        stub.finish().await;
+        assert_eq!(stub.heads().len(), 2);
     }
 
     #[tokio::test]
     async fn failed_movie_title_search_is_indexer_error() {
-        let stub = stub(vec![(200, "[]"), (500, "[]")]).await;
+        let stub = answering((200, "[]"), (500, "[]")).await;
         let result = search_movie(&stub.prowlarr()).await;
         assert!(matches!(result, Err(CoreError::Indexer)));
-        stub.finish().await;
+        assert_eq!(stub.heads().len(), 2);
     }
 
     async fn search_album(prowlarr: &Prowlarr) -> Result<Vec<Release>, CoreError> {
@@ -574,26 +607,24 @@ mod tests {
             {"title":"first","size":1,"seeders":3,"protocol":"torrent","downloadUrl":"http://p/a"},
             {"title":"second","size":2,"seeders":4,"protocol":"torrent","downloadUrl":"http://p/b"}
         ]"#;
-        let stub = stub(vec![(200, two)]).await;
+        let stub = answering((200, "[]"), (200, two)).await;
         let found = search_album(&stub.prowlarr()).await.expect("search");
         assert_eq!(titles(&found), ["first", "second"]);
-        let heads = stub.finish().await;
-        assert_eq!(heads.len(), 1);
-        let url = url(&heads[0]);
-        assert_eq!(url.path(), "/api/v1/search");
-        assert_eq!(param(&url, "query"), "Stub Artist Stub Album");
-        assert_eq!(param(&url, "type"), "search");
-        assert_eq!(param(&url, "categories"), "3000");
-        assert!(has_key(&heads[0]), "{}", heads[0]);
+        let searches = stub.searches();
+        assert_eq!(searches.len(), 1);
+        assert_eq!(param(&searches[0], "query"), "Stub Artist Stub Album");
+        assert_eq!(param(&searches[0], "type"), "search");
+        assert_eq!(param(&searches[0], "categories"), "3000");
+        assert!(stub.heads().iter().all(|head| has_key(head)));
     }
 
     #[tokio::test]
     async fn failed_album_search_is_indexer_error() {
         for (status, body) in [(500, "[]"), (200, "not json")] {
-            let stub = stub(vec![(status, body)]).await;
+            let stub = answering((200, "[]"), (status, body)).await;
             let result = search_album(&stub.prowlarr()).await;
             assert!(matches!(result, Err(CoreError::Indexer)), "{status} {body}");
-            stub.finish().await;
+            assert_eq!(stub.heads().len(), 1, "{status} {body}");
         }
         let prowlarr = Prowlarr::new(&closed_url().await, KEY).expect("client");
         assert!(matches!(
@@ -605,20 +636,20 @@ mod tests {
     #[tokio::test]
     async fn id_query_failure_falls_back_to_title_results() {
         for (status, body) in [(500, BY_ID), (200, "not json"), (401, "[]")] {
-            let stub = stub(vec![(status, body), (200, BY_TITLE)]).await;
+            let stub = answering((status, body), (200, BY_TITLE)).await;
             let found = search(&stub.prowlarr()).await.expect("search");
             assert_eq!(titles(&found), ["by title"], "{status} {body}");
-            stub.finish().await;
+            assert_eq!(stub.heads().len(), 2, "{status} {body}");
         }
     }
 
     #[tokio::test]
     async fn failures_are_indexer_errors() {
         for (status, body) in [(500, "[]"), (200, "not json"), (401, "[]")] {
-            let stub = stub(vec![(200, "[]"), (status, body)]).await;
+            let stub = answering((200, "[]"), (status, body)).await;
             let result = search(&stub.prowlarr()).await;
             assert!(matches!(result, Err(CoreError::Indexer)), "{status} {body}");
-            stub.finish().await;
+            assert_eq!(stub.heads().len(), 2, "{status} {body}");
         }
         let prowlarr = Prowlarr::new(&closed_url().await, KEY).expect("client");
         assert!(matches!(search(&prowlarr).await, Err(CoreError::Indexer)));
@@ -636,7 +667,7 @@ mod tests {
         ]"#
         );
         let body: &'static str = Box::leak(body.into_boxed_str());
-        let stub = stub(vec![(200, body), (200, "[]")]).await;
+        let stub = answering((200, body), (200, "[]")).await;
         let found = search(&stub.prowlarr()).await.expect("search");
         let seen: Vec<_> = found
             .iter()
@@ -649,7 +680,7 @@ mod tests {
                 ("absent seeders", 6, 0, "http://p/e")
             ]
         );
-        stub.finish().await;
+        assert_eq!(stub.heads().len(), 2);
     }
 
     #[tokio::test]
@@ -663,11 +694,11 @@ mod tests {
         ]"#
         );
         let body: &'static str = Box::leak(body.into_boxed_str());
-        let stub = stub(vec![(200, body), (200, "[]")]).await;
+        let stub = answering((200, body), (200, "[]")).await;
         let found = search(&stub.prowlarr()).await.expect("search");
         let links: Vec<_> = found.iter().map(|r| r.link.as_str()).collect();
         assert_eq!(links, ["http://p/f", hex.as_str()]);
-        stub.finish().await;
+        assert_eq!(stub.heads().len(), 2);
     }
 
     #[tokio::test]
@@ -684,9 +715,11 @@ mod tests {
 
     #[tokio::test]
     async fn api_key_is_sent_only_as_a_header() {
-        let stub = stub(vec![(200, "[]"), (200, "[]")]).await;
+        let stub = answering((200, "[]"), (200, "[]")).await;
         search(&stub.prowlarr()).await.expect("search");
-        for head in stub.finish().await {
+        let heads = stub.heads();
+        assert_eq!(heads.len(), 2);
+        for head in heads {
             assert!(!target(&head).contains(KEY), "{head}");
         }
     }
@@ -712,15 +745,14 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_never_carries_the_key() {
-        let other = stub(vec![(200, "[]"), (200, "[]")]).await;
+        let other = stub(|_| now(200, "[]")).await;
         let elsewhere: &'static str =
             Box::leak(format!("{}/elsewhere", other.base_url).into_boxed_str());
-        let stub = stub(vec![(302, elsewhere), (302, elsewhere)]).await;
+        let stub = stub(move |_| now(302, elsewhere)).await;
         let result = search(&stub.prowlarr()).await;
         assert!(matches!(result, Err(CoreError::Indexer)));
-        stub.finish().await;
-        assert!(other.heads.lock().expect("lock").is_empty());
-        other.task.abort();
+        assert_eq!(stub.heads().len(), 2);
+        assert_eq!(other.heads().len(), 0);
     }
 
     #[tokio::test]
